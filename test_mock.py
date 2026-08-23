@@ -353,6 +353,20 @@ def test_split_train_test():
     print("✅ train/test 시간순 분할 OK")
 
 
+def test_split_train_test_dedupes_boundary():
+    candles = [
+        {"timestamp": ts, "closePrice": float(i + 1)}
+        for i, ts in enumerate(("1", "2", "3", "3", "4", "5"))
+    ]
+    train, test = backtest.split_train_test(candles, 0.5)
+    train_times = {c["timestamp"] for c in train}
+    test_times = {c["timestamp"] for c in test}
+    assert train_times.isdisjoint(test_times), \
+        "동일 timestamp가 학습/검증 양쪽에 들어가면 데이터 누수예요"
+    assert len(train) + len(test) == 5
+    print("✅ train/test 경계 중복 timestamp 제거 OK")
+
+
 def test_walk_forward_validate():
     candles = _trend_candles()
     out = backtest.walk_forward_validate(
@@ -863,6 +877,7 @@ if __name__ == "__main__":
     test_optimize_ma_crossover()
     test_ma_crossover_dedupes_duplicate_timestamps()
     test_split_train_test()
+    test_split_train_test_dedupes_boundary()
     test_walk_forward_validate()
     test_rsi()
     test_ibs_value()

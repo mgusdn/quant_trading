@@ -516,7 +516,7 @@ def split_train_test(
     """
     if not 0 < train_ratio < 1:
         raise ValueError("train_ratio 는 0과 1 사이여야 해요.")
-    ordered = sorted(candles, key=lambda c: str(c.get("timestamp", "")))
+    ordered = _dedupe_bars(candles)
     split_idx = int(len(ordered) * train_ratio)
     return ordered[:split_idx], ordered[split_idx:]
 

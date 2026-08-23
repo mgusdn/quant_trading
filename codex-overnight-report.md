@@ -178,3 +178,21 @@ MA, IBS, combo, and vote recorded each bar's equity before executing that bar's 
 | Portfolio | -17.394857% | -17.405548% | 28.175316% | 28.209592% | 15.775339%p | 15.850173%p |
 
 - Decision: retain. Lower reported performance here is a correctness improvement, not a strategy regression.
+
+## Iteration 7 — deduplicated walk-forward boundary
+
+### Problem
+
+Strategy runners deduplicated timestamps, but `split_train_test()` did not. Duplicate pagination-boundary candles could straddle the split and place the same timestamp in both training and validation data.
+
+### Test-first reproduction and change
+
+- Added a six-row fixture with one duplicate exactly at the 50% boundary.
+- The test failed because timestamp `3` appeared in both partitions.
+- Reused the canonical sorted deduplication helper before calculating the split index.
+
+### Evaluation
+
+- `python test_mock.py`: all 39 mock tests passed after the fix.
+- `python offline_evaluation.py`: JSON-equivalent to Iteration 6 because the fixed benchmark has unique timestamps.
+- Decision: retain. It closes a direct validation-leakage path without changing clean-data results.
