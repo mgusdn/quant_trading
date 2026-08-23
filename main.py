@@ -144,10 +144,10 @@ def _parse_allocations(raw: str) -> dict[str, float]:
 
 
 def _strategy_kwargs(strategy: str, args) -> dict:
-    if strategy == "portfolio":
-        return {"allocations": _parse_allocations(args.allocations)}
     common = dict(fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
                   position_pct=args.position_pct)
+    if strategy == "portfolio":
+        return {**common, "allocations": _parse_allocations(args.allocations)}
     if strategy == "ma":
         return {**common, "short_window": args.short, "long_window": args.long,
                 "stop_loss_pct": args.stop_loss, "take_profit_pct": args.take_profit}

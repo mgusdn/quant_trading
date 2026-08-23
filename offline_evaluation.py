@@ -26,6 +26,7 @@ COST_AWARE_RUNNERS: dict[str, CostAwareRunner] = {
     "combo": backtest.run_trend_meanrev_combo,
     "vbo": backtest.run_volatility_breakout,
     "vote": backtest.run_voting_ensemble,
+    "portfolio": backtest.run_portfolio,
 }
 
 
@@ -158,7 +159,6 @@ def evaluate() -> dict[str, object]:
         "case_results": case_results,
         "limitations": [
             "Synthetic data is a regression fixture, not expected-return evidence.",
-            "Portfolio is excluded because its current API does not accept fees or slippage.",
         ],
     }
 

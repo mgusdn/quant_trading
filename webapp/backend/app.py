@@ -105,10 +105,10 @@ def parse_allocations(raw: str) -> dict[str, float]:
 
 
 def build_strategy_kwargs(strategy: str, p: dict[str, Any]) -> dict[str, Any]:
-    if strategy == "portfolio":
-        return {"allocations": parse_allocations(p["allocations"])}
     common = dict(fee_bps=p["fee_bps"], slippage_bps=p["slippage_bps"],
                   position_pct=p["position_pct"])
+    if strategy == "portfolio":
+        return {**common, "allocations": parse_allocations(p["allocations"])}
     if strategy == "ma":
         return {**common, "short_window": p["short"], "long_window": p["long"],
                 "stop_loss_pct": p["stop_loss"], "take_profit_pct": p["take_profit"]}

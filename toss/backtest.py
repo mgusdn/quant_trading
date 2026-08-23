@@ -972,6 +972,9 @@ def run_portfolio(
     symbol: str,
     candles: list[dict[str, Any]],
     allocations: dict[str, float] | None = None,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    position_pct: float = 1.0,
 ) -> BacktestResult:
     """자본 분할 포트폴리오: 성격이 다른 전략들에 자본을 나눠 동시 운용한다.
 
@@ -985,6 +988,10 @@ def run_portfolio(
     """
     if allocations is None:
         allocations = {"combo": 0.5, "vote": 0.5}
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    if not 0 < position_pct <= 1:
+        raise ValueError("position_pct 는 0보다 크고 1 이하여야 해요.")
     if not allocations:
         raise ValueError("allocations 가 비어 있어요.")
     if abs(sum(allocations.values()) - 1.0) > 1e-6:
@@ -998,7 +1005,13 @@ def run_portfolio(
         raise ValueError(f"알 수 없는 전략 키: {sorted(unknown)} (사용 가능: "
                           f"{sorted(STRATEGY_RUNNERS)})")
 
-    sub_results = {key: STRATEGY_RUNNERS[key](symbol, candles) for key in allocations}
+    sub_results = {
+        key: STRATEGY_RUNNERS[key](
+            symbol, candles, fee_bps=fee_bps,
+            slippage_bps=slippage_bps, position_pct=position_pct,
+        )
+        for key in allocations
+    }
     min_len = min(len(r.equity_curve) for r in sub_results.values())
     if min_len == 0:
         raise ValueError("전략 결과 중 equity_curve 가 비어 있어요 (캔들 부족일 수 있어요).")
@@ -1009,7 +1022,10 @@ def run_portfolio(
         base = tail[0]
         normalized[key] = [v / base for v in tail] if base > 0 else [1.0] * min_len
 
-    result = BacktestResult(symbol=symbol, short_window=0, long_window=0, strategy="portfolio")
+    result = BacktestResult(
+        symbol=symbol, short_window=0, long_window=0, strategy="portfolio",
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+    )
     for i in range(min_len):
         result.equity_curve.append(sum(w * normalized[key][i] for key, w in allocations.items()))
 

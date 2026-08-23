@@ -505,6 +505,21 @@ def test_run_portfolio():
           f"(50:50 혼합 수익률 {mixed.total_return_pct:+.2f}%)")
 
 
+def test_portfolio_propagates_costs():
+    bars = _cyclic_bars()
+    plain = backtest.run_portfolio("TEST", bars, {"ma": 1.0})
+    costly = backtest.run_portfolio(
+        "TEST", bars, {"ma": 1.0}, fee_bps=5, slippage_bps=5,
+    )
+    direct_costly = backtest.run_ma_crossover(
+        "TEST", bars, fee_bps=5, slippage_bps=5,
+    )
+    assert costly.total_return_pct < plain.total_return_pct
+    assert abs(costly.total_return_pct - direct_costly.total_return_pct) < 1e-6
+    assert costly.fee_bps == 5 and costly.slippage_bps == 5
+    print("✅ portfolio 구성 전략 수수료/슬리피지 전달 OK")
+
+
 def test_ema_macd():
     # 계단형 점프 직후: EMA 는 SMA 보다 최신값에 더 민감하게 반응해야 함
     step = [100] * 20 + [200] * 10
@@ -796,7 +811,9 @@ def test_offline_evaluation_fixture():
 
     results = evaluate()
     assert results["costs"] == {"fee_bps_per_side": 5.0, "slippage_bps_per_side": 5.0}
-    assert set(results["aggregates"]) == {"ma", "ibs", "combo", "vbo", "vote"}
+    assert set(results["aggregates"]) == {
+        "ma", "ibs", "combo", "vbo", "vote", "portfolio",
+    }
     assert all(v["case_count"] == 7 for v in results["aggregates"].values())
     print("✅ 결정론적 다기간 상승/하락/횡보 오프라인 평가 fixture OK")
 
@@ -829,6 +846,7 @@ if __name__ == "__main__":
     test_donchian_no_lookahead()
     test_voting_requires_majority()
     test_run_portfolio()
+    test_portfolio_propagates_costs()
     test_regime_filter_blocks_buy()
     test_order_quantity_or_amount_validation()
     test_order_mutations_blocked_by_default()

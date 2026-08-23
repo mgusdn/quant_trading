@@ -118,3 +118,28 @@ The original `cancel` CLI sent an account mutation immediately, without the `--l
 - `python test_mock.py`: all 35 mock tests passed.
 - `python offline_evaluation.py`: JSON-equivalent to the fixed baseline.
 - Decision: retain. Account-mutation confirmation is now consistent and strategy metrics are unchanged.
+
+## Iteration 5 — portfolio transaction-cost propagation
+
+### Problem
+
+Portfolio backtests silently ignored `fee_bps`, `slippage_bps`, and `position_pct`, even though those options were exposed by the CLI and web API. This overstated portfolio performance and made its result incomparable with component strategies.
+
+### Change
+
+- Added fee, slippage, and position-size parameters to `run_portfolio()` with the existing zero-cost/full-position defaults.
+- Propagated those parameters to every component strategy and recorded them on the portfolio result.
+- Wired CLI and web backtest parameter builders to pass costs for portfolio runs.
+- Added portfolio cost propagation to the fixed evaluator and a 100%-MA equivalence test.
+
+### Evaluation
+
+- `python test_mock.py`: all 36 mock tests passed.
+- The five previously measured strategies remained exactly equal to the fixed baseline.
+- Newly measurable portfolio aggregate across seven cases:
+  - Mean return: `-15.141237%` without costs; `-17.394857%` with costs.
+  - Worst cost-aware MDD: `28.175316%`.
+  - Closed trades: `210`.
+  - Total cost drag: `15.775339%p`.
+  - Positive cost-aware cases: `0/7`.
+- Decision: retain. It removes optimistic cost omission without tuning strategy parameters.
