@@ -5,12 +5,14 @@ import json
 import math
 import os
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 from toss import TossClient, market, account, backtest, order
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from offline_evaluation import build_cases, evaluate
+from main import cmd_cancel
 
 
 class FakeResp:
@@ -732,6 +734,22 @@ def test_order_mutations_are_not_retried():
     print("✅ 주문 변경 요청 5xx 자동 재시도 금지 OK")
 
 
+def test_cancel_requires_live_and_confirmation():
+    c = make_client()
+    with mock.patch("main.order.cancel_order", return_value={"ok": True}) as cancel:
+        cmd_cancel(c, SimpleNamespace(order_id="ord-1", live=False))
+        cancel.assert_not_called()
+
+        with mock.patch("builtins.input", return_value="n"):
+            cmd_cancel(c, SimpleNamespace(order_id="ord-1", live=True))
+        cancel.assert_not_called()
+
+        with mock.patch("builtins.input", return_value="y"):
+            cmd_cancel(c, SimpleNamespace(order_id="ord-1", live=True))
+        cancel.assert_called_once_with(c, "ord-1", live_confirmed=True)
+    print("✅ 주문 취소 --live + 대화형 확인 이중 장치 OK")
+
+
 def test_preview_market_order():
     c = make_client()
 
@@ -816,6 +834,7 @@ if __name__ == "__main__":
     test_order_mutations_blocked_by_default()
     test_order_create_and_buying_power()
     test_order_mutations_are_not_retried()
+    test_cancel_requires_live_and_confirmation()
     test_preview_market_order()
     test_offline_evaluation_fixture()
     print("\n모든 mock 테스트 통과 🎉")

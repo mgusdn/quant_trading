@@ -60,7 +60,8 @@ python main.py trade 005930 buy --live   # 실제 매수 (y/n 확인 후 시장�
 python main.py trade 005930 sell --live  # 보유 전량 시장가 매도 (y/n 확인)
 python main.py orders                    # 최근 주문 내역
 python main.py orders <orderId>          # 주문 상세
-python main.py cancel <orderId>          # 주문 취소
+python main.py cancel <orderId>          # 취소 dry-run (요청 안 나감)
+python main.py cancel <orderId> --live   # 실제 주문 취소 (y/n 확인)
 ```
 
 `holdings`/`trade`/`buying-power` 등 계좌 관련 명령은 계좌를 지정해야 해요.

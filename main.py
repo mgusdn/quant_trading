@@ -403,7 +403,18 @@ def cmd_orders(client: TossClient, args) -> None:
 
 
 def cmd_cancel(client: TossClient, args) -> None:
-    result = order.cancel_order(client, args.order_id)
+    if not args.live:
+        print("💡 지금은 dry-run이에요 (취소 요청 안 나감). "
+              "실제로 취소하려면 `--live` 옵션을 추가하세요.")
+        return
+
+    print("⚠️  실제 계좌의 주문을 취소합니다.")
+    answer = input("정말 취소할까요? (y/n): ").strip().lower()
+    if answer != "y":
+        print("취소 요청을 보내지 않았어요.")
+        return
+
+    result = order.cancel_order(client, args.order_id, live_confirmed=True)
     print(f"✅ 취소 요청 완료: {result}")
 
 
@@ -542,6 +553,8 @@ def main() -> int:
 
     p_cancel = sub.add_parser("cancel", help="주문 취소")
     p_cancel.add_argument("order_id", help="취소할 주문 ID")
+    p_cancel.add_argument("--live", action="store_true",
+                          help="실제 취소 요청 전송 (없으면 요청하지 않고 끝남)")
 
     args = parser.parse_args()
     logging.basicConfig(

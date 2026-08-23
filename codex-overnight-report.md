@@ -100,3 +100,21 @@ The generic HTTP retry loop also covered order creation, modification, cancellat
 - `python test_mock.py`: all 34 mock tests passed.
 - `python offline_evaluation.py`: JSON-equivalent to the Iteration 2 baseline across all seven cases and five cost-aware strategies.
 - Decision: retain. Execution ambiguity is reduced and all strategy metrics remain unchanged.
+
+## Iteration 4 — cancellation confirmation parity
+
+### Problem
+
+The original `cancel` CLI sent an account mutation immediately, without the `--live` and interactive confirmation required by buy/sell. After Iteration 1's low-level gate it was safe but no longer usable through the CLI.
+
+### Change
+
+- Made cancellation a dry-run by default.
+- Required both `cancel ... --live` and an exact interactive `y` before forwarding the low-level live-confirmed flag.
+- Updated CLI documentation and added tests for dry-run, rejection, and confirmation paths.
+
+### Evaluation
+
+- `python test_mock.py`: all 35 mock tests passed.
+- `python offline_evaluation.py`: JSON-equivalent to the fixed baseline.
+- Decision: retain. Account-mutation confirmation is now consistent and strategy metrics are unchanged.
