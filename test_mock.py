@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import date, timedelta
 from unittest import mock
 
 from toss import TossClient, market, account, backtest, order
+from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV
 from toss.config import Credentials
 
 
@@ -633,6 +635,34 @@ def test_order_quantity_or_amount_validation():
     print("✅ 주문 파라미터 검증(quantity/order_amount 배타, KR 금액주문 거부) OK")
 
 
+def test_order_mutations_blocked_by_default():
+    c = make_client()
+    with mock.patch.dict(os.environ, {}, clear=True):
+        try:
+            order.create_market_order(
+                c, "005930", "BUY", quantity=1, live_confirmed=True,
+            )
+            raise AssertionError("환경 안전 해제 없이는 주문이 차단돼야 해요")
+        except RuntimeError as e:
+            assert "차단" in str(e)
+
+        try:
+            c.post(
+                "/api/v1/orders", json={"symbol": "005930"}, account=True,
+                allow_order_mutation=True,
+            )
+            raise AssertionError("HTTP 클라이언트 직접 호출도 차단돼야 해요")
+        except RuntimeError as e:
+            assert "차단" in str(e)
+
+        try:
+            order.cancel_order(c, "ord-1", live_confirmed=True)
+            raise AssertionError("주문 취소도 기본 차단돼야 해요")
+        except RuntimeError as e:
+            assert "차단" in str(e)
+    print("✅ 실거래 주문 생성/취소 + HTTP 직접 호출 기본 차단 OK")
+
+
 def test_order_create_and_buying_power():
     c = make_client()
 
@@ -662,7 +692,12 @@ def test_order_create_and_buying_power():
         assert cash == 500000
         qty = order.get_sellable_quantity(c, "005930")
         assert qty == 3
-        result = order.create_market_order(c, "005930", "BUY", quantity=5)
+        with mock.patch.dict(
+            os.environ, {LIVE_TRADING_ENV: LIVE_TRADING_CONFIRMATION}, clear=False,
+        ):
+            result = order.create_market_order(
+                c, "005930", "BUY", quantity=5, live_confirmed=True,
+            )
         assert result["orderId"] == "ord-1"
     print("✅ 매수가능금액/매도가능수량 조회 + 시장가 매수 주문 생성 OK")
 
@@ -726,6 +761,7 @@ if __name__ == "__main__":
     test_run_portfolio()
     test_regime_filter_blocks_buy()
     test_order_quantity_or_amount_validation()
+    test_order_mutations_blocked_by_default()
     test_order_create_and_buying_power()
     test_preview_market_order()
     print("\n모든 mock 테스트 통과 🎉")

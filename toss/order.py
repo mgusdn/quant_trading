@@ -108,6 +108,7 @@ def create_market_order(
     quantity: float | None = None,
     order_amount: float | None = None,
     client_order_id: str | None = None,
+    live_confirmed: bool = False,
 ) -> dict[str, Any]:
     """시장가 주문 생성. quantity 또는 order_amount 중 정확히 하나만 지정하세요.
 
@@ -136,12 +137,20 @@ def create_market_order(
     if client_order_id:
         body["clientOrderId"] = client_order_id
 
-    data = client.post("/api/v1/orders", json=body, account=True)
+    data = client.post(
+        "/api/v1/orders", json=body, account=True,
+        allow_order_mutation=live_confirmed,
+    )
     return data.get("result", {}) if isinstance(data, dict) else (data or {})
 
 
-def cancel_order(client: TossClient, order_id: str) -> dict[str, Any]:
-    data = client.post(f"/api/v1/orders/{order_id}/cancel", json={}, account=True)
+def cancel_order(
+    client: TossClient, order_id: str, *, live_confirmed: bool = False,
+) -> dict[str, Any]:
+    data = client.post(
+        f"/api/v1/orders/{order_id}/cancel", json={}, account=True,
+        allow_order_mutation=live_confirmed,
+    )
     return data or {}
 
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any
 
@@ -17,6 +18,10 @@ from .auth import TokenManager
 from .config import BASE_URL, Credentials, load_credentials
 
 log = logging.getLogger("toss")
+
+LIVE_TRADING_ENV = "TOSS_LIVE_TRADING"
+LIVE_TRADING_CONFIRMATION = "I_UNDERSTAND_THIS_USES_REAL_MONEY"
+ORDER_MUTATION_PREFIXES = ("/api/v1/orders", "/api/v1/conditional-orders")
 
 
 class TossApiError(RuntimeError):
@@ -44,12 +49,28 @@ class TossClient:
         return self._request("GET", path, params=params, account=account)
 
     def post(self, path: str, json: dict[str, Any] | None = None,
-             account: bool = False) -> Any:
-        return self._request("POST", path, json=json, account=account)
+             account: bool = False, allow_order_mutation: bool = False) -> Any:
+        return self._request(
+            "POST", path, json=json, account=account,
+            allow_order_mutation=allow_order_mutation,
+        )
 
     # ── internal ──────────────────────────────────────────────
     def _request(self, method: str, path: str, *, params=None, json=None,
-                 account: bool = False) -> Any:
+                 account: bool = False, allow_order_mutation: bool = False) -> Any:
+        is_order_mutation = (
+            method.upper() != "GET"
+            and path.startswith(ORDER_MUTATION_PREFIXES)
+        )
+        if is_order_mutation and not (
+            allow_order_mutation
+            and os.getenv(LIVE_TRADING_ENV) == LIVE_TRADING_CONFIRMATION
+        ):
+            raise RuntimeError(
+                "실거래 주문 변경이 차단되어 있어요. 명시적 사용자 확인과 "
+                f"{LIVE_TRADING_ENV} 안전 해제가 모두 필요합니다."
+            )
+
         url = f"{BASE_URL}{path}"
         retried_auth = False
 

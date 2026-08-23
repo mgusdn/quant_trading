@@ -382,7 +382,9 @@ def cmd_trade(client: TossClient, args) -> None:
         print("취소했어요.")
         return
 
-    result = order.create_market_order(client, symbol, side, **order_kwargs)
+    result = order.create_market_order(
+        client, symbol, side, live_confirmed=True, **order_kwargs,
+    )
     print(f"✅ 주문 접수 완료: orderId={result.get('orderId')}")
     print("체결 여부는 `python main.py orders <orderId>` 로 확인하세요.")
 
