@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from unittest import mock
 
 from toss import TossClient, market, account, backtest, order
-from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV
+from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from offline_evaluation import build_cases, evaluate
 
@@ -703,6 +703,35 @@ def test_order_create_and_buying_power():
     print("✅ 매수가능금액/매도가능수량 조회 + 시장가 매수 주문 생성 OK")
 
 
+def test_order_mutations_are_not_retried():
+    c = make_client()
+    state = {"order_calls": 0}
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/orders"):
+            state["order_calls"] += 1
+            return FakeResp(503, {"error": "unknown outcome"})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)), \
+         mock.patch.dict(
+             os.environ, {LIVE_TRADING_ENV: LIVE_TRADING_CONFIRMATION}, clear=False,
+         ):
+        try:
+            order.create_market_order(
+                c, "005930", "BUY", quantity=1, live_confirmed=True,
+            )
+            raise AssertionError("503 주문 응답은 오류여야 해요")
+        except TossApiError as e:
+            assert e.status == 503
+    assert state["order_calls"] == 1, "결과 불명 주문을 자동 재시도하면 안 돼요"
+    print("✅ 주문 변경 요청 5xx 자동 재시도 금지 OK")
+
+
 def test_preview_market_order():
     c = make_client()
 
@@ -786,6 +815,7 @@ if __name__ == "__main__":
     test_order_quantity_or_amount_validation()
     test_order_mutations_blocked_by_default()
     test_order_create_and_buying_power()
+    test_order_mutations_are_not_retried()
     test_preview_market_order()
     test_offline_evaluation_fixture()
     print("\n모든 mock 테스트 통과 🎉")

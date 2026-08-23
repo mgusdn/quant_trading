@@ -73,8 +73,9 @@ class TossClient:
 
         url = f"{BASE_URL}{path}"
         retried_auth = False
+        retry_limit = 0 if is_order_mutation else self.max_retries
 
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(retry_limit + 1):
             headers = {"Authorization": f"Bearer {self.tokens.get_token()}"}
             if account:
                 if not self.creds.account_seq:
@@ -89,7 +90,7 @@ class TossClient:
                     headers=headers, timeout=self.timeout,
                 )
             except requests.RequestException as e:
-                if attempt >= self.max_retries:
+                if attempt >= retry_limit:
                     raise
                 wait = 2 ** attempt
                 log.warning("네트워크 오류(%s) → %ds 후 재시도", e, wait)
@@ -108,14 +109,14 @@ class TossClient:
                 continue
 
             # rate limit → Retry-After 만큼 대기
-            if resp.status_code == 429 and attempt < self.max_retries:
+            if resp.status_code == 429 and attempt < retry_limit:
                 wait = float(resp.headers.get("Retry-After", 2 ** attempt))
                 log.warning("429 rate limit → %.1fs 대기", wait)
                 time.sleep(wait)
                 continue
 
             # 일시적 서버 오류 → 백오프 재시도
-            if resp.status_code >= 500 and attempt < self.max_retries:
+            if resp.status_code >= 500 and attempt < retry_limit:
                 wait = 2 ** attempt
                 log.warning("HTTP %d → %ds 후 재시도", resp.status_code, wait)
                 time.sleep(wait)

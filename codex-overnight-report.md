@@ -82,3 +82,21 @@ All return figures below are arithmetic means across the seven fixed regression 
 - Synthetic data cannot establish profitability or external validity.
 - Every bar is generated in timestamp order from current/previous state only; no strategy receives a future field.
 - VBO's extreme turnover and drawdown are retained as a diagnostic rather than optimized against this fixture.
+
+## Iteration 3 — no automatic retries for order mutations
+
+### Problem
+
+The generic HTTP retry loop also covered order creation, modification, cancellation, and conditional-order mutations. If the broker accepted a request but its response was lost, retrying could duplicate or otherwise repeat an account mutation.
+
+### Change
+
+- Set the retry limit to zero for every non-GET normal-order or conditional-order path.
+- Kept the existing retry behavior for read-only market/account requests.
+- Added a mock 503 test proving that an explicitly enabled order request is attempted exactly once.
+
+### Evaluation
+
+- `python test_mock.py`: all 34 mock tests passed.
+- `python offline_evaluation.py`: JSON-equivalent to the Iteration 2 baseline across all seven cases and five cost-aware strategies.
+- Decision: retain. Execution ambiguity is reduced and all strategy metrics remain unchanged.
