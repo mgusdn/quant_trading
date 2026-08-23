@@ -196,3 +196,41 @@ Strategy runners deduplicated timestamps, but `split_train_test()` did not. Dupl
 - `python test_mock.py`: all 39 mock tests passed after the fix.
 - `python offline_evaluation.py`: JSON-equivalent to Iteration 6 because the fixed benchmark has unique timestamps.
 - Decision: retain. It closes a direct validation-leakage path without changing clean-data results.
+
+## Iteration 8 — rejected VBO gap candidate
+
+- A proposed regression test assumed that the current VBO target could be below the current open after a gap.
+- Review showed that this implementation defines the target as current open plus a fraction of the previous range, so the target is necessarily at or above the current open.
+- The candidate test was removed and no production change was made. This avoided changing valid behavior to satisfy an invalid fixture.
+
+## Iteration 9 — MA signals execute at the next open
+
+### Problem
+
+MA crosses and close-based risk triggers were calculated from a bar's final close and filled at that exact close. In real use the close is not fully known until the bar is complete, so the assumption can introduce same-bar execution bias.
+
+### Test-first reproduction and change
+
+- Added a fixture where the post-signal next open differs sharply from the signal close; the old implementation failed by filling on the signal bar.
+- Shifted cross, stop-loss, and take-profit decisions to use only the previous completed bar.
+- Entries and exits now fill at the following bar's open, including gap risk.
+- Regime permission is evaluated on the completed signal date, not the future execution date.
+
+### Evaluation
+
+- `python test_mock.py`: all 40 mock tests passed.
+- Five non-MA aggregate results, including the default combo/vote portfolio, were unchanged.
+- MA fixed-case comparison with costs:
+
+| Case | Return before | Return after | MDD before | MDD after | Trades before | Trades after |
+|---|---:|---:|---:|---:|---:|---:|
+| Up 252 | -6.968215% | -6.968215% | 11.882030% | 11.793912% | 10 | 10 |
+| Up 756 | -18.327765% | -18.246011% | 25.171231% | 25.096402% | 32 | 31 |
+| Down 252 | -20.074587% | -20.074587% | 21.334323% | 21.334323% | 9 | 9 |
+| Down 756 | -52.387838% | -52.387838% | 53.138272% | 53.138272% | 31 | 31 |
+| Sideways 252 | -10.423249% | -10.423249% | 15.163746% | 15.163746% | 11 | 11 |
+| Sideways 756 | -31.895082% | -31.826909% | 36.712076% | 36.712076% | 35 | 34 |
+| Mixed 756 | -35.962125% | -35.962125% | 38.963470% | 38.963470% | 32 | 32 |
+
+- Aggregate MA mean cost-aware return changed from `-25.148409%` to `-25.126991%`; trades fell from `160` to `158` because signals on the final bar can no longer receive an impossible future fill.
+- Decision: retain for execution realism, not for the small return change.

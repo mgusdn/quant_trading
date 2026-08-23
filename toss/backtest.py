@@ -335,6 +335,9 @@ def run_ma_crossover(
 ) -> BacktestResult:
     """골든/데드크로스 전략을 캔들 목록에 대해 시뮬레이션한다.
 
+    종가로 확정된 신호는 다음 캔들의 시가에 체결한다. 신호를 계산하는 데 사용한 종가에
+    동시에 체결하는 look-ahead 성격의 가정을 피하기 위해서다.
+
     candles: market.get_all_candles() 반환값 그대로 사용 가능
              (timestamp, closePrice 필드만 있으면 됨. 순서는 상관없이 정렬함)
     fee_bps: 매수·매도 시 각각 부과되는 수수료 (베이시스 포인트, 1bp = 0.01%)
@@ -360,7 +363,10 @@ def run_ma_crossover(
         raise ValueError("take_profit_pct 는 0보다 커야 해요.")
     _require_candles(candles, long_window)
 
-    closes, times = _ordered_closes_times(candles)
+    bars = _dedupe_bars(candles)
+    closes = [float(b["closePrice"]) for b in bars]
+    opens = [float(b.get("openPrice", b["closePrice"])) for b in bars]
+    times = [str(b.get("timestamp", "")) for b in bars]
     short_ma = sma(closes, short_window)
     long_ma = sma(closes, long_window)
 
@@ -376,23 +382,28 @@ def run_ma_crossover(
     position: Trade | None = None
 
     for i in range(1, len(closes)):
-        s_prev, l_prev = short_ma[i - 1], long_ma[i - 1]
-        s_cur, l_cur = short_ma[i], long_ma[i]
         price = closes[i]
+        execution_price = opens[i]
 
-        # 자산 곡선 기록 (매매 반영 전 시점 가치)
+        # 전일 종가까지 확정된 신호만 사용하고 당일 시가에 체결한다.
         equity = cash + shares * price
         result.equity_curve.append(equity)
 
-        if price <= 0 or s_prev is None or l_prev is None or s_cur is None or l_cur is None:
+        if i < 2 or price <= 0 or execution_price <= 0:
+            continue
+
+        s_prev, l_prev = short_ma[i - 2], long_ma[i - 2]
+        s_cur, l_cur = short_ma[i - 1], long_ma[i - 1]
+        if s_prev is None or l_prev is None or s_cur is None or l_cur is None:
             continue
 
         golden_cross = s_prev <= l_prev and s_cur > l_cur
         dead_cross = s_prev >= l_prev and s_cur < l_cur
+        signal_price = closes[i - 1]
 
         if position is None:
-            if golden_cross and _regime_allows(index_filter, times[i]):
-                buy_price = price * (1 + cost_rate)
+            if golden_cross and _regime_allows(index_filter, times[i - 1]):
+                buy_price = execution_price * (1 + cost_rate)
                 invest = cash * position_pct
                 shares = invest / buy_price
                 cash -= invest
@@ -400,14 +411,14 @@ def run_ma_crossover(
         else:
             loss_trigger = (
                 stop_loss_pct is not None
-                and price <= position.entry_price * (1 - stop_loss_pct / 100)
+                and signal_price <= position.entry_price * (1 - stop_loss_pct / 100)
             )
             profit_trigger = (
                 take_profit_pct is not None
-                and price >= position.entry_price * (1 + take_profit_pct / 100)
+                and signal_price >= position.entry_price * (1 + take_profit_pct / 100)
             )
             if loss_trigger or profit_trigger or dead_cross:
-                sell_price = price * (1 - cost_rate)
+                sell_price = execution_price * (1 - cost_rate)
                 cash += shares * sell_price
                 shares = 0.0
                 position.exit_time = times[i]

@@ -298,7 +298,7 @@ def test_buy_and_hold_charges_round_trip_costs():
 
 
 def test_signal_exit_updates_same_bar_equity():
-    closes = [10, 10, 10, 11, 12, 11, 9]
+    closes = [10, 10, 10, 11, 12, 11, 9, 8]
     candles = [_mk_bar(i, p, p, p, p) for i, p in enumerate(closes)]
     result = backtest.run_ma_crossover(
         "TEST", candles, short_window=2, long_window=3,
@@ -308,8 +308,28 @@ def test_signal_exit_updates_same_bar_equity():
     assert trade.exit_time == candles[-1]["timestamp"]
     expected = (1 / trade.entry_price) * trade.exit_price
     assert abs(result.final_equity - expected) < 1e-12, \
-        "마지막 봉 청산 비용이 같은 봉의 최종 자산에 반영돼야 해요"
-    print("✅ 신호 청산 당일 비용 최종 자산 반영 OK")
+        "실행 봉의 청산 비용이 같은 봉의 최종 자산에 반영돼야 해요"
+    print("✅ 신호 다음 실행 봉 비용 최종 자산 반영 OK")
+
+
+def test_ma_signals_execute_at_next_open():
+    closes = [10, 10, 10, 11, 12, 11, 9, 8]
+    opens = [10, 10, 10, 11, 20, 11, 9, 7]
+    candles = [
+        _mk_bar(i, o, max(o, c), min(o, c), c)
+        for i, (o, c) in enumerate(zip(opens, closes))
+    ]
+    result = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3,
+    )
+    trade = result.closed_trades[-1]
+    assert trade.entry_time == candles[4]["timestamp"]
+    assert trade.entry_price == 20, \
+        "종가로 확인된 골든크로스는 다음 봉 시가에 체결돼야 해요"
+    assert trade.exit_time == candles[7]["timestamp"]
+    assert trade.exit_price == 7, \
+        "종가로 확인된 데드크로스는 다음 봉 시가에 체결돼야 해요"
+    print("✅ MA 종가 신호 다음 봉 시가 체결 OK")
 
 
 def test_optimize_ma_crossover():
@@ -874,6 +894,7 @@ if __name__ == "__main__":
     test_buy_and_hold_benchmark()
     test_buy_and_hold_charges_round_trip_costs()
     test_signal_exit_updates_same_bar_equity()
+    test_ma_signals_execute_at_next_open()
     test_optimize_ma_crossover()
     test_ma_crossover_dedupes_duplicate_timestamps()
     test_split_train_test()
