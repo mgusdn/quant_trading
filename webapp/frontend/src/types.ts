@@ -1,0 +1,116 @@
+export type Strategy = "ma" | "ibs" | "combo" | "vbo" | "vote" | "portfolio"
+
+export interface Trade {
+  entry_time: string
+  entry_price: number
+  exit_time: string | null
+  exit_price: number | null
+  exit_reason: string | null
+  return_pct: number | null
+}
+
+export interface Metrics {
+  total_return_pct: number
+  cagr_pct: number | null
+  max_drawdown_pct: number
+  sharpe_ratio: number | null
+  win_rate_pct: number | null
+  profit_factor: number | null
+  avg_win_pct: number | null
+  avg_loss_pct: number | null
+  trade_count: number
+  open_trade_count: number
+}
+
+export interface BacktestResult {
+  symbol: string
+  strategy: string
+  strategy_label: string
+  short_window: number
+  long_window: number
+  start_capital: number
+  equity_curve: number[]
+  trades: Trade[]
+  metrics: Metrics
+}
+
+export interface BacktestResponse {
+  result: BacktestResult
+  candle_count: number
+  requested_count: number
+  benchmark?: BacktestResult
+}
+
+export interface CompareResponse {
+  symbol: string
+  candle_count: number
+  results: (BacktestResult | { strategy: string; strategy_label: string; error: string })[]
+}
+
+export interface OptimizeRanked {
+  short_window: number
+  long_window: number
+  result: BacktestResult
+}
+
+export interface OptimizeResponse {
+  symbol: string
+  candle_count: number
+  metric: string
+  ranked: OptimizeRanked[]
+}
+
+export interface ValidateResponse {
+  symbol: string
+  short_window: number
+  long_window: number
+  train_result: BacktestResult
+  test_result: BacktestResult | null
+}
+
+export interface SignalResponse {
+  symbol: string
+  signal: "BUY" | "SELL" | "HOLD"
+  short: number
+  long: number
+}
+
+export interface PreviewOrder {
+  symbol: string
+  side: "BUY" | "SELL"
+  quantity: number | null
+  order_amount: number | null
+  buying_power: number | null
+  buying_power_currency: string | null
+  estimated_cost: number | null
+  price: number | null
+  note: string
+}
+
+// 토스 API는 숫자를 문자열로 내려준다("4", "-0.0412" 등) — 렌더링 전에 Number()로 변환해야 함.
+export interface CurrencyAmount {
+  krw?: string
+  usd?: string
+}
+
+export interface HoldingItem {
+  symbol: string
+  name?: string
+  currency?: string
+  quantity: string
+  lastPrice?: string
+  averagePurchasePrice?: string
+  profitLoss?: { rate?: string }
+}
+
+export interface HoldingsResponse {
+  items: HoldingItem[]
+  marketValue?: { amount?: CurrencyAmount }
+  profitLoss?: { amount?: CurrencyAmount; rate?: string }
+}
+
+export interface AccountItem {
+  accountNo: string
+  accountSeq: number
+  accountType: string
+}

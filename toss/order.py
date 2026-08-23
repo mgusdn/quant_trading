@@ -1,0 +1,155 @@
+"""4단계: 주문 API — 매수가능금액/매도가능수량 조회 + 시장가 주문 생성·조회·취소.
+
+⚠️ 실제 계좌에 실제 돈이 오가는 API예요. 이 모듈의 함수를 직접 호출하는 코드는
+반드시 사람의 확인(y/n)을 거치도록 만드세요. main.py 의 `trade` 명령이 그 예시입니다.
+
+rate limit: 주문 생성/정정/취소 10회/초, 주문 조회 5회/초, 조건주문 5회/초
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from . import market
+from .client import TossClient
+from .config import TRADE_AMOUNT_KRW, TRADE_AMOUNT_USD
+
+Side = Literal["BUY", "SELL"]
+
+
+def is_kr_symbol(symbol: str) -> bool:
+    """국내 종목(6자리 숫자) 여부. 미국은 영문 티커."""
+    return symbol.isdigit() and len(symbol) == 6
+
+
+def get_buying_power(client: TossClient, currency: str = "KRW") -> float:
+    """현금 기준 매수가능금액. currency: 'KRW' 또는 'USD'."""
+    data = client.get("/api/v1/buying-power", params={"currency": currency}, account=True)
+    result = data.get("result") if isinstance(data, dict) else data
+    return float((result or {}).get("cashBuyingPower", 0))
+
+
+def get_sellable_quantity(client: TossClient, symbol: str) -> float:
+    """특정 종목의 매도가능수량."""
+    data = client.get("/api/v1/sellable-quantity", params={"symbol": symbol}, account=True)
+    result = data.get("result") if isinstance(data, dict) else data
+    return float((result or {}).get("sellableQuantity", 0))
+
+
+def get_commissions(client: TossClient) -> dict[str, Any]:
+    data = client.get("/api/v1/commissions", account=True)
+    return data.get("result", {}) if isinstance(data, dict) else (data or {})
+
+
+def preview_market_order(client: TossClient, symbol: str, side: Side) -> dict[str, Any]:
+    """실제 주문 없이, `create_market_order` 를 호출한다면 어떤 파라미터가 나갈지 미리 계산한다.
+
+    main.py 의 `trade` 명령(dry-run)과 완전히 같은 계산을 쓴다 — 웹 등 다른 진입점에서도
+    이 함수로 미리보기만 하고, 실제 주문은 CLI(`trade ... --live`)로만 하도록 강제하는 게 안전하다.
+
+    반환 예시(BUY, 국내):
+      {"symbol": "005930", "side": "BUY", "quantity": 3, "order_amount": None,
+       "buying_power": 500000.0, "buying_power_currency": "KRW",
+       "estimated_cost": 237000.0, "price": 79000.0, "note": "..."}
+    반환 예시(SELL): quantity 에 매도가능수량, buying_power 관련 필드는 None.
+    """
+    is_kr = is_kr_symbol(symbol)
+
+    if side == "BUY":
+        currency = "KRW" if is_kr else "USD"
+        cash = get_buying_power(client, currency)
+        budget = min(cash, TRADE_AMOUNT_KRW if is_kr else TRADE_AMOUNT_USD)
+        rows = market.get_prices(client, [symbol])
+        price = float(rows[0]["lastPrice"]) if rows and rows[0].get("lastPrice") else None
+
+        if is_kr:
+            if not price:
+                raise RuntimeError("현재가를 가져오지 못해 수량을 계산할 수 없어요.")
+            qty = int(budget // price)
+            if qty < 1:
+                raise RuntimeError(
+                    f"매수가능금액({cash:,.0f}원)이 1주 가격({price:,.0f}원)보다 적어요.")
+            return {
+                "symbol": symbol, "side": side, "quantity": qty, "order_amount": None,
+                "buying_power": cash, "buying_power_currency": currency,
+                "estimated_cost": qty * price, "price": price,
+                "note": f"시장가 매수 {qty}주 (대략 {qty * price:,.0f}원)",
+            }
+        if budget <= 0:
+            raise RuntimeError(f"매수가능금액이 없어요 (${cash:,.2f}).")
+        order_amount = round(budget, 2)
+        return {
+            "symbol": symbol, "side": side, "quantity": None, "order_amount": order_amount,
+            "buying_power": cash, "buying_power_currency": currency,
+            "estimated_cost": order_amount, "price": price,
+            "note": f"시장가 매수 약 ${order_amount:,.2f}어치",
+        }
+
+    # SELL: 보유 전량
+    qty = get_sellable_quantity(client, symbol)
+    if qty <= 0:
+        return {
+            "symbol": symbol, "side": side, "quantity": 0, "order_amount": None,
+            "buying_power": None, "buying_power_currency": None,
+            "estimated_cost": None, "price": None,
+            "note": "매도가능수량이 없어요 (보유하고 있지 않거나 이미 전량 매도).",
+        }
+    return {
+        "symbol": symbol, "side": side, "quantity": qty, "order_amount": None,
+        "buying_power": None, "buying_power_currency": None,
+        "estimated_cost": None, "price": None,
+        "note": f"시장가 매도 {qty:,g}주 (보유 전량)",
+    }
+
+
+def create_market_order(
+    client: TossClient,
+    symbol: str,
+    side: Side,
+    quantity: float | None = None,
+    order_amount: float | None = None,
+    client_order_id: str | None = None,
+) -> dict[str, Any]:
+    """시장가 주문 생성. quantity 또는 order_amount 중 정확히 하나만 지정하세요.
+
+    - 국내(KR) 종목: quantity(정수, 주 단위)만 지원돼요. order_amount 는 미국 시장 전용이에요.
+    - 미국(US) 종목: quantity 또는 order_amount(달러 금액) 둘 다 가능해요.
+
+    반환: {"orderId": "...", "clientOrderId": "..." 또는 None}
+
+    ⚠️ side 의 정확한 enum 값("BUY"/"SELL")은 토스증권 공식 문서에 리터럴로 명시돼 있지
+    않아 업계 관례를 따라 구현했어요. 만약 400 에러가 나면 에러 메시지에 힌트가 있을 거예요.
+    """
+    if (quantity is None) == (order_amount is None):
+        raise ValueError("quantity 또는 order_amount 중 정확히 하나만 지정하세요.")
+    if order_amount is not None and is_kr_symbol(symbol):
+        raise ValueError("국내 종목은 금액(order_amount) 주문을 지원하지 않아요. quantity를 쓰세요.")
+
+    body: dict[str, Any] = {
+        "symbol": symbol,
+        "side": side,
+        "orderType": "MARKET",
+    }
+    if quantity is not None:
+        body["quantity"] = quantity
+    else:
+        body["orderAmount"] = order_amount
+    if client_order_id:
+        body["clientOrderId"] = client_order_id
+
+    data = client.post("/api/v1/orders", json=body, account=True)
+    return data.get("result", {}) if isinstance(data, dict) else (data or {})
+
+
+def cancel_order(client: TossClient, order_id: str) -> dict[str, Any]:
+    data = client.post(f"/api/v1/orders/{order_id}/cancel", json={}, account=True)
+    return data or {}
+
+
+def get_orders(client: TossClient) -> list[dict[str, Any]]:
+    data = client.get("/api/v1/orders", account=True)
+    return data.get("result", []) if isinstance(data, dict) else (data or [])
+
+
+def get_order(client: TossClient, order_id: str) -> dict[str, Any]:
+    data = client.get(f"/api/v1/orders/{order_id}", account=True)
+    return data.get("result", {}) if isinstance(data, dict) else (data or {})

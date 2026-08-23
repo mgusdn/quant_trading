@@ -1,1 +1,209 @@
-# quant_trading
+# 토스증권 자동매매 봇 — 1~4단계: 인증 + 시세 + 계좌 + 백테스팅 + 수동 확인 매매
+
+로드맵 1단계(인증·시세), 2단계(계좌·자산), 3단계(백테스팅), 4단계(수동 확인 매매) 구현체입니다.
+
+## ⚠️ 4단계부터는 실제 계좌의 실제 돈이 오갑니다
+
+`trade` 명령은 기본적으로 **dry-run**(미리보기만, 주문 안 나감)이에요. 실제로 주문하려면
+`--live`를 붙여야 하고, 그다음에도 터미널에서 `y`를 입력해야 최종 주문이 나갑니다.
+소액으로 먼저 검증하세요. 토스증권 API는 모의투자(Sandbox) 환경이 없습니다.
+
+## 설치
+
+```bash
+python3 -m venv venv && source venv/bin/activate   # 최초 1회 (이후 작업할 때마다 activate만)
+pip install -r requirements.txt
+cp .env.example .env   # 발급받은 키 입력
+```
+
+`.env` 파일에 토스증권 웹(WTS) → 설정 → Open API 에서 발급받은 키를 넣으세요:
+
+```
+TOSS_CLIENT_ID=...
+TOSS_CLIENT_SECRET=...
+```
+
+## 사용법
+
+```bash
+python main.py token                     # 인증 테스트
+python main.py price 005930 AAPL TSLA    # 현재가 (국내 6자리 / 미국 티커)
+python main.py candles 005930            # 삼성전자 일봉 100개
+python main.py candles AAPL -i 1m -n 30  # 애플 분봉 30개
+
+python main.py accounts                  # 내 계좌 목록 + accountSeq 확인
+python main.py holdings                  # 보유 종목 + 평가금액/손익 (계좌 지정 필요)
+python main.py holdings 005930           # 특정 종목만 필터
+
+python main.py backtest 005930           # MA(5,20) 크로스 전략 백테스트 (일봉 300개)
+python main.py backtest AAPL -s 10 -l 60 -n 500   # 단기10/장기60, 500개로
+python main.py backtest 005930 --fee-bps 5 --slippage-bps 5 --position-pct 0.5
+                                          # 편도 수수료·슬리피지 각 0.05%, 매수 시 현금의 50%만 투입
+python main.py optimize 005930           # MA(short,long) 조합 그리드서치, 상위 10개 출력
+python main.py optimize AAPL --metric sharpe_ratio --top 5 --step 1
+python main.py validate 005930           # 학습 70%/검증 30% walk-forward 과최적화 점검
+
+python main.py backtest 005930 --strategy ibs      # IBS 평균회귀 (저가 근처 마감 시 매수)
+python main.py backtest 005930 --strategy combo    # 추세필터(장기SMA)+RSI(2)+IBS 콤보
+python main.py backtest 005930 --strategy vbo -k 0.6  # 변동성 돌파(래리 윌리엄스)
+python main.py backtest 005930 --strategy vote --min-votes 3  # 신호투표(3종 만장일치)
+python main.py backtest 005930 --strategy portfolio --allocations combo:0.5,vote:0.5
+python main.py backtest 005930 --strategy ma --regime-index KOSPI --regime-ma-period 200
+                                          # 코스피가 200일선 아래인 날은 신규 매수 차단
+python main.py compare 005930            # ma/ibs/combo/vbo/vote/portfolio 한 번에 비교
+
+python main.py signal 005930             # 지금 MA 크로스 신호 확인 (주문 없음)
+python main.py buying-power              # 매수가능금액(KRW/USD) 조회
+python main.py sellable 005930           # 매도가능수량 조회
+python main.py trade 005930 buy          # 매수 미리보기만 (dry-run, 주문 안 나감)
+python main.py trade 005930 buy --live   # 실제 매수 (y/n 확인 후 시장가 주문)
+python main.py trade 005930 sell --live  # 보유 전량 시장가 매도 (y/n 확인)
+python main.py orders                    # 최근 주문 내역
+python main.py orders <orderId>          # 주문 상세
+python main.py cancel <orderId>          # 주문 취소
+```
+
+`holdings`/`trade`/`buying-power` 등 계좌 관련 명령은 계좌를 지정해야 해요.
+`python main.py accounts`로 나온 `accountSeq` 값(계좌번호가 아니라 그 옆의 내부 순번,
+보통 `1`처럼 짧은 숫자)을 `.env`의 `TOSS_ACCOUNT_SEQ`에 넣어주세요:
+
+```
+TOSS_ACCOUNT_SEQ=1
+```
+
+## 4단계 매매 흐름
+
+1. `signal 005930` 으로 지금 매수/매도 신호가 있는지 확인 (주문 안 나감, 완전 안전)
+2. 신호가 BUY/SELL로 나오면 `trade 005930 buy` 로 먼저 dry-run 미리보기 확인
+   (예상 수량·금액이 맞는지, 매수가능금액이 충분한지 확인)
+3. 맞으면 `--live` 를 붙여서 다시 실행 → 터미널에 뜨는 `y/n` 프롬프트에서 `y` 입력
+4. `orders <orderId>` 로 체결됐는지 확인
+
+포지션 사이징은 **고정 금액**이에요. `.env`의 `TRADE_AMOUNT_KRW`(국내, 기본 10만원),
+`TRADE_AMOUNT_USD`(미국, 기본 $70) 안에서 매수가능금액과 비교해 더 작은 쪽으로 매수합니다.
+매도는 항상 **보유 전량**을 매도해요(부분 매도는 아직 미지원).
+
+## 구조
+
+```
+toss_bot/
+├── main.py            # CLI 진입점
+├── toss/
+│   ├── config.py      # .env 로드, 서버 주소, 매매 고정 금액 설정
+│   ├── auth.py        # 토큰 발급 + 만료 10분 전 자동 갱신 (스레드 안전)
+│   ├── client.py      # HTTP 클라이언트: 401 재인증, 429 Retry-After 대기, 5xx 백오프
+│   ├── market.py      # 현재가 / 캔들 / 과거 데이터 페이지네이션 수집
+│   ├── account.py     # 계좌 목록 / 보유 종목·손익 조회
+│   ├── backtest.py    # 전략 6종(ma/ibs/combo/vbo/vote/portfolio) 시뮬레이션(수수료·슬리피지·분할매수)
+│   │                  #   + CAGR/샤프/손익비 등 지표 + 그리드서치·walk-forward + 최신 신호 판정
+│   └── order.py       # 매수가능금액/매도가능수량 조회 + 시장가 주문 생성·조회·취소
+├── webapp/            # 웹 대시보드 (FastAPI + React) — 읽기 전용, 실주문 없음. webapp/README.md 참고
+├── .env.example
+├── test_mock.py       # 오프라인 테스트 (API 키 없이 실행 가능)
+└── requirements.txt
+```
+
+### 웹 대시보드
+
+CLI 대신 브라우저로 백테스트·전략비교·신호확인·계좌현황을 보고 싶다면 `webapp/` 를 쓰세요
+(`webapp/README.md` 에 실행법이 있어요). 로컬 전용·인증 없음·실주문 기능 없음(미리보기까지만)을
+전제로 만들었어요.
+
+## 코드에서 쓰기 (다음 단계 재사용)
+
+```python
+from toss import TossClient, market, account, backtest, order
+
+client = TossClient()
+prices = market.get_prices(client, ["005930", "AAPL"])
+candles = market.get_all_candles(client, "005930", interval="1d", limit=500)  # 백테스팅용
+
+accounts = account.get_accounts(client)                 # accountSeq 확인
+holdings = account.get_holdings(client)                 # .env 의 TOSS_ACCOUNT_SEQ 사용
+
+result = backtest.run_ma_crossover(
+    "005930", candles, short_window=5, long_window=20,
+    fee_bps=5, slippage_bps=5, position_pct=0.5,      # 전부 선택사항, 기본값은 미반영(0, 전액매수)
+    stop_loss_pct=5, take_profit_pct=10,              # 진입가 대비 -5%/+10%에서 종가 기준 즉시 청산
+)
+print(result.total_return_pct, result.cagr_pct, result.sharpe_ratio, result.max_drawdown_pct)
+
+bench = backtest.run_buy_and_hold("005930", candles)  # 그냥 사서 들고만 있었을 때와 비교
+print(result.total_return_pct - bench.total_return_pct, "%p 초과 성과")
+
+ranked = backtest.optimize_ma_crossover("005930", candles, metric="sharpe_ratio")
+best_short, best_long, best_result = ranked[0]  # 격자 탐색 상위 조합 (과최적화 주의)
+
+out = backtest.walk_forward_validate("005930", candles, train_ratio=0.7)
+# out["train_result"]/out["test_result"] 성과가 크게 벌어지면 과최적화 신호
+
+sig = backtest.latest_signal(candles, short_window=5, long_window=20)  # "BUY"/"SELL"/"HOLD"
+
+vote = backtest.run_voting_ensemble("005930", candles)      # MA+MACD+돈치안 투표 앙상블
+port = backtest.run_portfolio("005930", candles)             # combo+vote 50:50 (기본값)
+
+index_candles = market.get_all_index_candles(client, "KOSPI", limit=500)
+filtered_runner = backtest.apply_index_regime_filter(
+    backtest.run_ma_crossover, index_candles, ma_period=200)
+regime_result = filtered_runner("005930", candles)  # 지수 약세 구간엔 신규 매수 안 함
+
+cash = order.get_buying_power(client, "KRW")
+res = order.create_market_order(client, "005930", "BUY", quantity=1)   # 실제 주문!
+```
+
+## 백테스팅 전략 설명
+
+`--strategy` 로 4가지 전략을 고를 수 있어요 (`compare 005930` 으로 한 번에 비교 가능).
+
+| 전략 | 성격 | 핵심 규칙 |
+|---|---|---|
+| `ma` (기본) | 추세추종 | 단기 MA가 장기 MA 상향 돌파 시 매수, 하향 돌파 시 매도 |
+| `ibs` | 평균회귀 | 종가가 그날 저가 근처(IBS 낮음)면 매수, 고가 근처(IBS 높음)면 매도 |
+| `combo` | 필터 스태킹 | 장기 SMA 위(상승추세) + RSI(2) 과매도 + IBS 확인이 겹칠 때만 진입, RSI 회복/최대보유일/손절 중 먼저 오는 조건에서 청산 |
+| `vbo` | 변동성 돌파 | 당일 시가+k×전일 레인지를 목표가로, 돌파 시 매수·익일 시가에 항상 청산(래리 윌리엄스) |
+| `vote` | 신호 투표 앙상블 | MA/MACD/돈치안 3종이 현재 상태를 +1/-1/0 로 투표, 과반(`--min-votes`, 기본 2)이 동의할 때만 진입/청산 — 단독 전략의 횡보장 휩쏘를 줄이는 게 목적 |
+| `portfolio` | 자본 분할 포트폴리오 | 서로 다른 전략들에 자본을 나눠 동시 운용, 각 equity_curve 를 정규화 후 가중 합산 — 상관관계 낮은 전략을 섞을수록 MDD가 줄어드는 효과 (`--allocations combo:0.5,vote:0.5` 형식으로 구성) |
+
+`ma`/`ibs`/`combo`/`vbo`/`vote` 5개 전략에는 `--regime-index KOSPI` 처럼 **지수 레짐 필터**를
+얹을 수 있어요. 지정한 지수가 자기 이평선(`--regime-ma-period`, 기본 200일) 아래인 날은
+신규 매수만 건너뛰고(보유 중인 포지션 청산은 그대로 허용) 시장 전체가 약세일 때 진입을
+자제해 MDD를 줄이는 게 목적이에요. `portfolio` 에는 적용할 수 없어요(내부적으로 여러 전략을
+합산하는 방식이라 단일 필터를 끼워 넣을 지점이 없음).
+
+기본 전략(`ma`)은 **이동평균(MA) 골든/데드크로스**예요. 가장 널리 쓰이는 추세추종 전략이라
+기준선 삼기 좋습니다.
+
+- 단기 이평선이 장기 이평선을 **상향 돌파**(골든크로스) → 매수 (롱온리, 1종목만 보유)
+- 단기 이평선이 장기 이평선을 **하향 돌파**(데드크로스) → 전량 매도
+
+`-s`(단기)/`-l`(장기) 옵션으로 기간을 바꿔가며 여러 종목·구간에 대해 결과를 비교해보세요.
+`optimize` 명령으로 (short, long) 조합을 자동으로 그리드서치할 수도 있어요.
+
+결과에는 총수익률·CAGR(연환산)·최대낙폭(MDD)·샤프비율·승률·손익비(Profit Factor)·
+평균 수익/손실 거래율이 포함되고, 기본적으로 **바이앤홀드(그냥 사서 들고만 있기) 대비 성과**도
+함께 출력돼요(`--no-benchmark`로 생략 가능) — 전략이 그냥 들고만 있는 것보다 나은지가 핵심
+질문이라서요. `--fee-bps`/`--slippage-bps`로 편도 수수료·슬리피지를, `--position-pct`로 분할
+매수 비율(기본 1.0 = 전액매수)을, `--stop-loss`/`--take-profit`으로 진입가 대비 손절/익절
+라인(종가 기준 판정)을 반영할 수 있어요 — 기본값은 모두 미반영(옛 동작과 동일)이라 켜지
+않으면 이전과 똑같이 동작합니다.
+
+아래 항목은 아직 **반영되어 있지 않아요** — 실전 감안 전 참고하세요.
+
+- 국내 매도세 등 세금, 호가 단위 반올림, 체결 실패 가능성
+- 손절/익절은 종가 기준이라 일중 급락에는 반응하지 못함, 복수 종목 동시 보유(5단계에서 다룰 예정)
+- `optimize` 로 고른 파라미터는 같은 데이터에 대한 과최적화(overfitting) 위험이 있어요 —
+  `validate` 명령(학습/검증 구간 분할)으로 다른 구간에서도 통하는지 교차 검증하세요.
+
+## 알아두기
+
+- rate limit: 시세 15회/초, 캔들 20회/초, 계좌 조회 1회/초, 자산 조회 5회/초, 토큰 발급 5회/초,
+  주문 생성/정정/취소 10회/초, 주문 조회 5회/초 — 클라이언트가 429를 받으면 자동 대기 후 재시도합니다.
+- 캔들 interval은 현재 `1m`, `1d` 두 가지만 지원됩니다.
+- `accounts` API는 계좌 지정 헤더가 필요 없지만, `holdings`/`trade`/`orders`/`buying-power`
+  등은 `X-Tossinvest-Account` 헤더(`TOSS_ACCOUNT_SEQ`)가 반드시 필요합니다.
+- 주문 `side`("BUY"/"SELL") 값은 공식 문서에 리터럴로 명시되어 있지 않아 업계 관례를 따라
+  구현했어요. 만약 `trade --live` 실행 시 400 에러가 나면 에러 메시지에 힌트가 있을 거예요 —
+  그 메시지 그대로 알려주시면 바로 고쳐드릴게요.
+- 국내(KR) 종목은 금액 기반 주문(`orderAmount`)을 지원하지 않아 수량으로 환산해서 주문해요.
+  미국(US) 종목은 금액 기반 주문이 가능해서 달러 금액을 그대로 사용해요.
+- `python test_mock.py` 로 API 키 없이도 인증·재시도·백테스트·주문 검증 로직을 확인할 수 있어요.

@@ -1,0 +1,127 @@
+"""시세 조회 API (1단계 범위).
+
+rate limit: 시세 초당 15회, 캔들 초당 20회
+symbol 표기: 국내 6자리 코드("005930"), 미국 티커("AAPL")
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from .client import TossClient
+
+
+def get_prices(client: TossClient, symbols: list[str]) -> list[dict[str, Any]]:
+    """현재가 조회. 한 번에 최대 200개 종목.
+
+    반환 항목 예: {"symbol": "005930", "timestamp": ..., "lastPrice": ..., "currency": ...}
+    """
+    if not symbols:
+        return []
+    if len(symbols) > 200:
+        raise ValueError("현재가 조회는 한 번에 최대 200개 종목까지 가능해요.")
+    data = client.get("/api/v1/prices", params={"symbols": ",".join(symbols)})
+    return data.get("result", []) if isinstance(data, dict) else data
+
+
+def get_candles(
+    client: TossClient,
+    symbol: str,
+    interval: str = "1d",   # "1m" | "1d"
+    count: int = 100,        # 최대 200
+    before: str | None = None,  # ISO 8601, 페이지네이션용
+    adjusted: bool = True,
+) -> dict[str, Any]:
+    """캔들(봉) 조회.
+
+    반환: {"candles": [{timestamp, openPrice, highPrice, lowPrice, closePrice, volume, currency}, ...],
+           "nextBefore": "..." 또는 None}
+    nextBefore 를 before 파라미터로 넘기면 다음 페이지를 조회할 수 있다.
+    """
+    if interval not in ("1m", "1d"):
+        raise ValueError("interval 은 '1m' 또는 '1d' 만 지원돼요.")
+    if not 1 <= count <= 200:
+        raise ValueError("count 는 1~200 사이여야 해요.")
+    params: dict[str, Any] = {
+        "symbol": symbol,
+        "interval": interval,
+        "count": count,
+        "adjusted": str(adjusted).lower(),
+    }
+    if before:
+        params["before"] = before
+    data = client.get("/api/v1/candles", params=params)
+    result = data.get("result") if isinstance(data, dict) else None
+    # result 가 리스트로 오는 스펙([CandlePageResponse])과 객체로 오는 경우 모두 처리
+    if isinstance(result, list):
+        return result[0] if result else {"candles": [], "nextBefore": None}
+    return result or {"candles": [], "nextBefore": None}
+
+
+def get_all_candles(
+    client: TossClient,
+    symbol: str,
+    interval: str = "1d",
+    limit: int = 1000,
+) -> list[dict[str, Any]]:
+    """페이지네이션을 따라가며 과거 캔들을 limit 개까지 수집 (백테스팅용)."""
+    candles: list[dict[str, Any]] = []
+    before: str | None = None
+    while len(candles) < limit:
+        page = get_candles(client, symbol, interval,
+                           count=min(200, limit - len(candles)), before=before)
+        batch = page.get("candles", [])
+        if not batch:
+            break
+        candles.extend(batch)
+        before = page.get("nextBefore")
+        if not before:
+            break
+    return candles
+
+
+def get_index_candles(
+    client: TossClient,
+    index_symbol: str,
+    interval: str = "1d",
+    count: int = 100,
+    before: str | None = None,
+) -> dict[str, Any]:
+    """지수(코스피·나스닥 등) 캔들 조회. get_candles 와 응답 형태가 같다.
+
+    index_symbol: 지수 코드 — 정확한 코드는 개발자센터 문서(market-indicators) 참고.
+    backtest.build_regime_filter() 로 레짐(추세) 필터를 만들 때 쓴다.
+    """
+    if interval not in ("1m", "1d"):
+        raise ValueError("interval 은 '1m' 또는 '1d' 만 지원돼요.")
+    if not 1 <= count <= 200:
+        raise ValueError("count 는 1~200 사이여야 해요.")
+    params: dict[str, Any] = {"interval": interval, "count": count}
+    if before:
+        params["before"] = before
+    data = client.get(f"/api/v1/market-indicators/{index_symbol}/candles", params=params)
+    result = data.get("result") if isinstance(data, dict) else None
+    if isinstance(result, list):
+        return result[0] if result else {"candles": [], "nextBefore": None}
+    return result or {"candles": [], "nextBefore": None}
+
+
+def get_all_index_candles(
+    client: TossClient,
+    index_symbol: str,
+    interval: str = "1d",
+    limit: int = 1000,
+) -> list[dict[str, Any]]:
+    """get_all_candles 와 동일한 페이지네이션 방식으로 지수 캔들을 limit 개까지 수집."""
+    candles: list[dict[str, Any]] = []
+    before: str | None = None
+    while len(candles) < limit:
+        page = get_index_candles(client, index_symbol, interval,
+                                 count=min(200, limit - len(candles)), before=before)
+        batch = page.get("candles", [])
+        if not batch:
+            break
+        candles.extend(batch)
+        before = page.get("nextBefore")
+        if not before:
+            break
+    return candles

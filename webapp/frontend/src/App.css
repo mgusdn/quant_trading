@@ -1,0 +1,14 @@
+.page-enter {
+  animation: page-fade 0.18s ease;
+}
+
+@keyframes page-fade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

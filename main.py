@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""토스증권 Open API 1~4단계: 시세·계좌 조회 + 백테스팅 + 수동 확인 매매 CLI.
+
+사용법:
+    python main.py token                      # 토큰 발급 테스트
+    python main.py price 005930 AAPL          # 현재가 (여러 종목 가능)
+    python main.py candles 005930             # 일봉 100개
+    python main.py candles AAPL -i 1m -n 30   # 분봉 30개
+    python main.py accounts                   # 내 계좌 목록 + accountSeq 확인
+    python main.py holdings                   # 보유 종목 + 손익 (.env 의 TOSS_ACCOUNT_SEQ 필요)
+    python main.py backtest 005930            # MA(5,20) 크로스 전략 백테스트 (일봉 300개)
+    python main.py backtest AAPL -s 10 -l 60 -n 500
+    python main.py backtest 005930 --fee-bps 5 --slippage-bps 5 --position-pct 0.5
+    python main.py backtest 005930 --stop-loss 5 --take-profit 10  # 손절/익절 라인 적용
+    python main.py optimize 005930            # MA(short,long) 조합 그리드서치, 상위 10개 출력
+    python main.py optimize AAPL --metric sharpe_ratio --top 5
+    python main.py validate 005930           # 학습 70%/검증 30%로 나눠 과최적화 여부 점검
+    python main.py backtest 005930 --strategy ibs     # IBS 평균회귀
+    python main.py backtest 005930 --strategy combo   # 추세필터+RSI(2)+IBS 콤보
+    python main.py backtest 005930 --strategy vbo -k 0.6  # 변동성 돌파
+    python main.py compare 005930            # ma/ibs/combo/vbo + 바이앤홀드 성과 한 번에 비교
+
+    ── 4단계: 수동 확인 매매 (계좌 지정 필요) ──
+    python main.py signal 005930               # 지금 MA 크로스 신호가 있는지만 확인 (주문 없음)
+    python main.py buying-power                # 매수가능금액 (KRW/USD) 조회
+    python main.py sellable 005930             # 매도가능수량 조회
+    python main.py trade 005930 buy            # 매수 미리보기만 (기본은 dry-run, 주문 안 나감)
+    python main.py trade 005930 buy --live     # 실제 매수 (y/n 확인 후 시장가 주문)
+    python main.py trade 005930 sell --live    # 보유 전량 시장가 매도 (y/n 확인)
+    python main.py orders                      # 최근 주문 내역
+    python main.py orders <orderId>             # 주문 상세
+    python main.py cancel <orderId>              # 주문 취소
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+
+from toss import TossClient, market, account, backtest, order
+
+
+def cmd_token(client: TossClient, _args) -> None:
+    token = client.tokens.get_token()
+    print(f"✅ 토큰 발급 성공: {token[:16]}... (전체 {len(token)}자)")
+
+
+def cmd_price(client: TossClient, args) -> None:
+    rows = market.get_prices(client, args.symbols)
+    if not rows:
+        print("결과가 없어요. 종목 코드를 확인해 주세요.")
+        return
+    print(f"{'종목':<10} {'현재가':>15} {'통화':>5}  시각")
+    print("-" * 55)
+    for r in rows:
+        price = r.get("lastPrice")
+        price_s = f"{float(price):,.2f}" if price is not None else "-"
+        print(f"{r.get('symbol', '-'):<10} {price_s:>15} "
+              f"{str(r.get('currency', '-')):>5}  {r.get('timestamp', '-')}")
+
+
+def cmd_candles(client: TossClient, args) -> None:
+    page = market.get_candles(client, args.symbol, args.interval, args.count)
+    candles = page.get("candles", [])
+    if not candles:
+        print("캔들 데이터가 없어요.")
+        return
+    print(f"{args.symbol} {args.interval} 캔들 {len(candles)}개")
+    print(f"{'시각':<26} {'시가':>12} {'고가':>12} {'저가':>12} {'종가':>12} {'거래량':>14}")
+    print("-" * 95)
+    for c in candles:
+        print(f"{str(c.get('timestamp', '-')):<26} "
+              f"{_num(c.get('openPrice')):>12} {_num(c.get('highPrice')):>12} "
+              f"{_num(c.get('lowPrice')):>12} {_num(c.get('closePrice')):>12} "
+              f"{_num(c.get('volume')):>14}")
+    if page.get("nextBefore"):
+        print(f"\n(더 과거 데이터: before={page['nextBefore']})")
+
+
+def _num(v) -> str:
+    try:
+        return f"{float(v):,.2f}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def cmd_accounts(client: TossClient, _args) -> None:
+    rows = account.get_accounts(client)
+    if not rows:
+        print("연결된 계좌가 없어요.")
+        return
+    print(f"{'계좌번호':<16} {'accountSeq':>12}  계좌유형")
+    print("-" * 45)
+    for r in rows:
+        print(f"{r.get('accountNo', '-'):<16} {r.get('accountSeq', '-'):>12}  "
+              f"{r.get('accountType', '-')}")
+    print("\n💡 위 accountSeq 값을 .env 의 TOSS_ACCOUNT_SEQ 에 넣으면 "
+          "holdings 등 계좌 관련 API를 쓸 수 있어요.")
+
+
+def cmd_holdings(client: TossClient, args) -> None:
+    ov = account.get_holdings(client, args.symbol)
+    items = ov.get("items", [])
+    pl = ov.get("profitLoss") or {}
+    mv = ov.get("marketValue") or {}
+    print(f"평가금액: {_num(mv.get('amount'))}   "
+          f"손익: {_num(pl.get('amount'))} ({_pct(pl.get('rate'))})")
+    if not items:
+        print("보유 종목이 없어요.")
+        return
+    print("-" * 90)
+    print(f"{'종목':<8} {'종목명':<14} {'수량':>10} {'현재가':>12} {'평단가':>12} {'손익률':>8}")
+    print("-" * 90)
+    for it in items:
+        item_pl = it.get("profitLoss") or {}
+        print(f"{it.get('symbol', '-'):<8} {str(it.get('name', '-'))[:14]:<14} "
+              f"{_num(it.get('quantity')):>10} {_num(it.get('lastPrice')):>12} "
+              f"{_num(it.get('averagePurchasePrice')):>12} {_pct(item_pl.get('rate')):>8}")
+
+
+def _pct(v) -> str:
+    try:
+        return f"{float(v) * 100:+.2f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+# 200일선 등 장기 지표를 쓰는 전략은 데이터가 부족하면 무의미해서 수집량을 자동 상향한다.
+STRATEGY_MIN_COUNT = {"combo": 400, "vote": 400, "portfolio": 400}
+
+
+def _parse_allocations(raw: str) -> dict[str, float]:
+    """"combo:0.5,vote:0.5" 형식 문자열을 {"combo":0.5,"vote":0.5} 로 파싱."""
+    allocations: dict[str, float] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"'전략:비중' 형식이어야 해요 (예: combo:0.5): '{part}'")
+        key, _, weight = part.partition(":")
+        allocations[key.strip()] = float(weight)
+    return allocations
+
+
+def _strategy_kwargs(strategy: str, args) -> dict:
+    if strategy == "portfolio":
+        return {"allocations": _parse_allocations(args.allocations)}
+    common = dict(fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+                  position_pct=args.position_pct)
+    if strategy == "ma":
+        return {**common, "short_window": args.short, "long_window": args.long,
+                "stop_loss_pct": args.stop_loss, "take_profit_pct": args.take_profit}
+    if strategy == "ibs":
+        return {**common, "buy_threshold": args.ibs_buy, "sell_threshold": args.ibs_sell}
+    if strategy == "combo":
+        return {**common, "ma_filter": args.ma_filter, "rsi_period": args.rsi_period,
+                "rsi_buy": args.rsi_buy, "rsi_sell": args.rsi_sell,
+                "ibs_buy": args.combo_ibs_buy, "max_hold_days": args.max_hold_days,
+                "stop_loss_pct": args.combo_stop_loss}
+    if strategy == "vbo":
+        return {**common, "k": args.k}
+    if strategy == "vote":
+        return {**common, "min_votes": args.min_votes,
+                "ma_short": args.vote_ma_short, "ma_long": args.vote_ma_long,
+                "macd_fast": args.macd_fast, "macd_slow": args.macd_slow,
+                "macd_signal": args.macd_signal,
+                "donchian_entry": args.donchian_entry, "donchian_exit": args.donchian_exit}
+    raise ValueError(f"알 수 없는 전략: {strategy}")
+
+
+REGIME_SUPPORTED_STRATEGIES = {"ma", "ibs", "combo", "vbo", "vote"}
+
+
+def cmd_backtest(client: TossClient, args) -> None:
+    count = max(args.count, STRATEGY_MIN_COUNT.get(args.strategy, 0))
+    if count != args.count:
+        print(f"'{args.strategy}' 전략은 장기 지표를 써서 수집량을 {args.count} → {count}로 올려요.")
+    print(f"{args.symbol} 일봉 {count}개 수집 중...")
+    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
+
+    runner = backtest.STRATEGY_RUNNERS[args.strategy]
+    if args.regime_index:
+        if args.strategy not in REGIME_SUPPORTED_STRATEGIES:
+            print(f"⚠️  '{args.strategy}' 전략은 --regime-index 를 지원하지 않아요 "
+                  f"(지원: {', '.join(sorted(REGIME_SUPPORTED_STRATEGIES))}). 필터 없이 진행해요.")
+        else:
+            print(f"지수 {args.regime_index} 캔들 수집 중... (레짐 필터, MA{args.regime_ma_period})")
+            index_candles = market.get_all_index_candles(
+                client, args.regime_index, interval="1d",
+                limit=max(count, args.regime_ma_period + 50),
+            )
+            runner = backtest.apply_index_regime_filter(
+                runner, index_candles, ma_period=args.regime_ma_period,
+            )
+
+    result = runner(args.symbol, candles, **_strategy_kwargs(args.strategy, args))
+    _print_backtest_result(result, len(candles))
+
+    if not args.no_benchmark:
+        bench = backtest.run_buy_and_hold(
+            args.symbol, candles, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+        )
+        diff = result.total_return_pct - bench.total_return_pct
+        print(f"\n바이앤홀드 대비: {'+' if diff >= 0 else ''}{diff:.2f}%p "
+              f"(바이앤홀드 {bench.total_return_pct:+.2f}%)")
+
+    if args.fee_bps == 0 and args.slippage_bps == 0:
+        print("\n⚠️  단순 시뮬레이션이에요 (수수료·세금·슬리피지 미반영, "
+              "--fee-bps/--slippage-bps 로 반영 가능). "
+              "실전 적용 전 반드시 다른 종목/구간으로도 검증하세요.")
+    else:
+        print("\n⚠️  국내 매도세 등 세금은 여전히 미반영이에요. "
+              "실전 적용 전 반드시 다른 종목/구간으로도 검증하세요.")
+
+
+def _print_backtest_result(result: backtest.BacktestResult, candle_count: int) -> None:
+    label = backtest.STRATEGY_LABELS.get(result.strategy, result.strategy)
+    header = f"{label} MA({result.short_window},{result.long_window})" \
+        if result.strategy == "ma" else label
+    print(f"\n=== {result.symbol} {header} 백테스트 ===")
+    print(f"기간: {len(result.equity_curve)}거래일 (수집된 캔들 {candle_count}개)")
+    print(f"총 수익률   : {result.total_return_pct:+.2f}%")
+    if result.cagr_pct is not None:
+        print(f"연환산(CAGR): {result.cagr_pct:+.2f}%")
+    print(f"최대 낙폭   : -{result.max_drawdown_pct:.2f}%")
+    if result.sharpe_ratio is not None:
+        print(f"샤프비율    : {result.sharpe_ratio:.2f}")
+    closed = result.closed_trades
+    print(f"거래 횟수   : {len(closed)}회 (미청산 {len(result.trades) - len(closed)}건)")
+    if result.win_rate_pct is not None:
+        print(f"승률        : {result.win_rate_pct:.1f}%")
+    if result.profit_factor is not None:
+        print(f"손익비(PF)  : {result.profit_factor:.2f}")
+    if result.avg_win_pct is not None:
+        print(f"평균 수익거래: {result.avg_win_pct:+.2f}%")
+    if result.avg_loss_pct is not None:
+        print(f"평균 손실거래: {result.avg_loss_pct:+.2f}%")
+
+    if closed:
+        print("\n최근 거래 내역:")
+        print(f"{'진입시각':<26} {'진입가':>12} {'청산시각':<26} {'청산가':>12} {'수익률':>8}")
+        print("-" * 90)
+        for t in closed[-10:]:
+            print(f"{t.entry_time:<26} {t.entry_price:>12,.2f} "
+                  f"{t.exit_time:<26} {t.exit_price:>12,.2f} {t.return_pct:>+7.2f}%")
+
+
+def cmd_compare(client: TossClient, args) -> None:
+    count = max(args.count, max(STRATEGY_MIN_COUNT.values()))
+    print(f"{args.symbol} 일봉 {count}개 수집 중... (모든 전략 비교)")
+    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
+
+    print(f"\n=== {args.symbol} 전략 비교 (캔들 {len(candles)}개) ===")
+    print(f"{'전략':<28} {'수익률':>10} {'MDD':>8} {'거래수':>6} {'승률':>8}")
+    print("-" * 66)
+    bench = backtest.run_buy_and_hold(args.symbol, candles)
+    print(f"{'바이앤홀드(기준선)':<28} {bench.total_return_pct:>9.2f}% "
+          f"{bench.max_drawdown_pct:>7.2f}% {'-':>6} {'-':>8}")
+    for key, runner in backtest.STRATEGY_RUNNERS.items():
+        label = backtest.STRATEGY_LABELS[key]
+        try:
+            result = runner(args.symbol, candles)
+        except ValueError as e:
+            print(f"{label:<28} 스킵 ({e})")
+            continue
+        win_rate = f"{result.win_rate_pct:.1f}%" if result.win_rate_pct is not None else "-"
+        print(f"{label:<28} {result.total_return_pct:>9.2f}% {result.max_drawdown_pct:>7.2f}% "
+              f"{len(result.closed_trades):>6} {win_rate:>8}")
+
+    print("\n⚠️  각 전략 기본 파라미터 기준이에요. 실전 적용 전 --strategy 옵션으로 개별 검증하세요.")
+
+
+def cmd_optimize(client: TossClient, args) -> None:
+    print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
+    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
+    print(f"MA(short,long) 조합 탐색 중... (short {args.short_min}~{args.short_max}, "
+          f"long {args.long_min}~{args.long_max}, 기준 {args.metric})")
+    ranked = backtest.optimize_ma_crossover(
+        args.symbol, candles,
+        short_windows=list(range(args.short_min, args.short_max + 1, args.step)),
+        long_windows=list(range(args.long_min, args.long_max + 1, args.step)),
+        metric=args.metric,
+        fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+    )
+    if not ranked:
+        print("유효한 (short, long) 조합이 없어요 (short < long 조건을 만족하는 조합이 없음).")
+        return
+
+    print(f"\n=== 상위 {min(args.top, len(ranked))}개 조합 (기준: {args.metric}) ===")
+    print(f"{'순위':<4} {'short':>6} {'long':>6} {'총수익률':>10} {'MDD':>8} {'샤프':>7} {'거래수':>6}")
+    print("-" * 60)
+    for rank, (s, l, r) in enumerate(ranked[: args.top], start=1):
+        sharpe = f"{r.sharpe_ratio:.2f}" if r.sharpe_ratio is not None else "-"
+        print(f"{rank:<4} {s:>6} {l:>6} {r.total_return_pct:>9.2f}% "
+              f"{r.max_drawdown_pct:>7.2f}% {sharpe:>7} {len(r.closed_trades):>6}")
+
+    print("\n⚠️  같은 데이터로 고른 최적 파라미터는 과최적화(overfitting) 위험이 있어요. "
+          "다른 종목/구간으로 반드시 교차 검증하세요 (validate 명령 참고).")
+
+
+def cmd_validate(client: TossClient, args) -> None:
+    print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
+    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
+    print(f"학습 {args.train_ratio:.0%} / 검증 {1 - args.train_ratio:.0%} 로 나눠 "
+          f"학습 구간에서 최적 파라미터를 고른 뒤 검증 구간에서 재검증 중...")
+    out = backtest.walk_forward_validate(
+        args.symbol, candles, train_ratio=args.train_ratio,
+        short_windows=list(range(args.short_min, args.short_max + 1, args.step)),
+        long_windows=list(range(args.long_min, args.long_max + 1, args.step)),
+        metric=args.metric,
+        fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+    )
+    train, test = out["train_result"], out["test_result"]
+    print(f"\n선택된 파라미터: MA({out['short_window']},{out['long_window']}) "
+          f"(학습 구간 기준 {args.metric} 최고)")
+    print(f"{'구간':<8} {'총수익률':>10} {'MDD':>8} {'샤프':>7} {'거래수':>6}")
+    print("-" * 45)
+    train_sharpe = f"{train.sharpe_ratio:.2f}" if train.sharpe_ratio is not None else "-"
+    print(f"{'학습':<8} {train.total_return_pct:>9.2f}% {train.max_drawdown_pct:>7.2f}% "
+          f"{train_sharpe:>7} {len(train.closed_trades):>6}")
+    if test is not None:
+        test_sharpe = f"{test.sharpe_ratio:.2f}" if test.sharpe_ratio is not None else "-"
+        print(f"{'검증':<8} {test.total_return_pct:>9.2f}% {test.max_drawdown_pct:>7.2f}% "
+              f"{test_sharpe:>7} {len(test.closed_trades):>6}")
+        if test.total_return_pct < train.total_return_pct * 0.5:
+            print("\n⚠️  검증 구간 성과가 학습 구간보다 많이 낮아요 — 과최적화 신호일 수 있어요. "
+                  "이 파라미터를 실전에 그대로 쓰지 마세요.")
+    else:
+        print("검증     캔들 부족으로 계산 불가 (--count 를 늘려보세요)")
+
+
+def cmd_signal(client: TossClient, args) -> None:
+    candles = market.get_all_candles(client, args.symbol, interval="1d",
+                                     limit=max(args.long * 3, 100))
+    sig = backtest.latest_signal(candles, args.short, args.long)
+    icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "⚪"}[sig]
+    print(f"{icon} {args.symbol} MA({args.short},{args.long}) 현재 신호: {sig}")
+    if sig != "HOLD":
+        print(f"→ 실제로 매매하려면: python main.py trade {args.symbol} "
+              f"{'buy' if sig == 'BUY' else 'sell'} --live")
+
+
+def cmd_buying_power(client: TossClient, _args) -> None:
+    krw = order.get_buying_power(client, "KRW")
+    usd = order.get_buying_power(client, "USD")
+    print(f"매수가능금액 (KRW): {krw:,.0f}원")
+    print(f"매수가능금액 (USD): ${usd:,.2f}")
+
+
+def cmd_sellable(client: TossClient, args) -> None:
+    qty = order.get_sellable_quantity(client, args.symbol)
+    print(f"{args.symbol} 매도가능수량: {qty:,g}주")
+
+
+def cmd_trade(client: TossClient, args) -> None:
+    symbol, side = args.symbol, args.side.upper()
+
+    preview = order.preview_market_order(client, symbol, side)
+    if side == "SELL" and preview["quantity"] == 0:
+        print(f"{symbol} {preview['note']}")
+        return
+    if preview["buying_power"] is not None:
+        bp_str = (f"{preview['buying_power']:,.0f}원" if preview["buying_power_currency"] == "KRW"
+                  else f"${preview['buying_power']:,.2f}")
+        print(f"[미리보기] {preview['note']} (매수가능금액 {bp_str})")
+    else:
+        print(f"[미리보기] {preview['note']}")
+    order_kwargs = (
+        {"quantity": preview["quantity"]} if preview["quantity"] is not None
+        else {"order_amount": preview["order_amount"]}
+    )
+
+    if not args.live:
+        print("\n💡 지금은 dry-run이에요 (실제 주문 안 나감). "
+              "실제로 주문하려면 `--live` 옵션을 추가하세요.")
+        return
+
+    print("\n⚠️  이 주문은 실제 계좌에서 실제 돈으로 체결돼요.")
+    answer = input("정말 주문할까요? (y/n): ").strip().lower()
+    if answer != "y":
+        print("취소했어요.")
+        return
+
+    result = order.create_market_order(client, symbol, side, **order_kwargs)
+    print(f"✅ 주문 접수 완료: orderId={result.get('orderId')}")
+    print("체결 여부는 `python main.py orders <orderId>` 로 확인하세요.")
+
+
+def cmd_orders(client: TossClient, args) -> None:
+    if args.order_id:
+        o = order.get_order(client, args.order_id)
+        print(o)
+        return
+    rows = order.get_orders(client)
+    if not rows:
+        print("주문 내역이 없어요.")
+        return
+    for o in rows:
+        print(o)
+
+
+def cmd_cancel(client: TossClient, args) -> None:
+    result = order.cancel_order(client, args.order_id)
+    print(f"✅ 취소 요청 완료: {result}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="토스증권 Open API 시세 조회")
+    parser.add_argument("-v", "--verbose", action="store_true", help="디버그 로그")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("token", help="토큰 발급 테스트")
+
+    p_price = sub.add_parser("price", help="현재가 조회")
+    p_price.add_argument("symbols", nargs="+",
+                         help="종목 코드 (국내: 005930, 미국: AAPL)")
+
+    p_candles = sub.add_parser("candles", help="캔들 조회")
+    p_candles.add_argument("symbol", help="종목 코드")
+    p_candles.add_argument("-i", "--interval", default="1d", choices=["1m", "1d"])
+    p_candles.add_argument("-n", "--count", type=int, default=100)
+
+    sub.add_parser("accounts", help="내 계좌 목록 조회 (accountSeq 확인용)")
+
+    p_holdings = sub.add_parser("holdings", help="보유 종목 + 손익 조회")
+    p_holdings.add_argument("symbol", nargs="?", default=None, help="특정 종목만 필터 (선택)")
+
+    p_bt = sub.add_parser("backtest", help="전략 백테스트 (ma/ibs/combo/vbo)")
+    p_bt.add_argument("symbol", help="종목 코드")
+    p_bt.add_argument("--strategy", default="ma",
+                       choices=["ma", "ibs", "combo", "vbo", "vote", "portfolio"],
+                       help="백테스트할 전략 (기본 ma)")
+    p_bt.add_argument("-n", "--count", type=int, default=300, help="수집할 일봉 개수 (기본 300)")
+    p_bt.add_argument("--fee-bps", type=float, default=0.0,
+                       help="매수/매도 편도 수수료 bp, 1bp=0.01%% (기본 0)")
+    p_bt.add_argument("--slippage-bps", type=float, default=0.0,
+                       help="매수/매도 편도 슬리피지 bp (기본 0)")
+    p_bt.add_argument("--position-pct", type=float, default=1.0,
+                       help="매수 시 가용 현금 대비 투입 비율, 0~1 (기본 1.0 = 전액매수)")
+    p_bt.add_argument("--no-benchmark", action="store_true",
+                       help="바이앤홀드 벤치마크 비교를 생략")
+    # ma 전용
+    p_bt.add_argument("-s", "--short", type=int, default=5, help="[ma] 단기 이평 기간 (기본 5)")
+    p_bt.add_argument("-l", "--long", type=int, default=20, help="[ma] 장기 이평 기간 (기본 20)")
+    p_bt.add_argument("--stop-loss", type=float, default=None, metavar="PCT",
+                       help="[ma] 진입가 대비 이 %% 하락 시 즉시 손절 (예: 5). 기본 미사용")
+    p_bt.add_argument("--take-profit", type=float, default=None, metavar="PCT",
+                       help="[ma] 진입가 대비 이 %% 상승 시 즉시 익절 (예: 10). 기본 미사용")
+    # ibs 전용
+    p_bt.add_argument("--ibs-buy", type=float, default=0.2, help="[ibs] 매수 임계값 (기본 0.2)")
+    p_bt.add_argument("--ibs-sell", type=float, default=0.8, help="[ibs] 매도 임계값 (기본 0.8)")
+    # combo 전용
+    p_bt.add_argument("--ma-filter", type=int, default=200, help="[combo] 추세 필터 기간 (기본 200)")
+    p_bt.add_argument("--rsi-period", type=int, default=2, help="[combo] RSI 기간 (기본 2)")
+    p_bt.add_argument("--rsi-buy", type=float, default=10.0, help="[combo] RSI 매수 임계값 (기본 10)")
+    p_bt.add_argument("--rsi-sell", type=float, default=70.0, help="[combo] RSI 매도 임계값 (기본 70)")
+    p_bt.add_argument("--combo-ibs-buy", type=float, default=0.2,
+                       help="[combo] IBS 확인 임계값 (기본 0.2)")
+    p_bt.add_argument("--max-hold-days", type=int, default=5, help="[combo] 최대 보유일수 (기본 5)")
+    p_bt.add_argument("--combo-stop-loss", type=float, default=-4.0, metavar="PCT",
+                       help="[combo] 손절 기준 %%, 음수로 입력 (기본 -4.0)")
+    # vbo 전용
+    p_bt.add_argument("-k", type=float, default=0.5, help="[vbo] 변동성 돌파 계수 (기본 0.5)")
+    # vote 전용
+    p_bt.add_argument("--min-votes", type=int, default=2,
+                       help="[vote] 매매에 필요한 과반 투표 수, 1~3 (기본 2)")
+    p_bt.add_argument("--vote-ma-short", type=int, default=5, help="[vote] MA 단기 (기본 5)")
+    p_bt.add_argument("--vote-ma-long", type=int, default=20, help="[vote] MA 장기 (기본 20)")
+    p_bt.add_argument("--macd-fast", type=int, default=12, help="[vote] MACD 단기 (기본 12)")
+    p_bt.add_argument("--macd-slow", type=int, default=26, help="[vote] MACD 장기 (기본 26)")
+    p_bt.add_argument("--macd-signal", type=int, default=9, help="[vote] MACD 시그널 (기본 9)")
+    p_bt.add_argument("--donchian-entry", type=int, default=20,
+                       help="[vote] 돈치안 진입 채널 기간 (기본 20)")
+    p_bt.add_argument("--donchian-exit", type=int, default=10,
+                       help="[vote] 돈치안 이탈 채널 기간 (기본 10)")
+    # portfolio 전용
+    p_bt.add_argument("--allocations", default="combo:0.5,vote:0.5",
+                       help="[portfolio] '전략:비중' 콤마 구분, 합 1.0 (기본 combo:0.5,vote:0.5)")
+    # 지수 레짐 필터 (ma/ibs/combo/vbo/vote 전용)
+    p_bt.add_argument("--regime-index", default=None, metavar="SYMBOL",
+                       help="지수 코드를 주면 그 지수가 이평선 아래인 날엔 신규 매수를 건너뜀 "
+                            "(보유분 청산은 그대로 허용). 기본 미사용")
+    p_bt.add_argument("--regime-ma-period", type=int, default=200,
+                       help="레짐 필터 기준 지수 이평선 기간 (기본 200)")
+
+    p_opt = sub.add_parser("optimize", help="MA(short,long) 파라미터 그리드서치")
+    p_opt.add_argument("symbol", help="종목 코드")
+    p_opt.add_argument("-n", "--count", type=int, default=300, help="수집할 일봉 개수 (기본 300)")
+    p_opt.add_argument("--short-min", type=int, default=3)
+    p_opt.add_argument("--short-max", type=int, default=13)
+    p_opt.add_argument("--long-min", type=int, default=15)
+    p_opt.add_argument("--long-max", type=int, default=60)
+    p_opt.add_argument("--step", type=int, default=2, help="탐색 간격 (기본 2)")
+    p_opt.add_argument("--metric", default="total_return_pct",
+                        choices=["total_return_pct", "sharpe_ratio", "cagr_pct"],
+                        help="정렬 기준 (기본 total_return_pct)")
+    p_opt.add_argument("--top", type=int, default=10, help="출력할 상위 조합 개수 (기본 10)")
+    p_opt.add_argument("--fee-bps", type=float, default=0.0)
+    p_opt.add_argument("--slippage-bps", type=float, default=0.0)
+
+    p_val = sub.add_parser("validate", help="학습/검증 구간 분할로 과최적화 여부 점검 (walk-forward)")
+    p_val.add_argument("symbol", help="종목 코드")
+    p_val.add_argument("-n", "--count", type=int, default=300, help="수집할 일봉 개수 (기본 300)")
+    p_val.add_argument("--train-ratio", type=float, default=0.7,
+                        help="학습 구간 비율, 0~1 (기본 0.7)")
+    p_val.add_argument("--short-min", type=int, default=3)
+    p_val.add_argument("--short-max", type=int, default=13)
+    p_val.add_argument("--long-min", type=int, default=15)
+    p_val.add_argument("--long-max", type=int, default=60)
+    p_val.add_argument("--step", type=int, default=2, help="탐색 간격 (기본 2)")
+    p_val.add_argument("--metric", default="total_return_pct",
+                        choices=["total_return_pct", "sharpe_ratio", "cagr_pct"])
+    p_val.add_argument("--fee-bps", type=float, default=0.0)
+    p_val.add_argument("--slippage-bps", type=float, default=0.0)
+
+    p_cmp = sub.add_parser("compare", help="전략(ma/ibs/combo/vbo) 성과 한 번에 비교")
+    p_cmp.add_argument("symbol", help="종목 코드")
+    p_cmp.add_argument("-n", "--count", type=int, default=400,
+                        help="수집할 일봉 개수 (기본 400, 장기 지표 전략 감안)")
+
+    p_sig = sub.add_parser("signal", help="지금 MA 크로스 신호 확인 (주문 없음)")
+    p_sig.add_argument("symbol", help="종목 코드")
+    p_sig.add_argument("-s", "--short", type=int, default=5)
+    p_sig.add_argument("-l", "--long", type=int, default=20)
+
+    sub.add_parser("buying-power", help="매수가능금액(KRW/USD) 조회")
+
+    p_sellable = sub.add_parser("sellable", help="매도가능수량 조회")
+    p_sellable.add_argument("symbol", help="종목 코드")
+
+    p_trade = sub.add_parser("trade", help="시장가 매수/매도 (기본 dry-run)")
+    p_trade.add_argument("symbol", help="종목 코드")
+    p_trade.add_argument("side", choices=["buy", "sell"], help="buy 또는 sell")
+    p_trade.add_argument("--live", action="store_true",
+                         help="실제 주문 전송 (없으면 미리보기만 하고 끝남)")
+
+    p_orders = sub.add_parser("orders", help="주문 내역 조회")
+    p_orders.add_argument("order_id", nargs="?", default=None, help="특정 주문 상세 (선택)")
+
+    p_cancel = sub.add_parser("cancel", help="주문 취소")
+    p_cancel.add_argument("order_id", help="취소할 주문 ID")
+
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    try:
+        client = TossClient()
+        {
+            "token": cmd_token, "price": cmd_price, "candles": cmd_candles,
+            "accounts": cmd_accounts, "holdings": cmd_holdings,
+            "backtest": cmd_backtest, "optimize": cmd_optimize, "validate": cmd_validate,
+            "compare": cmd_compare, "signal": cmd_signal,
+            "buying-power": cmd_buying_power, "sellable": cmd_sellable,
+            "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
+        }[args.command](client, args)
+        return 0
+    except Exception as e:  # noqa: BLE001
+        print(f"❌ 오류: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

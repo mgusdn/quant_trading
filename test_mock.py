@@ -1,0 +1,731 @@
+"""오프라인 mock 테스트: 실제 API 없이 인증·재시도·파싱 로직 검증."""
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, timedelta
+from unittest import mock
+
+from toss import TossClient, market, account, backtest, order
+from toss.config import Credentials
+
+
+class FakeResp:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code = status
+        self._body = body or {}
+        self.headers = headers or {}
+        self.content = json.dumps(self._body).encode()
+        self.text = json.dumps(self._body)
+
+    def json(self):
+        return self._body
+
+
+def make_client():
+    return TossClient(creds=Credentials("id", "secret", "12345"))
+
+
+def test_token_and_prices():
+    c = make_client()
+    calls = []
+
+    def fake_request(method, url, **kw):
+        calls.append((method, url))
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok123", "expires_in": 3600})
+        assert kw["headers"]["Authorization"] == "Bearer tok123"
+        return FakeResp(200, {"result": [
+            {"symbol": "005930", "lastPrice": 79000, "currency": "KRW",
+             "timestamp": "2026-08-21T10:00:00+09:00"}]})
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        rows = market.get_prices(c, ["005930"])
+    assert rows[0]["lastPrice"] == 79000
+    # 토큰 캐시 확인: 두 번째 호출은 토큰 재발급 없이
+    with mock.patch.object(c.session, "request", side_effect=fake_request):
+        market.get_prices(c, ["005930"])
+    token_calls = [u for _, u in calls if u.endswith("/oauth2/token")]
+    assert len(token_calls) == 1, "토큰이 캐시되지 않았어요"
+    print("✅ 토큰 발급/캐시 + 현재가 파싱 OK")
+
+
+def test_429_retry_and_candles():
+    c = make_client()
+    state = {"n": 0}
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        state["n"] += 1
+        if state["n"] == 1:
+            return FakeResp(429, {"error": "rate"}, {"Retry-After": "0"})
+        return FakeResp(200, {"result": [{
+            "candles": [{"timestamp": "2026-08-21", "openPrice": 1, "highPrice": 2,
+                         "lowPrice": 0.5, "closePrice": 1.5, "volume": 100,
+                         "currency": "KRW"}],
+            "nextBefore": None}]})
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        page = market.get_candles(c, "005930", "1d", 10)
+    assert page["candles"][0]["closePrice"] == 1.5
+    assert state["n"] == 2, "429 후 재시도가 일어나지 않았어요"
+    print("✅ 429 Retry-After 재시도 + 캔들 파싱 OK")
+
+
+def test_401_reauth():
+    c = make_client()
+    state = {"tokens": 0, "api": 0}
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            state["tokens"] += 1
+            return FakeResp(200, {"access_token": f"tok{state['tokens']}",
+                                  "expires_in": 3600})
+        state["api"] += 1
+        if state["api"] == 1:
+            return FakeResp(401, {"error": "expired"})
+        assert kw["headers"]["Authorization"] == "Bearer tok2"
+        return FakeResp(200, {"result": []})
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        market.get_prices(c, ["AAPL"])
+    assert state["tokens"] == 2, "401 후 토큰 재발급이 일어나지 않았어요"
+    print("✅ 401 → 토큰 재발급 → 재시도 OK")
+
+
+def test_accounts_and_holdings():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/accounts"):
+            assert "X-Tossinvest-Account" not in kw["headers"], \
+                "accounts 조회에는 계좌 헤더가 필요 없어요"
+            return FakeResp(200, {"result": [
+                {"accountNo": "111-222", "accountSeq": 12345, "accountType": "BROKERAGE"}]})
+        if url.endswith("/api/v1/holdings"):
+            assert kw["headers"].get("X-Tossinvest-Account") == "12345"
+            return FakeResp(200, {"result": {
+                "marketValue": {"amount": 1000000},
+                "profitLoss": {"amount": 50000, "rate": 0.05},
+                "items": [{"symbol": "005930", "name": "삼성전자", "quantity": 10,
+                           "lastPrice": 79000, "averagePurchasePrice": 75000,
+                           "profitLoss": {"rate": 0.0533}}]}})
+        raise AssertionError(f"예상치 못한 URL: {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        accts = account.get_accounts(c)
+        assert accts[0]["accountSeq"] == 12345
+        c.creds = Credentials("id", "secret", "12345")  # accounts 조회로 얻은 값 설정
+        ov = account.get_holdings(c)
+    assert ov["items"][0]["symbol"] == "005930"
+    print("✅ 계좌 목록(헤더 없음) + 보유종목(헤더 있음) 조회 OK")
+
+
+def test_sma():
+    assert backtest.sma([1, 2, 3, 4, 5], 3) == [None, None, 2.0, 3.0, 4.0]
+    print("✅ SMA 계산 OK")
+
+
+def test_ma_crossover_round_trip():
+    # 평평한 구간(MA 동일) → 상승(골든크로스 매수) → 하락(데드크로스 매도)
+    # 선형 상승/하락만 이어붙이면 두 이평선이 처음부터 벌어진 채 시작해 교차가
+    # 감지되지 않으므로, 교차가 실제로 "발생"하도록 평평한 구간을 앞에 둔다.
+    candles = _trend_candles()
+    result = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6)
+
+    assert len(result.equity_curve) == len(candles) - 1
+    assert len(result.closed_trades) >= 1, "상승 후 하락 구간에서 최소 1거래는 체결돼야 해요"
+    # 상승장 매수 → 고점 부근 매도이므로 첫 거래는 이익이어야 함
+    first = result.closed_trades[0]
+    assert first.return_pct > 0, f"첫 거래가 손실이에요: {first.return_pct}"
+    assert result.max_drawdown_pct >= 0
+    print(f"✅ MA 크로스 백테스트 OK (수익률 {result.total_return_pct:+.2f}%, "
+          f"거래 {len(result.closed_trades)}회, MDD {result.max_drawdown_pct:.2f}%)")
+
+
+def _trend_candles():
+    flat = [100] * 10
+    up = [100 + i for i in range(1, 31)]
+    down = [130 - i for i in range(1, 31)]
+    closes = flat + up + down
+    start = date(2026, 1, 1)
+    return [
+        {"timestamp": f"{(start + timedelta(days=i)).isoformat()}T00:00:00+09:00",
+         "closePrice": p}
+        for i, p in enumerate(closes)
+    ]
+
+
+def test_ma_crossover_fees_and_slippage_reduce_return():
+    candles = _trend_candles()
+    plain = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6)
+    costly = backtest.run_ma_crossover(
+        "TEST", candles, short_window=3, long_window=6,
+        fee_bps=20, slippage_bps=10,
+    )
+    assert costly.total_return_pct < plain.total_return_pct, \
+        "수수료/슬리피지가 있으면 수익률이 더 낮아야 해요"
+    assert len(costly.closed_trades) == len(plain.closed_trades), \
+        "비용 반영이 거래 시점 자체를 바꾸면 안 돼요 (같은 크로스 시점이어야 함)"
+    print(f"✅ 수수료/슬리피지 반영 시 수익률 하락 확인 "
+          f"(무비용 {plain.total_return_pct:+.2f}% vs 유비용 {costly.total_return_pct:+.2f}%)")
+
+
+def test_ma_crossover_position_pct_partial_invest():
+    candles = _trend_candles()
+    full = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                      position_pct=1.0)
+    half = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                      position_pct=0.5)
+    assert half.total_return_pct < full.total_return_pct, \
+        "절반만 투입하면 상승장에서 전액매수보다 수익률이 낮아야 해요"
+    assert half.total_return_pct > 0
+    print(f"✅ position_pct 분할매수 반영 OK (전액 {full.total_return_pct:+.2f}% "
+          f"vs 50% {half.total_return_pct:+.2f}%)")
+
+    try:
+        backtest.run_ma_crossover("TEST", candles, position_pct=0)
+        raise AssertionError("position_pct=0 은 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, position_pct=1.5)
+        raise AssertionError("position_pct>1 은 에러여야 해요")
+    except ValueError:
+        pass
+
+
+def test_ma_crossover_metrics():
+    candles = _trend_candles()
+    result = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6)
+    assert result.profit_factor is None or result.profit_factor > 0
+    assert result.avg_win_pct is not None and result.avg_win_pct > 0
+    assert result.cagr_pct is not None
+    assert result.sharpe_ratio is not None
+    print(f"✅ 확장 지표 계산 OK (CAGR {result.cagr_pct:+.2f}%, "
+          f"Sharpe {result.sharpe_ratio:.2f}, PF {result.profit_factor})")
+
+
+def _crash_candles():
+    """골든크로스 이후 하루 만에 급락(-3% 손절선을 즉시 뚫음)하는 캔들.
+
+    급락 폭이 워낙 커서 데드크로스(이평선 역전)도 결국 같은 날 발생하므로,
+    "손절 없이도 같은 날/같은 가격에 청산되지만 사유가 다르게 기록돼야 한다"를 검증한다.
+    이평선(느림)보다 원시 종가 기준 손절(빠름)이 우선 적용되는지 확인하는 게 핵심.
+    """
+    flat = [100] * 10
+    up = [100 + i for i in range(1, 11)]   # 101..110, 완만한 상승 (골든크로스 유발)
+    crash = [90] * 11                       # 하루 만에 -3%선(≈97.97) 아래로 급락 후 유지
+    closes = flat + up + crash
+    start = date(2026, 1, 1)
+    return [
+        {"timestamp": f"{(start + timedelta(days=i)).isoformat()}T00:00:00+09:00",
+         "closePrice": p}
+        for i, p in enumerate(closes)
+    ]
+
+
+def test_ma_crossover_stop_loss_labels_exit_reason():
+    candles = _crash_candles()
+    plain = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6)
+    protected = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                           stop_loss_pct=3)
+    assert protected.closed_trades, "손절 버전에도 최소 1거래는 체결돼야 해요"
+    first = protected.closed_trades[0]
+    assert first.exit_reason == "stop_loss", f"손절로 청산돼야 하는데 {first.exit_reason}"
+    assert plain.closed_trades[0].exit_reason == "cross", \
+        "손절 미사용 시엔 같은 청산이 데드크로스로 기록돼야 해요"
+    assert protected.total_return_pct >= plain.total_return_pct, \
+        "손절이 있으면 급락 구간에서 손실이 더 크지 않아야 해요"
+    print(f"✅ stop_loss_pct 손절 우선 트리거/사유 기록 OK (무손절 {plain.total_return_pct:+.2f}% "
+          f"vs 손절 {protected.total_return_pct:+.2f}%)")
+
+
+def test_ma_crossover_take_profit_locks_in_gains():
+    candles = _trend_candles()
+    result = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                        take_profit_pct=3)
+    first = result.closed_trades[0]
+    assert first.exit_reason == "take_profit", f"익절로 청산돼야 하는데 {first.exit_reason}"
+    # 종가가 하루 단위(정수)로만 움직이는 합성 데이터라 3% 목표를 살짝 넘겨 체결될 수 있음
+    assert 0 < first.return_pct <= 5, f"익절 목표(3%) 근처에서 청산돼야 하는데 {first.return_pct}"
+    print(f"✅ take_profit_pct 익절 트리거 OK (첫 거래 {first.return_pct:+.2f}%, "
+          f"사유={first.exit_reason})")
+
+    try:
+        backtest.run_ma_crossover("TEST", candles, stop_loss_pct=0)
+        raise AssertionError("stop_loss_pct=0 은 에러여야 해요")
+    except ValueError:
+        pass
+
+
+def test_buy_and_hold_benchmark():
+    candles = _trend_candles()
+    bench = backtest.run_buy_and_hold("TEST", candles)
+    assert len(bench.closed_trades) == 1
+    assert bench.closed_trades[0].exit_reason == "end_of_data"
+    # 첫 종가(100) 대비 마지막 종가(100) 라운드트립이라 대략 본전 근처여야 함
+    assert -1 < bench.total_return_pct < 1
+    print(f"✅ 바이앤홀드 벤치마크 OK (수익률 {bench.total_return_pct:+.2f}%)")
+
+
+def test_optimize_ma_crossover():
+    candles = _trend_candles()
+    ranked = backtest.optimize_ma_crossover(
+        "TEST", candles, short_windows=[3, 4], long_windows=[6, 8],
+    )
+    assert len(ranked) > 0
+    # 내림차순 정렬 확인
+    returns = [r.total_return_pct for _, _, r in ranked]
+    assert returns == sorted(returns, reverse=True)
+    best_s, best_l, best_r = ranked[0]
+    assert best_s < best_l
+    print(f"✅ 파라미터 그리드서치 OK (최고 조합 MA({best_s},{best_l}) "
+          f"{best_r.total_return_pct:+.2f}%)")
+
+
+def test_ma_crossover_dedupes_duplicate_timestamps():
+    # market.get_all_candles 의 페이지네이션 경계에서 같은 캔들이 중복 수집될 수 있음
+    candles = _trend_candles()
+    duplicated = candles + [candles[20], candles[21], candles[20]]  # 임의로 중복 삽입
+    plain = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6)
+    with_dupes = backtest.run_ma_crossover("TEST", duplicated, short_window=3, long_window=6)
+    assert with_dupes.total_return_pct == plain.total_return_pct, \
+        "중복 캔들이 있어도 결과가 같아야 해요 (내부적으로 timestamp 기준 중복 제거)"
+    assert len(with_dupes.equity_curve) == len(plain.equity_curve)
+    print("✅ 중복 timestamp 캔들 자동 제거 OK")
+
+
+def test_split_train_test():
+    candles = _trend_candles()
+    train, test = backtest.split_train_test(candles, train_ratio=0.7)
+    assert len(train) + len(test) == len(candles)
+    assert len(train) == int(len(candles) * 0.7)
+    assert train[-1]["timestamp"] < test[0]["timestamp"], "학습 구간이 검증 구간보다 앞서야 해요"
+    try:
+        backtest.split_train_test(candles, train_ratio=1.0)
+        raise AssertionError("train_ratio=1.0 은 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ train/test 시간순 분할 OK")
+
+
+def test_walk_forward_validate():
+    candles = _trend_candles()
+    out = backtest.walk_forward_validate(
+        "TEST", candles, train_ratio=0.5,
+        short_windows=[3, 4], long_windows=[6, 8],
+    )
+    assert out["train_result"] is not None
+    assert set(out) == {"short_window", "long_window", "train_result", "test_result"}
+    print(f"✅ walk-forward 검증 OK (선택된 MA({out['short_window']},{out['long_window']}), "
+          f"학습 {out['train_result'].total_return_pct:+.2f}%, "
+          f"검증 {out['test_result'].total_return_pct if out['test_result'] else 'N/A'})")
+
+
+def _mk_bar(i: int, o: float, h: float, l: float, c: float) -> dict:
+    start = date(2026, 1, 1)
+    return {"timestamp": f"{(start + timedelta(days=i)).isoformat()}T00:00:00+09:00",
+            "openPrice": o, "highPrice": h, "lowPrice": l, "closePrice": c}
+
+
+def test_rsi():
+    # 순수 상승 구간 → RSI 는 100 에 수렴
+    up = [100 + i for i in range(30)]
+    r = backtest.rsi(up, 14)
+    assert r[13] is None and r[14] is not None
+    assert r[-1] == 100.0
+    # 순수 하락 구간 → RSI 는 0 에 수렴
+    down = [130 - i for i in range(30)]
+    r2 = backtest.rsi(down, 14)
+    assert r2[-1] == 0.0
+    print("✅ RSI(Wilder) 계산 OK")
+
+
+def test_ibs_value():
+    assert backtest.ibs_value({"highPrice": 110, "lowPrice": 100, "closePrice": 110}) == 1.0
+    assert backtest.ibs_value({"highPrice": 110, "lowPrice": 100, "closePrice": 100}) == 0.0
+    assert backtest.ibs_value({"highPrice": 100, "lowPrice": 100, "closePrice": 100}) is None
+    print("✅ IBS(Internal Bar Strength) 계산 OK")
+
+
+def test_run_ibs_mean_reversion():
+    bars = [
+        _mk_bar(0, 100, 102, 98, 100),
+        _mk_bar(1, 100, 102, 95, 96),    # IBS=(96-95)/(102-95)≈0.14 < 0.2 → 매수
+        _mk_bar(2, 96, 110, 95, 109),    # IBS=(109-95)/(110-95)≈0.93 > 0.8 → 매도
+        _mk_bar(3, 109, 111, 107, 108),
+    ]
+    r = backtest.run_ibs("TEST", bars, buy_threshold=0.2, sell_threshold=0.8)
+    assert len(r.closed_trades) == 1
+    t = r.closed_trades[0]
+    assert t.entry_price == 96.0 and t.exit_price == 109.0
+    assert t.exit_reason == "signal"
+    assert r.strategy == "ibs"
+    print(f"✅ run_ibs 평균회귀 매매 OK (수익률 {r.total_return_pct:+.2f}%)")
+
+
+def test_run_volatility_breakout_no_lookahead():
+    bars = [
+        _mk_bar(0, 100, 105, 98, 102),    # 레인지 7
+        _mk_bar(1, 103, 112, 102, 110),   # 목표가=103+0.5*7=106.5, 고가 112 ≥ 목표가 → 진입
+        _mk_bar(2, 111, 113, 109, 112),   # 전날 진입분 → 오늘 시가(111)에 청산
+    ]
+    r = backtest.run_volatility_breakout("TEST", bars, k=0.5)
+    assert len(r.closed_trades) == 1
+    t = r.closed_trades[0]
+    assert t.entry_price == 106.5, f"목표가(전일 레인지 기준)에 진입해야 하는데 {t.entry_price}"
+    assert t.exit_price == 111.0, f"익일 시가에 청산해야 하는데 {t.exit_price}"
+    assert t.exit_reason == "next_open"
+    assert r.strategy == "vbo"
+
+    # 당일 레인지가 아무리 커도(=미래참조라면 뚫렸을 상황) 첫날은 목표가 계산에 쓰이지 않아야 함
+    bars_huge_day0_range = [
+        _mk_bar(0, 100, 500, 1, 102),     # 당일 레인지가 극단적으로 커도
+        _mk_bar(1, 103, 106, 102, 104),   # 전일(=day0) 레인지 기준 목표가가 매우 높아 진입 안 돼야
+        _mk_bar(2, 104, 106, 103, 105),
+    ]
+    r2 = backtest.run_volatility_breakout("TEST", bars_huge_day0_range, k=0.5)
+    assert len(r2.closed_trades) == 0, "전일 레인지가 크면 목표가도 높아져 진입하지 않아야 해요"
+    print("✅ run_volatility_breakout 진입가/청산 시점 + 목표가가 '전일' 레인지 기준인지 확인 OK")
+
+    try:
+        backtest.run_volatility_breakout("TEST", bars, k=0)
+        raise AssertionError("k=0 은 에러여야 해요")
+    except ValueError:
+        pass
+
+
+def test_run_trend_meanrev_combo():
+    bars = []
+    price = 100.0
+    for i in range(20):
+        price += 0.8
+        bars.append(_mk_bar(i, price - 0.3, price + 0.5, price - 0.5, price))
+    price -= 1.2
+    bars.append(_mk_bar(20, price + 1.2, price + 1.3, price - 0.1, price))  # 눌림목 시작
+    price -= 0.8
+    bars.append(_mk_bar(21, price + 0.8, price + 0.9, price - 0.05, price))  # RSI(2)/IBS 과매도
+    for i in range(22, 32):
+        price += 1.0
+        bars.append(_mk_bar(i, price - 0.2, price + 0.3, price - 1.1, price))  # 반등 → RSI 과매수
+
+    r = backtest.run_trend_meanrev_combo(
+        "TEST", bars, ma_filter=10, rsi_period=2, rsi_buy=25, rsi_sell=70,
+        ibs_buy=0.3, max_hold_days=5, stop_loss_pct=-10,
+    )
+    assert len(r.closed_trades) >= 1, "추세 안의 눌림목에서 최소 1거래는 체결돼야 해요"
+    first = r.closed_trades[0]
+    assert first.entry_time == "2026-01-22T00:00:00+09:00"
+    assert first.exit_reason == "signal"
+    assert r.strategy == "combo"
+
+    try:
+        backtest.run_trend_meanrev_combo("TEST", bars, stop_loss_pct=1)
+        raise AssertionError("stop_loss_pct 는 양수면 에러여야 해요")
+    except ValueError:
+        pass
+    print(f"✅ run_trend_meanrev_combo(추세필터+RSI(2)+IBS) OK "
+          f"(진입 {first.entry_time[:10]}, 청산사유={first.exit_reason})")
+
+
+def _trend_bars():
+    """_trend_candles() 와 같은 종가 흐름에 OHLC 를 덧붙인 버전 (ibs/vbo 러너용)."""
+    closes = [c["closePrice"] for c in _trend_candles()]
+    return [_mk_bar(i, p - 0.2, p + 0.5, p - 0.5, p) for i, p in enumerate(closes)]
+
+
+def test_strategy_registry():
+    assert set(backtest.STRATEGY_RUNNERS) == {"ma", "ibs", "combo", "vbo", "vote", "portfolio"}
+    assert set(backtest.STRATEGY_LABELS) == set(backtest.STRATEGY_RUNNERS)
+    bars = _trend_bars()
+    for key, runner in backtest.STRATEGY_RUNNERS.items():
+        if key == "combo":
+            result = runner("TEST", bars, ma_filter=6)
+        elif key == "portfolio":
+            result = runner("TEST", bars, {"ma": 0.5, "ibs": 0.5})  # 기본 조합은 200일선 필요
+        else:
+            result = runner("TEST", bars)
+        assert result.strategy == key
+    print("✅ STRATEGY_RUNNERS/STRATEGY_LABELS 레지스트리 OK")
+
+
+def _cyclic_bars(n=150):
+    """MA(5,20) 등 기본 파라미터로도 실제 크로스 신호가 나오는 사인파 기반 합성 데이터."""
+    closes = [100 + 15 * math.sin(i / 10) + i * 0.05 for i in range(n)]
+    return [_mk_bar(i, p - 0.2, p + 0.5, p - 0.5, p) for i, p in enumerate(closes)]
+
+
+def test_run_portfolio():
+    bars = _cyclic_bars()
+
+    # 단일 전략 100% 배분은 그 전략 단독 실행과 수익률이 일치해야
+    solo = backtest.run_ma_crossover("TEST", bars)
+    port_solo = backtest.run_portfolio("TEST", bars, {"ma": 1.0})
+    assert port_solo.strategy == "portfolio"
+    assert abs(port_solo.total_return_pct - solo.total_return_pct) < 1e-6, \
+        f"단일 전략 100% 배분은 단독 실행과 일치해야: {port_solo.total_return_pct} vs {solo.total_return_pct}"
+
+    # 가중치 합 ≠ 1.0 이면 에러
+    try:
+        backtest.run_portfolio("TEST", bars, {"ma": 0.5, "ibs": 0.6})
+        raise AssertionError("가중치 합이 1.0이 아니면 에러여야 해요")
+    except ValueError:
+        pass
+
+    # 두 전략 혼합 시 거래가 합쳐지고 시간순 정렬돼야
+    mixed = backtest.run_portfolio("TEST", bars, {"ma": 0.5, "ibs": 0.5})
+    entry_times = [t.entry_time for t in mixed.trades]
+    assert entry_times == sorted(entry_times), "포트폴리오 거래는 시간순 정렬돼야 해요"
+    assert any(":" in (t.exit_reason or "") or t.exit_reason in ("ma", "ibs")
+               for t in mixed.trades if t.exit_reason), "거래에 출처 전략 표시가 있어야 해요"
+
+    try:
+        backtest.run_portfolio("TEST", bars, {"portfolio": 1.0})
+        raise AssertionError("allocations 에 portfolio 자기 자신은 금지돼야 해요")
+    except ValueError:
+        pass
+    print(f"✅ run_portfolio 단일전략 재현 + 가중치 검증 + 거래 병합/정렬 OK "
+          f"(50:50 혼합 수익률 {mixed.total_return_pct:+.2f}%)")
+
+
+def test_ema_macd():
+    # 계단형 점프 직후: EMA 는 SMA 보다 최신값에 더 민감하게 반응해야 함
+    step = [100] * 20 + [200] * 10
+    e, s = backtest.ema(step, 10), backtest.sma(step, 10)
+    i = 23
+    assert abs(e[i] - step[i]) < abs(s[i] - step[i]), \
+        f"EMA가 SMA보다 최신값에 민감해야 하는데 EMA={e[i]} SMA={s[i]} (가격={step[i]})"
+
+    # MACD: 가속 상승(복리 성장) 구간에서는 단기 EMA가 장기 EMA를 계속 앞서가
+    # macd_line 이 signal_line 을 웃돌며 히스토그램이 양수가 돼야 함
+    # (참고: 순수 선형 상승은 EMA 지연폭이 즉시 상수로 수렴해 macd_line 이 평평해지고
+    #  histogram≈0 이 되는 특수 케이스라 이 검증에는 부적합함)
+    up = [100 * (1.02 ** i) for i in range(60)]
+    _m, _sig, hist = backtest.macd(up, fast=12, slow=26, signal=9)
+    valid = [h for h in hist if h is not None]
+    assert valid and valid[-1] > 0, "가속 상승 구간에서 MACD 히스토그램은 양수여야 해요"
+    print("✅ EMA(최신값 민감도) + MACD(히스토그램 부호) OK")
+
+
+def test_atr():
+    # 레인지가 항상 10(고가105/저가95)으로 일정하면 ATR도 10으로 수렴해야
+    bars = [_mk_bar(i, 100, 105, 95, 100) for i in range(30)]
+    a = backtest.atr(bars, period=14)
+    assert a[13] is None and a[14] is not None
+    assert abs(a[-1] - 10) < 0.01, f"ATR이 10으로 수렴해야 하는데 {a[-1]}"
+    print(f"✅ ATR(Wilder) 수렴 확인 OK (수렴값 {a[-1]:.2f})")
+
+
+def test_donchian_no_lookahead():
+    bars = [_mk_bar(i, 100, 101, 99, 100) for i in range(24)]
+    bars.append(_mk_bar(24, 100, 200, 99, 150))  # 당일에만 급등(고가 200)
+    upper, _lower = backtest.donchian(bars, period=20)
+    assert upper[24] is not None
+    assert upper[24] < 150, f"당일 고가(200)가 상단 계산에 섞이면 안 되는데 upper={upper[24]}"
+    assert upper[24] == 101.0, f"직전 20개 봉의 최고가(101)여야 하는데 {upper[24]}"
+    print("✅ donchian 당일 봉 미포함(미래참조 방지) 확인 OK")
+
+
+def test_voting_requires_majority():
+    bars = _trend_bars()  # flat(10) + up(30, 골든크로스+MACD+돈치안 결국 모두 강세로 수렴) + down(30)
+    r = backtest.run_voting_ensemble(
+        "TEST", bars, min_votes=2, ma_short=5, ma_long=15,
+        macd_fast=5, macd_slow=13, macd_signal=4,
+        donchian_entry=15, donchian_exit=7,
+    )
+    assert len(r.trades) >= 1, "3종 추세추종이 결국 동조하는 상승장에서 최소 1거래는 있어야 해요"
+    assert r.strategy == "vote"
+
+    # 만장일치(min_votes=3)는 과반(2)보다 진입이 더 늦거나 같아야(더 보수적) 함
+    unanimous = backtest.run_voting_ensemble(
+        "TEST", bars, min_votes=3, ma_short=5, ma_long=15,
+        macd_fast=5, macd_slow=13, macd_signal=4,
+        donchian_entry=15, donchian_exit=7,
+    )
+    if unanimous.trades and r.trades:
+        assert unanimous.trades[0].entry_time >= r.trades[0].entry_time, \
+            "만장일치 모드는 과반 모드보다 먼저 진입할 수 없어요"
+
+    try:
+        backtest.run_voting_ensemble("TEST", bars, min_votes=0)
+        raise AssertionError("min_votes=0 은 에러여야 해요")
+    except ValueError:
+        pass
+    print(f"✅ 투표 앙상블 과반 요구 OK (과반 거래 {len(r.trades)}건, "
+          f"만장일치 거래 {len(unanimous.trades)}건)")
+
+
+def test_regime_filter_blocks_buy():
+    stock_bars = _trend_bars()
+    n = len(stock_bars)
+
+    # 지수가 계속 하락(항상 자기 10일선 아래) → 전 구간 신규 매수 차단돼야
+    declining_index = [_mk_bar(i, p, p + 1, p - 1, p)
+                        for i, p in enumerate(200 - i * 0.5 for i in range(n))]
+    plain = backtest.run_ma_crossover("TEST", stock_bars, short_window=3, long_window=6)
+    assert plain.trades, "필터 없이는 최소 1거래가 있어야 해요 (전제 조건 확인)"
+
+    wrapped = backtest.apply_index_regime_filter(
+        backtest.run_ma_crossover, declining_index, ma_period=10,
+    )
+    filtered = wrapped("TEST", stock_bars, short_window=3, long_window=6)
+    assert len(filtered.trades) == 0, \
+        "지수가 계속 이평선 아래면 신규 매수가 전혀 없어야 해요"
+
+    # 지수가 상승 중일 때 이미 진입한 포지션은, 이후 지수가 하락 전환해도 청산은 허용돼야
+    rising_then_falling_index = (
+        [_mk_bar(i, p, p + 1, p - 1, p) for i, p in enumerate(100 + i * 0.3 for i in range(30))]
+        + [_mk_bar(i, p, p + 1, p - 1, p)
+           for i, p in enumerate((200 - i * 2 for i in range(n - 30)), start=30)]
+    )
+    wrapped2 = backtest.apply_index_regime_filter(
+        backtest.run_ma_crossover, rising_then_falling_index, ma_period=10,
+    )
+    filtered2 = wrapped2("TEST", stock_bars, short_window=3, long_window=6)
+    assert len(filtered2.closed_trades) == len(plain.closed_trades), \
+        "진입 시점에 지수가 강세였다면 이후 지수가 약세로 바뀌어도 청산은 막히면 안 돼요"
+
+    # index_filter 를 안 만들면(직접 러너 호출) 항상 기존과 동일해야
+    assert backtest.run_ma_crossover(
+        "TEST", stock_bars, short_window=3, long_window=6,
+    ).total_return_pct == plain.total_return_pct
+
+    # index_filter 미지원 러너(run_portfolio)에 적용하면 감싸는 시점에 바로 에러
+    try:
+        backtest.apply_index_regime_filter(backtest.run_portfolio, declining_index)
+        raise AssertionError("run_portfolio 에 적용하면 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ apply_index_regime_filter 신규 매수 차단 + 기존 청산 허용 확인 OK")
+
+
+def test_order_quantity_or_amount_validation():
+    c = make_client()
+    # 둘 다 안 주거나 둘 다 주면 에러
+    try:
+        order.create_market_order(c, "005930", "BUY")
+        raise AssertionError("quantity/order_amount 둘 다 없으면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        order.create_market_order(c, "005930", "BUY", quantity=1, order_amount=10)
+        raise AssertionError("quantity/order_amount 둘 다 있으면 에러여야 해요")
+    except ValueError:
+        pass
+    # 국내 종목은 금액 주문 불가
+    try:
+        order.create_market_order(c, "005930", "BUY", order_amount=100000)
+        raise AssertionError("국내 종목은 order_amount 를 거부해야 해요")
+    except ValueError:
+        pass
+    print("✅ 주문 파라미터 검증(quantity/order_amount 배타, KR 금액주문 거부) OK")
+
+
+def test_order_create_and_buying_power():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/buying-power"):
+            assert kw["headers"].get("X-Tossinvest-Account") == "12345"
+            assert kw["params"]["currency"] == "KRW"
+            return FakeResp(200, {"result": {"currency": "KRW", "cashBuyingPower": 500000}})
+        if url.endswith("/api/v1/sellable-quantity"):
+            assert kw["params"]["symbol"] == "005930"
+            return FakeResp(200, {"result": {"sellableQuantity": 3}})
+        if url.endswith("/api/v1/orders") and method == "POST":
+            body = kw["json"]
+            assert body["symbol"] == "005930"
+            assert body["side"] == "BUY"
+            assert body["orderType"] == "MARKET"
+            assert body["quantity"] == 5
+            return FakeResp(200, {"result": {"orderId": "ord-1", "clientOrderId": None}})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        cash = order.get_buying_power(c, "KRW")
+        assert cash == 500000
+        qty = order.get_sellable_quantity(c, "005930")
+        assert qty == 3
+        result = order.create_market_order(c, "005930", "BUY", quantity=5)
+        assert result["orderId"] == "ord-1"
+    print("✅ 매수가능금액/매도가능수량 조회 + 시장가 매수 주문 생성 OK")
+
+
+def test_preview_market_order():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/buying-power"):
+            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+        if url.endswith("/api/v1/prices"):
+            return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
+        if url.endswith("/api/v1/sellable-quantity"):
+            return FakeResp(200, {"result": {"sellableQuantity": 3}})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        buy = order.preview_market_order(c, "005930", "BUY")
+        assert buy["quantity"] == 1  # TRADE_AMOUNT_KRW(기본 10만원) // 79000
+        assert buy["order_amount"] is None
+        assert buy["buying_power"] == 500000
+
+        sell = order.preview_market_order(c, "005930", "SELL")
+        assert sell["quantity"] == 3
+        assert sell["buying_power"] is None  # 매도는 매수가능금액과 무관
+    print(f"✅ preview_market_order 미리보기 계산 OK "
+          f"(매수 {buy['quantity']}주, 매도 {sell['quantity']}주)")
+
+
+if __name__ == "__main__":
+    test_token_and_prices()
+    test_429_retry_and_candles()
+    test_401_reauth()
+    test_accounts_and_holdings()
+    test_sma()
+    test_ma_crossover_round_trip()
+    test_ma_crossover_fees_and_slippage_reduce_return()
+    test_ma_crossover_position_pct_partial_invest()
+    test_ma_crossover_metrics()
+    test_ma_crossover_stop_loss_labels_exit_reason()
+    test_ma_crossover_take_profit_locks_in_gains()
+    test_buy_and_hold_benchmark()
+    test_optimize_ma_crossover()
+    test_ma_crossover_dedupes_duplicate_timestamps()
+    test_split_train_test()
+    test_walk_forward_validate()
+    test_rsi()
+    test_ibs_value()
+    test_run_ibs_mean_reversion()
+    test_run_volatility_breakout_no_lookahead()
+    test_run_trend_meanrev_combo()
+    test_strategy_registry()
+    test_ema_macd()
+    test_atr()
+    test_donchian_no_lookahead()
+    test_voting_requires_majority()
+    test_run_portfolio()
+    test_regime_filter_blocks_buy()
+    test_order_quantity_or_amount_validation()
+    test_order_create_and_buying_power()
+    test_preview_market_order()
+    print("\n모든 mock 테스트 통과 🎉")

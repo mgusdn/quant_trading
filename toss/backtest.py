@@ -1,0 +1,1070 @@
+"""3단계: 전략 백테스팅 — 이동평균(MA) 크로스 전략.
+
+외부 라이브러리(pandas 등) 없이 순수 파이썬으로 구현했다.
+전략: 단기 MA가 장기 MA를 상향 돌파(골든크로스)하면 매수,
+      하향 돌파(데드크로스)하면 매도. 롱온리, 동시 보유 1종목.
+
+수수료(fee_bps)·슬리피지(slippage_bps)를 옵션으로 반영할 수 있다(기본값 0 = 미반영).
+그래도 호가 단위, 체결 실패 가능성, 세금(국내 매도세 등)은 고려하지 않으니
+실전 배팅 전 반드시 소액 검증하세요.
+"""
+from __future__ import annotations
+
+import inspect
+import statistics
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+def sma(values: list[float], window: int) -> list[float | None]:
+    """단순 이동평균. 앞의 (window-1)개는 데이터 부족으로 None."""
+    if window < 1:
+        raise ValueError("window 는 1 이상이어야 해요.")
+    out: list[float | None] = [None] * len(values)
+    running = 0.0
+    for i, v in enumerate(values):
+        running += v
+        if i >= window:
+            running -= values[i - window]
+        if i >= window - 1:
+            out[i] = running / window
+    return out
+
+
+def rsi(values: list[float], period: int = 14) -> list[float | None]:
+    """Wilder 방식 RSI. 앞 period개는 데이터 부족으로 None."""
+    if period < 1:
+        raise ValueError("period 는 1 이상이어야 해요.")
+    n = len(values)
+    out: list[float | None] = [None] * n
+    if n <= period:
+        return out
+
+    gains = losses = 0.0
+    for i in range(1, period + 1):
+        change = values[i] - values[i - 1]
+        gains += max(change, 0.0)
+        losses += max(-change, 0.0)
+    avg_gain, avg_loss = gains / period, losses / period
+    out[period] = 100.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss)
+
+    for i in range(period + 1, n):
+        change = values[i] - values[i - 1]
+        gain, loss = max(change, 0.0), max(-change, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+        out[i] = 100.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss)
+    return out
+
+
+def ibs_value(candle: dict[str, Any]) -> float | None:
+    """Internal Bar Strength = (종가-저가)/(고가-저가). 0에 가까울수록 그날 저가 근처에서
+    마감(과매도 신호로 흔히 해석), 1에 가까울수록 고가 근처에서 마감. 고가==저가면 None."""
+    high = float(candle["highPrice"])
+    low = float(candle["lowPrice"])
+    if high == low:
+        return None
+    return (float(candle["closePrice"]) - low) / (high - low)
+
+
+def ema(values: list[float], period: int) -> list[float | None]:
+    """지수이동평균. 첫 유효값(인덱스 period-1)은 앞 period개의 SMA로 시드하고,
+    이후 승수 2/(period+1) 을 적용해 이어간다."""
+    if period < 1:
+        raise ValueError("period 는 1 이상이어야 해요.")
+    n = len(values)
+    out: list[float | None] = [None] * n
+    if n < period:
+        return out
+    seed = sum(values[:period]) / period
+    out[period - 1] = seed
+    multiplier = 2 / (period + 1)
+    prev = seed
+    for i in range(period, n):
+        prev = (values[i] - prev) * multiplier + prev
+        out[i] = prev
+    return out
+
+
+def macd(
+    values: list[float], fast: int = 12, slow: int = 26, signal: int = 9,
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    """(macd_line, signal_line, histogram) 반환.
+
+    macd_line = EMA(fast) - EMA(slow), signal_line = EMA(macd_line, signal),
+    histogram = macd_line - signal_line.
+    """
+    if fast >= slow:
+        raise ValueError("fast 는 slow 보다 작아야 해요.")
+    if signal < 1:
+        raise ValueError("signal 은 1 이상이어야 해요.")
+    ema_fast, ema_slow = ema(values, fast), ema(values, slow)
+    macd_line: list[float | None] = [
+        (f - s) if f is not None and s is not None else None
+        for f, s in zip(ema_fast, ema_slow)
+    ]
+
+    valid_start = next((i for i, v in enumerate(macd_line) if v is not None), len(macd_line))
+    signal_raw = ema([v for v in macd_line[valid_start:] if v is not None], signal)  # type: ignore[arg-type]
+    signal_line: list[float | None] = [None] * len(macd_line)
+    for offset, v in enumerate(signal_raw):
+        signal_line[valid_start + offset] = v
+
+    histogram: list[float | None] = [
+        (m - s) if m is not None and s is not None else None
+        for m, s in zip(macd_line, signal_line)
+    ]
+    return macd_line, signal_line, histogram
+
+
+def atr(candles: list[dict[str, Any]], period: int = 14) -> list[float | None]:
+    """Average True Range (Wilder 평활, rsi 와 동일 방식).
+
+    TR = max(고가-저가, |고가-전일종가|, |저가-전일종가|). 앞 period개(+ 첫날)는 None.
+    """
+    if period < 1:
+        raise ValueError("period 는 1 이상이어야 해요.")
+    bars = _dedupe_bars(candles)
+    n = len(bars)
+    out: list[float | None] = [None] * n
+    if n < 2:
+        return out
+
+    trs: list[float] = [0.0] * n  # trs[0] 는 전일 데이터가 없어 미사용
+    for i in range(1, n):
+        high = float(bars[i]["highPrice"])
+        low = float(bars[i]["lowPrice"])
+        prev_close = float(bars[i - 1]["closePrice"])
+        trs[i] = max(high - low, abs(high - prev_close), abs(low - prev_close))
+
+    if n <= period:
+        return out
+    avg = sum(trs[1:period + 1]) / period
+    out[period] = avg
+    for i in range(period + 1, n):
+        avg = (avg * (period - 1) + trs[i]) / period
+        out[i] = avg
+    return out
+
+
+def donchian(
+    candles: list[dict[str, Any]], period: int = 20,
+) -> tuple[list[float | None], list[float | None]]:
+    """(upper, lower) = 당일을 제외한 직전 period개 봉의 최고가·최저가.
+
+    ⚠️ 당일 봉을 포함하면 미래참조(look-ahead bias)가 된다 — 반드시 '직전 period개'로 계산.
+    """
+    if period < 1:
+        raise ValueError("period 는 1 이상이어야 해요.")
+    bars = _dedupe_bars(candles)
+    n = len(bars)
+    upper: list[float | None] = [None] * n
+    lower: list[float | None] = [None] * n
+    highs = [float(b["highPrice"]) for b in bars]
+    lows = [float(b["lowPrice"]) for b in bars]
+
+    for i in range(period, n):
+        upper[i] = max(highs[i - period:i])   # [i-period, i) — 당일(i) 제외
+        lower[i] = min(lows[i - period:i])
+    return upper, lower
+
+
+def _dedupe_bars(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """캔들을 timestamp 순으로 정렬하고 중복 timestamp 는 하나로 합친다.
+
+    market.get_all_candles 의 페이지네이션 경계에서 같은 캔들이 중복 수집될 수 있는데,
+    중복을 그대로 두면 이평선·RSI 등 지표가 왜곡된다.
+    """
+    by_ts: dict[str, dict[str, Any]] = {}
+    for c in candles:
+        by_ts[str(c.get("timestamp", ""))] = c
+    return [by_ts[t] for t in sorted(by_ts)]
+
+
+def _ordered_closes_times(candles: list[dict[str, Any]]) -> tuple[list[float], list[str]]:
+    """캔들을 timestamp 순으로 정렬(중복 제거)해 (종가 목록, 시각 목록)을 반환."""
+    bars = _dedupe_bars(candles)
+    closes = [float(b["closePrice"]) for b in bars]
+    times = [str(b.get("timestamp", "")) for b in bars]
+    return closes, times
+
+
+def _require_candles(candles: list[dict[str, Any]], long_window: int) -> None:
+    unique_count = len(_dedupe_bars(candles))
+    if unique_count < long_window + 1:
+        raise ValueError(
+            f"캔들이 최소 {long_window + 1}개 필요해요 (중복 제거 후 {unique_count}개). "
+            "market.get_all_candles(limit=더 큰 값) 으로 더 많이 수집하세요."
+        )
+
+
+def _regime_allows(index_filter: dict[str, bool] | None, timestamp: str) -> bool:
+    """index_filter 가 없거나 해당 날짜 데이터가 없으면 통과(매수 허용) — 데이터 결손이
+    전략을 왜곡하지 않도록. 날짜(YYYY-MM-DD) 단위로 매칭한다."""
+    if index_filter is None:
+        return True
+    return index_filter.get(timestamp[:10], True)
+
+
+@dataclass
+class Trade:
+    entry_time: str
+    entry_price: float
+    exit_time: str | None = None
+    exit_price: float | None = None
+    exit_reason: str | None = None  # "cross" | "stop_loss" | "take_profit" | "end_of_data"
+
+    @property
+    def return_pct(self) -> float | None:
+        if self.exit_price is None:
+            return None
+        return (self.exit_price - self.entry_price) / self.entry_price * 100
+
+
+@dataclass
+class BacktestResult:
+    symbol: str
+    short_window: int
+    long_window: int
+    strategy: str = "ma"
+    trades: list[Trade] = field(default_factory=list)
+    equity_curve: list[float] = field(default_factory=list)  # 시작 자본 1.0 기준
+    start_capital: float = 1.0
+    fee_bps: float = 0.0
+    slippage_bps: float = 0.0
+    position_pct: float = 1.0
+    periods_per_year: int = 252
+
+    @property
+    def final_equity(self) -> float:
+        return self.equity_curve[-1] if self.equity_curve else self.start_capital
+
+    @property
+    def total_return_pct(self) -> float:
+        return (self.final_equity - self.start_capital) / self.start_capital * 100
+
+    @property
+    def closed_trades(self) -> list[Trade]:
+        return [t for t in self.trades if t.exit_price is not None]
+
+    @property
+    def win_rate_pct(self) -> float | None:
+        closed = self.closed_trades
+        if not closed:
+            return None
+        wins = sum(1 for t in closed if t.return_pct and t.return_pct > 0)
+        return wins / len(closed) * 100
+
+    @property
+    def profit_factor(self) -> float | None:
+        """총이익 / 총손실(절대값). 손실 거래가 없으면 None(무한대에 가까움을 의미)."""
+        closed = self.closed_trades
+        if not closed:
+            return None
+        gains = sum(t.return_pct for t in closed if t.return_pct and t.return_pct > 0)
+        losses = sum(-t.return_pct for t in closed if t.return_pct and t.return_pct < 0)
+        if losses == 0:
+            return None
+        return gains / losses
+
+    @property
+    def avg_win_pct(self) -> float | None:
+        wins = [t.return_pct for t in self.closed_trades if t.return_pct and t.return_pct > 0]
+        return statistics.mean(wins) if wins else None
+
+    @property
+    def avg_loss_pct(self) -> float | None:
+        losses = [t.return_pct for t in self.closed_trades if t.return_pct and t.return_pct < 0]
+        return statistics.mean(losses) if losses else None
+
+    @property
+    def max_drawdown_pct(self) -> float:
+        """최대 낙폭(MDD). 고점 대비 최대 하락폭(%, 양수로 표현)."""
+        peak = self.start_capital
+        mdd = 0.0
+        for eq in self.equity_curve:
+            peak = max(peak, eq)
+            drawdown = (peak - eq) / peak * 100
+            mdd = max(mdd, drawdown)
+        return mdd
+
+    @property
+    def cagr_pct(self) -> float | None:
+        """연복리 성장률. 기간(캔들 개수/periods_per_year)이 0이면 None."""
+        n = len(self.equity_curve)
+        if n == 0 or self.periods_per_year <= 0:
+            return None
+        years = n / self.periods_per_year
+        if years <= 0 or self.final_equity <= 0:
+            return None
+        return ((self.final_equity / self.start_capital) ** (1 / years) - 1) * 100
+
+    @property
+    def sharpe_ratio(self) -> float | None:
+        """무위험 수익률 0 가정, 캔들 주기 기준 연율화 샤프비율."""
+        eq = self.equity_curve
+        if len(eq) < 2:
+            return None
+        rets = []
+        prev = self.start_capital
+        for cur in eq:
+            if prev > 0:
+                rets.append((cur - prev) / prev)
+            prev = cur
+        if len(rets) < 2:
+            return None
+        stdev = statistics.pstdev(rets)
+        if stdev == 0:
+            return None
+        mean = statistics.mean(rets)
+        return mean / stdev * (self.periods_per_year ** 0.5)
+
+
+def run_ma_crossover(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    short_window: int = 5,
+    long_window: int = 20,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    position_pct: float = 1.0,
+    periods_per_year: int = 252,
+    stop_loss_pct: float | None = None,
+    take_profit_pct: float | None = None,
+    index_filter: dict[str, bool] | None = None,
+) -> BacktestResult:
+    """골든/데드크로스 전략을 캔들 목록에 대해 시뮬레이션한다.
+
+    candles: market.get_all_candles() 반환값 그대로 사용 가능
+             (timestamp, closePrice 필드만 있으면 됨. 순서는 상관없이 정렬함)
+    fee_bps: 매수·매도 시 각각 부과되는 수수료 (베이시스 포인트, 1bp = 0.01%)
+    slippage_bps: 매수·매도 시 각각 불리하게 반영되는 슬리피지 (베이시스 포인트)
+    position_pct: 매수 시 가용 현금 대비 투입 비율 (0 초과 1 이하, 기본 1.0 = 전액매수)
+    periods_per_year: CAGR·샤프비율 연율화에 쓰는 연간 캔들 수 (일봉 252, 분봉 등은 조정 필요)
+    stop_loss_pct: 진입가 대비 이 비율(%)만큼 종가가 하락하면 데드크로스를 기다리지 않고
+                   즉시 손절 (예: 5 → -5% 도달 시 매도). None 이면 미사용.
+    take_profit_pct: 진입가 대비 이 비율(%)만큼 종가가 상승하면 즉시 익절. None 이면 미사용.
+                   주의: 종가 기준 판정이라 일중 고가/저가에서의 실제 체결과는 다를 수 있어요.
+    index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵. 지수가 약세인 날의
+                   신규 매수만 차단하고 보유 중 청산은 그대로 허용한다. None 이면 미사용.
+    """
+    if short_window >= long_window:
+        raise ValueError("short_window 는 long_window 보다 작아야 해요.")
+    if not 0 < position_pct <= 1:
+        raise ValueError("position_pct 는 0보다 크고 1 이하여야 해요.")
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    if stop_loss_pct is not None and stop_loss_pct <= 0:
+        raise ValueError("stop_loss_pct 는 0보다 커야 해요.")
+    if take_profit_pct is not None and take_profit_pct <= 0:
+        raise ValueError("take_profit_pct 는 0보다 커야 해요.")
+    _require_candles(candles, long_window)
+
+    closes, times = _ordered_closes_times(candles)
+    short_ma = sma(closes, short_window)
+    long_ma = sma(closes, long_window)
+
+    cost_rate = (fee_bps + slippage_bps) / 10000  # 매수/매도 각 1회당 편도 비용률
+
+    result = BacktestResult(
+        symbol=symbol, short_window=short_window, long_window=long_window,
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+        periods_per_year=periods_per_year,
+    )
+    cash = result.start_capital  # 미투입 현금
+    shares = 0.0  # 보유 수량 비율
+    position: Trade | None = None
+
+    for i in range(1, len(closes)):
+        s_prev, l_prev = short_ma[i - 1], long_ma[i - 1]
+        s_cur, l_cur = short_ma[i], long_ma[i]
+        price = closes[i]
+
+        # 자산 곡선 기록 (매매 반영 전 시점 가치)
+        equity = cash + shares * price
+        result.equity_curve.append(equity)
+
+        if price <= 0 or s_prev is None or l_prev is None or s_cur is None or l_cur is None:
+            continue
+
+        golden_cross = s_prev <= l_prev and s_cur > l_cur
+        dead_cross = s_prev >= l_prev and s_cur < l_cur
+
+        if position is None:
+            if golden_cross and _regime_allows(index_filter, times[i]):
+                buy_price = price * (1 + cost_rate)
+                invest = cash * position_pct
+                shares = invest / buy_price
+                cash -= invest
+                position = Trade(entry_time=times[i], entry_price=buy_price)
+        else:
+            loss_trigger = (
+                stop_loss_pct is not None
+                and price <= position.entry_price * (1 - stop_loss_pct / 100)
+            )
+            profit_trigger = (
+                take_profit_pct is not None
+                and price >= position.entry_price * (1 + take_profit_pct / 100)
+            )
+            if loss_trigger or profit_trigger or dead_cross:
+                sell_price = price * (1 - cost_rate)
+                cash += shares * sell_price
+                shares = 0.0
+                position.exit_time = times[i]
+                position.exit_price = sell_price
+                position.exit_reason = (
+                    "stop_loss" if loss_trigger else "take_profit" if profit_trigger else "cross"
+                )
+                result.trades.append(position)
+                position = None
+
+    # 마지막까지 포지션 보유 중이면 마지막 종가로 평가만 하고 거래는 미종료로 남겨둠
+    if position is not None:
+        result.trades.append(position)  # exit_price=None → 미청산 표시
+
+    return result
+
+
+def run_buy_and_hold(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    periods_per_year: int = 252,
+) -> BacktestResult:
+    """비교 기준선(벤치마크): 첫 캔들에 전액 매수 후 끝까지 보유.
+
+    MA 크로스 전략이 "아무것도 안 하는 것"보다 나은지 판단할 때 같이 보세요.
+    """
+    if len(candles) < 2:
+        raise ValueError("캔들이 최소 2개 필요해요.")
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    closes, times = _ordered_closes_times(candles)
+    cost_rate = (fee_bps + slippage_bps) / 10000
+
+    result = BacktestResult(
+        symbol=symbol, short_window=0, long_window=0, strategy="buyhold",
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=1.0,
+        periods_per_year=periods_per_year,
+    )
+    buy_price = closes[0] * (1 + cost_rate)
+    shares = result.start_capital / buy_price
+    position = Trade(entry_time=times[0], entry_price=buy_price)
+
+    for i in range(1, len(closes)):
+        result.equity_curve.append(shares * closes[i])
+
+    sell_price = closes[-1] * (1 - cost_rate)
+    position.exit_time = times[-1]
+    position.exit_price = sell_price
+    position.exit_reason = "end_of_data"
+    result.trades.append(position)
+    return result
+
+
+def optimize_ma_crossover(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    short_windows: list[int] | None = None,
+    long_windows: list[int] | None = None,
+    metric: str = "total_return_pct",
+    **kwargs: Any,
+) -> list[tuple[int, int, BacktestResult]]:
+    """(short, long) 조합을 격자 탐색해 metric 기준 내림차순으로 정렬한 결과를 반환.
+
+    metric: BacktestResult 의 숫자형 프로퍼티 이름
+            ("total_return_pct", "sharpe_ratio", "cagr_pct" 등). None 값은 최하위로 정렬됨.
+    **kwargs: run_ma_crossover 에 그대로 전달 (fee_bps, slippage_pct 등)
+
+    주의: 같은 데이터로 파라미터를 탐색해 고른 최적값은 과최적화(overfitting) 위험이 있어요.
+          다른 종목·구간으로 반드시 교차 검증하세요.
+    """
+    short_windows = short_windows or list(range(3, 15, 2))
+    long_windows = long_windows or list(range(15, 65, 5))
+
+    results: list[tuple[int, int, BacktestResult]] = []
+    for s in short_windows:
+        for l in long_windows:
+            if s >= l:
+                continue
+            try:
+                r = run_ma_crossover(symbol, candles, s, l, **kwargs)
+            except ValueError:
+                continue
+            results.append((s, l, r))
+
+    def sort_key(item: tuple[int, int, BacktestResult]) -> float:
+        value = getattr(item[2], metric)
+        return value if value is not None else float("-inf")
+
+    results.sort(key=sort_key, reverse=True)
+    return results
+
+
+def split_train_test(
+    candles: list[dict[str, Any]],
+    train_ratio: float = 0.7,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """시간 순서를 지켜 캔들을 학습/검증 구간으로 나눈다 (앞쪽 train_ratio 비율이 학습용).
+
+    무작위 셔플이 아니라 시간순 분할이에요 — 미래 데이터가 학습에 섞이면 안 되니까요.
+    """
+    if not 0 < train_ratio < 1:
+        raise ValueError("train_ratio 는 0과 1 사이여야 해요.")
+    ordered = sorted(candles, key=lambda c: str(c.get("timestamp", "")))
+    split_idx = int(len(ordered) * train_ratio)
+    return ordered[:split_idx], ordered[split_idx:]
+
+
+def walk_forward_validate(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    train_ratio: float = 0.7,
+    short_windows: list[int] | None = None,
+    long_windows: list[int] | None = None,
+    metric: str = "total_return_pct",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """학습 구간에서 optimize_ma_crossover 로 최적 (short,long)을 고르고,
+    그 파라미터를 처음 보는 검증 구간에 그대로 적용해 재검증한다.
+
+    optimize_ma_crossover 단독으로는 "같은 데이터에 가장 잘 맞는 조합"만 찾아줄 뿐 실전에서도
+    통할지는 알려주지 않는다 — 학습 구간 성과와 검증 구간 성과의 괴리가 과최적화 여부를 보여주는
+    핵심 신호. 검증 성과가 학습보다 크게 나쁘면 그 파라미터를 실전에 쓰지 마세요.
+
+    반환값: {"short_window", "long_window", "train_result", "test_result"}
+    test_result 는 검증 구간 캔들이 long_window+1개 미만이라 계산 불가하면 None.
+    """
+    train_candles, test_candles = split_train_test(candles, train_ratio)
+    ranked = optimize_ma_crossover(
+        symbol, train_candles, short_windows=short_windows, long_windows=long_windows,
+        metric=metric, **kwargs,
+    )
+    if not ranked:
+        raise ValueError("학습 구간에서 유효한 (short, long) 조합을 찾지 못했어요.")
+    best_short, best_long, train_result = ranked[0]
+
+    try:
+        test_result = run_ma_crossover(symbol, test_candles, best_short, best_long, **kwargs)
+    except ValueError:
+        test_result = None
+
+    return {
+        "short_window": best_short,
+        "long_window": best_long,
+        "train_result": train_result,
+        "test_result": test_result,
+    }
+
+
+def run_ibs(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    buy_threshold: float = 0.2,
+    sell_threshold: float = 0.8,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    position_pct: float = 1.0,
+    periods_per_year: int = 252,
+    index_filter: dict[str, bool] | None = None,
+) -> BacktestResult:
+    """IBS(Internal Bar Strength) 평균회귀 전략.
+
+    종가가 그날 저가 쪽에 가까우면(IBS < buy_threshold, 과매도) 매수,
+    고가 쪽에 가까우면(IBS > sell_threshold) 매도. 롱온리, 1종목만 보유.
+    index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵(선택).
+    """
+    if not 0 <= buy_threshold < sell_threshold <= 1:
+        raise ValueError("0 <= buy_threshold < sell_threshold <= 1 이어야 해요.")
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    if not 0 < position_pct <= 1:
+        raise ValueError("position_pct 는 0보다 크고 1 이하여야 해요.")
+    bars = _dedupe_bars(candles)
+    if len(bars) < 2:
+        raise ValueError(f"캔들이 최소 2개 필요해요 (현재 {len(bars)}개).")
+
+    closes = [float(b["closePrice"]) for b in bars]
+    times = [str(b.get("timestamp", "")) for b in bars]
+    ibs_vals = [ibs_value(b) for b in bars]
+    cost_rate = (fee_bps + slippage_bps) / 10000
+
+    result = BacktestResult(
+        symbol=symbol, short_window=0, long_window=0, strategy="ibs",
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+        periods_per_year=periods_per_year,
+    )
+    cash = result.start_capital
+    shares = 0.0
+    position: Trade | None = None
+
+    for i in range(1, len(closes)):
+        price = closes[i]
+        result.equity_curve.append(cash + shares * price)
+
+        ibs = ibs_vals[i]
+        if price <= 0 or ibs is None:
+            continue
+
+        if position is None:
+            if ibs < buy_threshold and _regime_allows(index_filter, times[i]):
+                buy_price = price * (1 + cost_rate)
+                invest = cash * position_pct
+                shares = invest / buy_price
+                cash -= invest
+                position = Trade(entry_time=times[i], entry_price=buy_price)
+        elif ibs > sell_threshold:
+            sell_price = price * (1 - cost_rate)
+            cash += shares * sell_price
+            shares = 0.0
+            position.exit_time = times[i]
+            position.exit_price = sell_price
+            position.exit_reason = "signal"
+            result.trades.append(position)
+            position = None
+
+    if position is not None:
+        result.trades.append(position)
+    return result
+
+
+def run_volatility_breakout(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    k: float = 0.5,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    position_pct: float = 1.0,
+    periods_per_year: int = 252,
+    index_filter: dict[str, bool] | None = None,
+) -> BacktestResult:
+    """변동성 돌파 전략(래리 윌리엄스).
+
+    목표가 = 당일 시가 + k × (전일 고가 - 전일 저가). 당일 고가가 목표가 이상이면
+    목표가에 매수(체결 가정), 다음날 시가에 항상 청산(오버나잇 홀드, 데이트레이딩 방식).
+    index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵(선택).
+    """
+    if k <= 0:
+        raise ValueError("k 는 0보다 커야 해요.")
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    if not 0 < position_pct <= 1:
+        raise ValueError("position_pct 는 0보다 크고 1 이하여야 해요.")
+    bars = _dedupe_bars(candles)
+    if len(bars) < 2:
+        raise ValueError(f"캔들이 최소 2개 필요해요 (현재 {len(bars)}개).")
+
+    times = [str(b.get("timestamp", "")) for b in bars]
+    cost_rate = (fee_bps + slippage_bps) / 10000
+
+    result = BacktestResult(
+        symbol=symbol, short_window=0, long_window=0, strategy="vbo",
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+        periods_per_year=periods_per_year,
+    )
+    cash = result.start_capital
+    shares = 0.0
+    position: Trade | None = None
+
+    for i in range(1, len(bars)):
+        today, prev = bars[i], bars[i - 1]
+        open_i = float(today["openPrice"])
+        high_i = float(today["highPrice"])
+        close_i = float(today["closePrice"])
+
+        # 전날 진입한 포지션은 오늘 시가에 항상 청산
+        if position is not None:
+            sell_price = open_i * (1 - cost_rate)
+            cash += shares * sell_price
+            shares = 0.0
+            position.exit_time = times[i]
+            position.exit_price = sell_price
+            position.exit_reason = "next_open"
+            result.trades.append(position)
+            position = None
+
+        # 오늘 새 돌파 진입 시도 (전일 레인지 기준 목표가)
+        if open_i > 0 and _regime_allows(index_filter, times[i]):
+            target = open_i + k * (float(prev["highPrice"]) - float(prev["lowPrice"]))
+            if target > 0 and high_i >= target:
+                buy_price = target * (1 + cost_rate)
+                invest = cash * position_pct
+                shares = invest / buy_price
+                cash -= invest
+                position = Trade(entry_time=times[i], entry_price=buy_price)
+
+        result.equity_curve.append(cash + shares * close_i)
+
+    if position is not None:
+        result.trades.append(position)  # 마지막 날 진입분은 미청산으로 남김
+    return result
+
+
+def run_trend_meanrev_combo(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    ma_filter: int = 200,
+    rsi_period: int = 2,
+    rsi_buy: float = 10.0,
+    rsi_sell: float = 70.0,
+    ibs_buy: float = 0.2,
+    max_hold_days: int = 5,
+    stop_loss_pct: float = -4.0,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    position_pct: float = 1.0,
+    periods_per_year: int = 252,
+    index_filter: dict[str, bool] | None = None,
+) -> BacktestResult:
+    """필터 스태킹 앙상블: 장기 추세 필터 위에서만 단기 평균회귀 신호를 취한다.
+
+    진입: 종가 > SMA(ma_filter)(장기 상승추세) AND RSI(rsi_period) < rsi_buy(단기 과매도)
+          AND IBS < ibs_buy(그날 저가 근처 마감, 확인 신호) — 셋 다 동시에 만족해야 진입.
+    청산: RSI(rsi_period) > rsi_sell(과매도 해소) / 보유 max_hold_days일 경과(타임스톱) /
+          진입가 대비 stop_loss_pct% 이하로 하락(손절) — 셋 중 먼저 오는 조건.
+    index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵(선택).
+    """
+    if stop_loss_pct >= 0:
+        raise ValueError("stop_loss_pct 는 음수여야 해요 (예: -4.0).")
+    if not 0 <= ibs_buy <= 1:
+        raise ValueError("ibs_buy 는 0~1 사이여야 해요.")
+    if rsi_buy >= rsi_sell:
+        raise ValueError("rsi_buy 는 rsi_sell 보다 작아야 해요.")
+    if max_hold_days < 1:
+        raise ValueError("max_hold_days 는 1 이상이어야 해요.")
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    if not 0 < position_pct <= 1:
+        raise ValueError("position_pct 는 0보다 크고 1 이하여야 해요.")
+    _require_candles(candles, ma_filter)
+
+    bars = _dedupe_bars(candles)
+    closes = [float(b["closePrice"]) for b in bars]
+    times = [str(b.get("timestamp", "")) for b in bars]
+    ibs_vals = [ibs_value(b) for b in bars]
+    trend_ma = sma(closes, ma_filter)
+    rsi_vals = rsi(closes, rsi_period)
+    cost_rate = (fee_bps + slippage_bps) / 10000
+
+    result = BacktestResult(
+        symbol=symbol, short_window=rsi_period, long_window=ma_filter, strategy="combo",
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+        periods_per_year=periods_per_year,
+    )
+    cash = result.start_capital
+    shares = 0.0
+    position: Trade | None = None
+    hold_days = 0
+
+    for i in range(1, len(closes)):
+        price = closes[i]
+        result.equity_curve.append(cash + shares * price)
+
+        trend, r, ibs = trend_ma[i], rsi_vals[i], ibs_vals[i]
+        if price <= 0:
+            continue
+
+        if position is None:
+            if (trend is not None and r is not None and ibs is not None
+                    and price > trend and r < rsi_buy and ibs < ibs_buy
+                    and _regime_allows(index_filter, times[i])):
+                buy_price = price * (1 + cost_rate)
+                invest = cash * position_pct
+                shares = invest / buy_price
+                cash -= invest
+                position = Trade(entry_time=times[i], entry_price=buy_price)
+                hold_days = 0
+        else:
+            hold_days += 1
+            loss_pct = (price - position.entry_price) / position.entry_price * 100
+            stop_exit = loss_pct <= stop_loss_pct
+            time_exit = hold_days >= max_hold_days
+            signal_exit = r is not None and r > rsi_sell
+            if stop_exit or time_exit or signal_exit:
+                sell_price = price * (1 - cost_rate)
+                cash += shares * sell_price
+                shares = 0.0
+                position.exit_time = times[i]
+                position.exit_price = sell_price
+                position.exit_reason = (
+                    "stop_loss" if stop_exit else "max_hold" if time_exit else "signal"
+                )
+                result.trades.append(position)
+                position = None
+
+    if position is not None:
+        result.trades.append(position)
+    return result
+
+
+def run_voting_ensemble(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    min_votes: int = 2,
+    ma_short: int = 5,
+    ma_long: int = 20,
+    macd_fast: int = 12,
+    macd_slow: int = 26,
+    macd_signal: int = 9,
+    donchian_entry: int = 20,
+    donchian_exit: int = 10,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    position_pct: float = 1.0,
+    periods_per_year: int = 252,
+    index_filter: dict[str, bool] | None = None,
+) -> BacktestResult:
+    """신호 투표 앙상블: 추세추종 3종(MA, MACD, 돈치안)이 매 시점의 "현재 상태"를
+    +1(강세)/-1(약세)/0(판단불가)로 투표하고, 과반(min_votes)이 동의할 때만 매매한다.
+
+    참여 전략 (이벤트가 아니라 "현재 상태" 로 매김 — 크로스 시점끼리는 거의 안 겹치므로):
+    - MA:  단기 SMA > 장기 SMA → +1 / <  → -1
+    - MACD: macd_line > signal_line → +1 / < → -1
+    - 돈치안: 종가 > 직전 donchian_entry일 최고가 → +1(상태 진입),
+              이후 종가 < 직전 donchian_exit일 최저가 전까지 +1 유지(내부 상태 플래그),
+              하단 이탈 시 -1 로 전환(다음 상단 돌파까지 유지)
+
+    매수: 포지션 없음 AND 강세 투표 수 ≥ min_votes → 당일 종가 매수
+    매도: 포지션 있음 AND 약세 투표 수 ≥ min_votes → 당일 종가 매도
+    index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵(선택).
+    """
+    if not 1 <= min_votes <= 3:
+        raise ValueError("min_votes 는 1~3 사이여야 해요.")
+    if ma_short >= ma_long:
+        raise ValueError("ma_short 는 ma_long 보다 작아야 해요.")
+    if donchian_exit >= donchian_entry:
+        raise ValueError("donchian_exit 는 donchian_entry 보다 작아야 해요.")
+    if fee_bps < 0 or slippage_bps < 0:
+        raise ValueError("fee_bps, slippage_bps 는 음수일 수 없어요.")
+    if not 0 < position_pct <= 1:
+        raise ValueError("position_pct 는 0보다 크고 1 이하여야 해요.")
+
+    required = max(ma_long, macd_slow + macd_signal, donchian_entry) + 5
+    bars = _dedupe_bars(candles)
+    if len(bars) < required:
+        raise ValueError(
+            f"캔들이 최소 {required}개 필요해요 (중복 제거 후 {len(bars)}개). "
+            "market.get_all_candles(limit=더 큰 값) 으로 더 많이 수집하세요."
+        )
+
+    closes = [float(b["closePrice"]) for b in bars]
+    times = [str(b.get("timestamp", "")) for b in bars]
+    short_ma, long_ma = sma(closes, ma_short), sma(closes, ma_long)
+    macd_line, signal_line, _hist = macd(closes, macd_fast, macd_slow, macd_signal)
+    entry_upper, _ = donchian(bars, donchian_entry)
+    _, exit_lower = donchian(bars, donchian_exit)
+    cost_rate = (fee_bps + slippage_bps) / 10000
+
+    result = BacktestResult(
+        symbol=symbol, short_window=ma_short, long_window=ma_long, strategy="vote",
+        fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+        periods_per_year=periods_per_year,
+    )
+    cash = result.start_capital
+    shares = 0.0
+    position: Trade | None = None
+    donchian_state = 0  # 내부 상태 플래그: 1=돌파 유지중, -1=하단 이탈, 0=판단불가
+
+    for i in range(1, len(closes)):
+        price = closes[i]
+        result.equity_curve.append(cash + shares * price)
+
+        ma_vote = 0
+        if short_ma[i] is not None and long_ma[i] is not None:
+            if short_ma[i] > long_ma[i]:
+                ma_vote = 1
+            elif short_ma[i] < long_ma[i]:
+                ma_vote = -1
+
+        macd_vote = 0
+        if macd_line[i] is not None and signal_line[i] is not None:
+            if macd_line[i] > signal_line[i]:
+                macd_vote = 1
+            elif macd_line[i] < signal_line[i]:
+                macd_vote = -1
+
+        up, lo = entry_upper[i], exit_lower[i]
+        if up is not None and price > up:
+            donchian_state = 1
+        elif lo is not None and price < lo:
+            donchian_state = -1
+        donchian_vote = donchian_state if (up is not None or lo is not None) else 0
+
+        votes = (ma_vote, macd_vote, donchian_vote)
+        bull_votes = sum(1 for v in votes if v == 1)
+        bear_votes = sum(1 for v in votes if v == -1)
+
+        if position is None and bull_votes >= min_votes and _regime_allows(index_filter, times[i]):
+            buy_price = price * (1 + cost_rate)
+            invest = cash * position_pct
+            shares = invest / buy_price
+            cash -= invest
+            position = Trade(entry_time=times[i], entry_price=buy_price)
+        elif position is not None and bear_votes >= min_votes:
+            sell_price = price * (1 - cost_rate)
+            cash += shares * sell_price
+            shares = 0.0
+            position.exit_time = times[i]
+            position.exit_price = sell_price
+            position.exit_reason = "signal"
+            result.trades.append(position)
+            position = None
+
+    if position is not None:
+        result.trades.append(position)
+    return result
+
+
+def build_regime_filter(
+    index_candles: list[dict[str, Any]],
+    ma_period: int = 200,
+) -> dict[str, bool]:
+    """지수(코스피·나스닥 등) 캔들로 날짜(YYYY-MM-DD)→신규 매수 허용 여부 맵을 만든다.
+
+    지수 종가가 ma_period 일선 위 → True(매수 허용), 아래 → False(매수 차단).
+    워밍업 구간(SMA 계산 불가)은 맵에 아예 넣지 않는다 — 각 러너의 index_filter 는
+    맵에 없는 날짜를 "통과(매수 허용)"로 처리하므로, 지수 데이터 결손이 전략을
+    왜곡하지 않는다.
+    """
+    bars = _dedupe_bars(index_candles)
+    closes = [float(b["closePrice"]) for b in bars]
+    times = [str(b.get("timestamp", "")) for b in bars]
+    ma = sma(closes, ma_period)
+    return {
+        times[i][:10]: closes[i] > ma[i]
+        for i in range(len(closes))
+        if ma[i] is not None
+    }
+
+
+def apply_index_regime_filter(
+    result_runner: Callable[..., BacktestResult],
+    index_candles: list[dict[str, Any]],
+    ma_period: int = 200,
+) -> Callable[..., BacktestResult]:
+    """러너를 감싸, 지수가 ma_period 일선 아래인 날의 '신규 매수'만 무효화한다
+    (보유 중인 포지션의 청산은 그대로 허용).
+
+    반환된 함수는 원래 러너와 동일하게 (symbol, candles, **kwargs) 로 호출하면 된다.
+    내부적으로는 build_regime_filter() 로 만든 맵을 각 러너의 index_filter 인자에
+    자동으로 주입하는 방식으로 동작한다 — 매매 로직 자체는 건드리지 않는다.
+
+    ⚠️ ma/ibs/combo/vbo/vote 5개 러너만 index_filter 를 지원한다
+    (run_buy_and_hold, run_portfolio 에는 적용할 수 없음 — 감싸는 시점에 바로 에러).
+    """
+    if "index_filter" not in inspect.signature(result_runner).parameters:
+        name = getattr(result_runner, "__name__", str(result_runner))
+        raise ValueError(
+            f"'{name}' 은(는) index_filter 를 지원하지 않아요 "
+            "(지원: run_ma_crossover, run_ibs, run_trend_meanrev_combo, "
+            "run_volatility_breakout, run_voting_ensemble)."
+        )
+    filter_map = build_regime_filter(index_candles, ma_period)
+
+    def wrapped(symbol: str, candles: list[dict[str, Any]], **kwargs: Any) -> BacktestResult:
+        return result_runner(symbol, candles, index_filter=filter_map, **kwargs)
+
+    return wrapped
+
+
+def run_portfolio(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    allocations: dict[str, float] | None = None,
+) -> BacktestResult:
+    """자본 분할 포트폴리오: 성격이 다른 전략들에 자본을 나눠 동시 운용한다.
+
+    각 전략을 독립적으로(기본 파라미터로) 실행한 뒤, 각 equity_curve 를 시작값 1.0 기준으로
+    정규화하고 자본 비중(weight)으로 가중 합산한다. 러너마다 필요한 워밍업 기간이 달라
+    equity_curve 길이가 다를 수 있으므로, 가장 짧은 길이에 맞춰 **끝을 기준으로** 정렬한다
+    (최근 구간을 우선 반영 — 오래된 구간을 자르는 쪽).
+
+    allocations: {전략키: 비중}, 합이 1.0이어야 함(오차 허용 1e-6). 기본값은
+    추세추종(vote)과 평균회귀(combo)를 절반씩 섞은 조합 — 상관관계가 낮아 앙상블 효과가 크다.
+    """
+    if allocations is None:
+        allocations = {"combo": 0.5, "vote": 0.5}
+    if not allocations:
+        raise ValueError("allocations 가 비어 있어요.")
+    if abs(sum(allocations.values()) - 1.0) > 1e-6:
+        raise ValueError(
+            f"allocations 의 합은 1.0 이어야 해요 (현재 {sum(allocations.values())})."
+        )
+    if "portfolio" in allocations:
+        raise ValueError("allocations 에 'portfolio' 는 넣을 수 없어요 (자기 자신 참조).")
+    unknown = set(allocations) - set(STRATEGY_RUNNERS)
+    if unknown:
+        raise ValueError(f"알 수 없는 전략 키: {sorted(unknown)} (사용 가능: "
+                          f"{sorted(STRATEGY_RUNNERS)})")
+
+    sub_results = {key: STRATEGY_RUNNERS[key](symbol, candles) for key in allocations}
+    min_len = min(len(r.equity_curve) for r in sub_results.values())
+    if min_len == 0:
+        raise ValueError("전략 결과 중 equity_curve 가 비어 있어요 (캔들 부족일 수 있어요).")
+
+    normalized: dict[str, list[float]] = {}
+    for key, r in sub_results.items():
+        tail = r.equity_curve[-min_len:]
+        base = tail[0]
+        normalized[key] = [v / base for v in tail] if base > 0 else [1.0] * min_len
+
+    result = BacktestResult(symbol=symbol, short_window=0, long_window=0, strategy="portfolio")
+    for i in range(min_len):
+        result.equity_curve.append(sum(w * normalized[key][i] for key, w in allocations.items()))
+
+    all_trades: list[Trade] = []
+    for key, r in sub_results.items():
+        for t in r.trades:
+            reason = f"{key}:{t.exit_reason}" if t.exit_reason else key
+            all_trades.append(Trade(entry_time=t.entry_time, entry_price=t.entry_price,
+                                     exit_time=t.exit_time, exit_price=t.exit_price,
+                                     exit_reason=reason))
+    all_trades.sort(key=lambda t: t.entry_time)
+    result.trades = all_trades
+    return result
+
+
+def latest_signal(
+    candles: list[dict[str, Any]],
+    short_window: int = 5,
+    long_window: int = 20,
+) -> str:
+    """가장 최근 캔들 시점의 MA 크로스 신호. "BUY" / "SELL" / "HOLD" 중 하나.
+
+    4단계(수동 확인 매매)에서 "지금 신호가 있는지"만 빠르게 확인할 때 쓴다.
+    실제 매매 여부는 사람이 y/n 으로 최종 확인해야 한다.
+    """
+    _require_candles(candles, long_window)
+    closes, _times = _ordered_closes_times(candles)
+    short_ma = sma(closes, short_window)
+    long_ma = sma(closes, long_window)
+
+    s_prev, l_prev = short_ma[-2], long_ma[-2]
+    s_cur, l_cur = short_ma[-1], long_ma[-1]
+    if s_prev is None or l_prev is None or s_cur is None or l_cur is None:
+        return "HOLD"
+    if s_prev <= l_prev and s_cur > l_cur:
+        return "BUY"
+    if s_prev >= l_prev and s_cur < l_cur:
+        return "SELL"
+    return "HOLD"
+
+
+STRATEGY_RUNNERS: dict[str, Callable[..., BacktestResult]] = {
+    "ma": run_ma_crossover,
+    "ibs": run_ibs,
+    "combo": run_trend_meanrev_combo,
+    "vbo": run_volatility_breakout,
+    "vote": run_voting_ensemble,
+    "portfolio": run_portfolio,
+}
+
+STRATEGY_LABELS: dict[str, str] = {
+    "ma": "MA 크로스",
+    "ibs": "IBS 평균회귀",
+    "combo": "추세필터+RSI(2)+IBS 콤보",
+    "vbo": "변동성 돌파(래리 윌리엄스)",
+    "vote": "투표 앙상블(MA+MACD+돈치안)",
+    "portfolio": "포트폴리오(combo+vote 반반)",
+}
