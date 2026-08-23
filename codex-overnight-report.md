@@ -143,3 +143,38 @@ Portfolio backtests silently ignored `fee_bps`, `slippage_bps`, and `position_pc
   - Total cost drag: `15.775339%p`.
   - Positive cost-aware cases: `0/7`.
 - Decision: retain. It removes optimistic cost omission without tuning strategy parameters.
+
+## Iteration 6 — same-bar transaction-cost accounting
+
+### Problem
+
+MA, IBS, combo, and vote recorded each bar's equity before executing that bar's trade. A last-bar exit could therefore omit its sell cost from final equity. Buy-and-hold always recorded a closing trade but omitted its final sell cost from equity.
+
+### Test-first reproduction
+
+- Added a flat-price buy-and-hold test with an exact expected round-trip-cost value.
+- Added an MA test whose final-bar dead cross must make final equity equal the actual cost-adjusted sale proceeds.
+- The new buy-and-hold test failed against the previous implementation, confirming the defect before the fix.
+
+### Change
+
+- Revalued the same bar immediately after any MA, IBS, combo, or vote entry/exit.
+- Replaced buy-and-hold's final mark with the actual cost-adjusted liquidation proceeds.
+- VBO was unchanged because it already records equity after its open/close actions.
+
+### Evaluation
+
+- `python test_mock.py`: all 38 mock tests passed after the fix.
+- Fixed evaluator trade counts were unchanged in every strategy.
+- Cost-aware mean return became slightly more conservative where the omitted last-bar cost occurred:
+
+| Strategy | Before | After | Worst MDD before | Worst MDD after | Total cost drag before | Total cost drag after |
+|---|---:|---:|---:|---:|---:|---:|
+| MA | -25.126991% | -25.148409% | 53.138272% | 53.138272% | 22.787537%p | 22.937464%p |
+| IBS | -6.957550% | -6.957550% | 31.662908% | 31.662840% | 55.711724%p | 55.711724%p |
+| Combo | -10.322569% | -10.343950% | 26.631721% | 26.705089% | 7.316975%p | 7.466642%p |
+| VBO | -84.800916% | -84.800916% | 97.743806% | 97.743806% | 35.439040%p | 35.439040%p |
+| Vote | -24.467145% | -24.467145% | 44.625459% | 44.625459% | 24.233705%p | 24.233705%p |
+| Portfolio | -17.394857% | -17.405548% | 28.175316% | 28.209592% | 15.775339%p | 15.850173%p |
+
+- Decision: retain. Lower reported performance here is a correctness improvement, not a strategy regression.

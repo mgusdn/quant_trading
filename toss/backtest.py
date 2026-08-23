@@ -418,6 +418,9 @@ def run_ma_crossover(
                 result.trades.append(position)
                 position = None
 
+        # 진입/청산 비용을 거래가 일어난 바로 그 봉의 자산가치에 반영한다.
+        result.equity_curve[-1] = cash + shares * price
+
     # 마지막까지 포지션 보유 중이면 마지막 종가로 평가만 하고 거래는 미종료로 남겨둠
     if position is not None:
         result.trades.append(position)  # exit_price=None → 미청산 표시
@@ -460,6 +463,7 @@ def run_buy_and_hold(
     position.exit_price = sell_price
     position.exit_reason = "end_of_data"
     result.trades.append(position)
+    result.equity_curve[-1] = shares * sell_price
     return result
 
 
@@ -623,6 +627,8 @@ def run_ibs(
             position.exit_reason = "signal"
             result.trades.append(position)
             position = None
+
+        result.equity_curve[-1] = cash + shares * price
 
     if position is not None:
         result.trades.append(position)
@@ -793,6 +799,8 @@ def run_trend_meanrev_combo(
                 result.trades.append(position)
                 position = None
 
+        result.equity_curve[-1] = cash + shares * price
+
     if position is not None:
         result.trades.append(position)
     return result
@@ -910,6 +918,8 @@ def run_voting_ensemble(
             position.exit_reason = "signal"
             result.trades.append(position)
             position = None
+
+        result.equity_curve[-1] = cash + shares * price
 
     if position is not None:
         result.trades.append(position)

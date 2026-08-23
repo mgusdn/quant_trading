@@ -285,6 +285,33 @@ def test_buy_and_hold_benchmark():
     print(f"✅ 바이앤홀드 벤치마크 OK (수익률 {bench.total_return_pct:+.2f}%)")
 
 
+def test_buy_and_hold_charges_round_trip_costs():
+    candles = [_mk_bar(i, 100, 100, 100, 100) for i in range(5)]
+    result = backtest.run_buy_and_hold(
+        "TEST", candles, fee_bps=5, slippage_bps=5,
+    )
+    cost_rate = 10 / 10_000
+    expected = (1 - cost_rate) / (1 + cost_rate)
+    assert abs(result.final_equity - expected) < 1e-12, \
+        "바이앤홀드는 마지막 매도 비용까지 최종 자산에 반영해야 해요"
+    print("✅ 바이앤홀드 왕복 수수료/슬리피지 최종 자산 반영 OK")
+
+
+def test_signal_exit_updates_same_bar_equity():
+    closes = [10, 10, 10, 11, 12, 11, 9]
+    candles = [_mk_bar(i, p, p, p, p) for i, p in enumerate(closes)]
+    result = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3,
+        fee_bps=5, slippage_bps=5,
+    )
+    trade = result.closed_trades[-1]
+    assert trade.exit_time == candles[-1]["timestamp"]
+    expected = (1 / trade.entry_price) * trade.exit_price
+    assert abs(result.final_equity - expected) < 1e-12, \
+        "마지막 봉 청산 비용이 같은 봉의 최종 자산에 반영돼야 해요"
+    print("✅ 신호 청산 당일 비용 최종 자산 반영 OK")
+
+
 def test_optimize_ma_crossover():
     candles = _trend_candles()
     ranked = backtest.optimize_ma_crossover(
@@ -831,6 +858,8 @@ if __name__ == "__main__":
     test_ma_crossover_stop_loss_labels_exit_reason()
     test_ma_crossover_take_profit_locks_in_gains()
     test_buy_and_hold_benchmark()
+    test_buy_and_hold_charges_round_trip_costs()
+    test_signal_exit_updates_same_bar_equity()
     test_optimize_ma_crossover()
     test_ma_crossover_dedupes_duplicate_timestamps()
     test_split_train_test()
