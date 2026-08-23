@@ -10,6 +10,7 @@ from unittest import mock
 from toss import TossClient, market, account, backtest, order
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV
 from toss.config import Credentials
+from offline_evaluation import build_cases, evaluate
 
 
 class FakeResp:
@@ -731,6 +732,28 @@ def test_preview_market_order():
           f"(매수 {buy['quantity']}주, 매도 {sell['quantity']}주)")
 
 
+def test_offline_evaluation_fixture():
+    cases = build_cases()
+    assert set(cases) == {
+        "up_252", "up_756", "down_252", "down_756",
+        "sideways_252", "sideways_756", "mixed_756",
+    }
+    for candles in cases.values():
+        assert [c["timestamp"] for c in candles] == sorted(
+            c["timestamp"] for c in candles
+        )
+        for previous, current in zip(candles, candles[1:]):
+            assert current["openPrice"] == previous["closePrice"]
+            assert current["highPrice"] >= max(current["openPrice"], current["closePrice"])
+            assert current["lowPrice"] <= min(current["openPrice"], current["closePrice"])
+
+    results = evaluate()
+    assert results["costs"] == {"fee_bps_per_side": 5.0, "slippage_bps_per_side": 5.0}
+    assert set(results["aggregates"]) == {"ma", "ibs", "combo", "vbo", "vote"}
+    assert all(v["case_count"] == 7 for v in results["aggregates"].values())
+    print("✅ 결정론적 다기간 상승/하락/횡보 오프라인 평가 fixture OK")
+
+
 if __name__ == "__main__":
     test_token_and_prices()
     test_429_retry_and_candles()
@@ -764,4 +787,5 @@ if __name__ == "__main__":
     test_order_mutations_blocked_by_default()
     test_order_create_and_buying_power()
     test_preview_market_order()
+    test_offline_evaluation_fixture()
     print("\n모든 mock 테스트 통과 🎉")

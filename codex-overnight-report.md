@@ -44,3 +44,41 @@ The CLI required `--live` plus `y`, but `order.create_market_order()`, `order.ca
 - Once explicitly enabled, order POST requests still inherit generic retry behavior; this must be separated before live trading can be considered robust.
 - CLI cancellation has no interactive confirmation yet, although the new environment gate blocks it by default.
 
+## Iteration 2 — deterministic multi-regime baseline
+
+### Problem
+
+The existing unit tests covered individual strategy mechanics but did not provide one repeatable baseline across multiple horizons, market regimes, and transaction-cost assumptions. The portfolio runner also cannot yet accept costs.
+
+### Change
+
+- Added `offline_evaluation.py`, using deterministic synthetic causal OHLC bars.
+- Added 252- and 756-period uptrend, downtrend, and sideways cases plus a 756-period mixed-regime case.
+- Evaluated the five cost-aware strategies twice: no costs and 5 bp fee + 5 bp slippage per side.
+- Added fixture checks for chronology, OHLC validity, deterministic case coverage, and evaluation configuration.
+- Excluded portfolio from this baseline until its API propagates costs to component strategies.
+
+### Baseline aggregate results
+
+All return figures below are arithmetic means across the seven fixed regression cases. They are test-fixture diagnostics, not expected real-world returns.
+
+| Strategy | Mean return, no cost | Mean return, with cost | Worst MDD, with cost | Closed trades | Total cost drag | Positive cases |
+|---|---:|---:|---:|---:|---:|---:|
+| MA | -21.871628% | -25.126991% | 53.138272% | 160 | 22.787537%p | 0/7 |
+| IBS | +1.001268% | -6.957550% | 31.662908% | 285 | 55.711724%p | 2/7 |
+| Combo | -9.277287% | -10.322569% | 26.631721% | 46 | 7.316975%p | 0/7 |
+| VBO | -79.738196% | -84.800916% | 97.743806% | 1,684 | 35.439040%p | 0/7 |
+| Vote | -21.005187% | -24.467145% | 44.625459% | 164 | 24.233705%p | 0/7 |
+
+### Evaluation
+
+- `python test_mock.py`: all 33 mock tests passed.
+- `python offline_evaluation.py`: completed without credentials or network access.
+- Initial generated fixture failed adequacy review because IBS and combo never traded. The OHLC fixture was corrected within this iteration to exercise the full IBS range without looking at future bars, then the entire suite and evaluation were rerun.
+- Decision: retain as the fixed regression baseline. Poor returns are intentionally not tuned away; they expose cost sensitivity and regime weakness.
+
+### Limitations and leakage review
+
+- Synthetic data cannot establish profitability or external validity.
+- Every bar is generated in timestamp order from current/previous state only; no strategy receives a future field.
+- VBO's extreme turnover and drawdown are retained as a diagnostic rather than optimized against this fixture.
