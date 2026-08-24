@@ -437,6 +437,8 @@ def test_run_ibs_mean_reversion():
     assert len(r.closed_trades) == 1
     t = r.closed_trades[0]
     assert t.entry_price == 96.0 and t.exit_price == 109.0
+    assert t.entry_time == bars[2]["timestamp"]
+    assert t.exit_time == bars[3]["timestamp"]
     assert t.exit_reason == "signal"
     assert r.strategy == "ibs"
     print(f"✅ run_ibs 평균회귀 매매 OK (수익률 {r.total_return_pct:+.2f}%)")

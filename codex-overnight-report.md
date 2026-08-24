@@ -234,3 +234,21 @@ MA crosses and close-based risk triggers were calculated from a bar's final clos
 
 - Aggregate MA mean cost-aware return changed from `-25.148409%` to `-25.126991%`; trades fell from `160` to `158` because signals on the final bar can no longer receive an impossible future fill.
 - Decision: retain for execution realism, not for the small return change.
+
+## Iteration 10 — IBS signals execute at the next open
+
+### Problem and test-first change
+
+IBS used a completed bar's high, low, and close to generate a signal and filled at that same close. Existing trade-fixture assertions were extended to require entry and exit on the following timestamps; they failed before the implementation change.
+
+- Shifted IBS decisions to the previous completed bar.
+- Filled entry and exit at the current bar's open and evaluated regime permission on the signal date.
+- Preserved mark-to-market at the current close after the open execution.
+
+### Evaluation
+
+- `python test_mock.py`: all 40 mock tests passed.
+- Fixed-case returns and trade counts were unchanged because the synthetic fixture sets each open equal to the previous close.
+- Cost-aware worst MDD moved from `31.662840%` to `31.662908%`; per-case MDD changes were below `0.001%p` except the 252-period cases (about `0.09%p`) due to more accurate timing of entry cost.
+- All non-IBS aggregate outputs were unchanged.
+- Decision: retain for removal of same-bar signal execution bias.

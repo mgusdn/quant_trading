@@ -588,6 +588,7 @@ def run_ibs(
 
     종가가 그날 저가 쪽에 가까우면(IBS < buy_threshold, 과매도) 매수,
     고가 쪽에 가까우면(IBS > sell_threshold) 매도. 롱온리, 1종목만 보유.
+    IBS는 완성된 봉으로 계산하고 주문은 다음 봉 시가에 체결한다.
     index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵(선택).
     """
     if not 0 <= buy_threshold < sell_threshold <= 1:
@@ -601,6 +602,7 @@ def run_ibs(
         raise ValueError(f"캔들이 최소 2개 필요해요 (현재 {len(bars)}개).")
 
     closes = [float(b["closePrice"]) for b in bars]
+    opens = [float(b.get("openPrice", b["closePrice"])) for b in bars]
     times = [str(b.get("timestamp", "")) for b in bars]
     ibs_vals = [ibs_value(b) for b in bars]
     cost_rate = (fee_bps + slippage_bps) / 10000
@@ -616,21 +618,22 @@ def run_ibs(
 
     for i in range(1, len(closes)):
         price = closes[i]
+        execution_price = opens[i]
         result.equity_curve.append(cash + shares * price)
 
-        ibs = ibs_vals[i]
-        if price <= 0 or ibs is None:
+        ibs = ibs_vals[i - 1]
+        if price <= 0 or execution_price <= 0 or ibs is None:
             continue
 
         if position is None:
-            if ibs < buy_threshold and _regime_allows(index_filter, times[i]):
-                buy_price = price * (1 + cost_rate)
+            if ibs < buy_threshold and _regime_allows(index_filter, times[i - 1]):
+                buy_price = execution_price * (1 + cost_rate)
                 invest = cash * position_pct
                 shares = invest / buy_price
                 cash -= invest
                 position = Trade(entry_time=times[i], entry_price=buy_price)
         elif ibs > sell_threshold:
-            sell_price = price * (1 - cost_rate)
+            sell_price = execution_price * (1 - cost_rate)
             cash += shares * sell_price
             shares = 0.0
             position.exit_time = times[i]
