@@ -177,6 +177,19 @@ export function BacktestPage() {
           </div>
           <MetricsGrid m={data.result.metrics} />
 
+          {data.result.correlations && (
+            <div className="hint" style={{ marginTop: 12 }}>
+              구성전략 상관계수:{" "}
+              {Object.entries(data.result.correlations).map(([pair, v], i) => (
+                <span key={pair} className="mono">
+                  {i > 0 && ", "}
+                  {pair}=<span className={v >= 0 ? "rise" : "fall"}>{v >= 0 ? "+" : ""}{v.toFixed(2)}</span>
+                </span>
+              ))}
+              {" "}— 낮을수록(0에 가까울수록) 분산 효과가 큼
+            </div>
+          )}
+
           <hr className="divider" />
           <EquityChart
             series={[

@@ -72,6 +72,7 @@ def serialize_result(r: backtest.BacktestResult) -> dict[str, Any]:
         "start_capital": r.start_capital,
         "equity_curve": r.equity_curve,
         "trades": [serialize_trade(t) for t in r.trades],
+        "correlations": r.correlations,
         "metrics": {
             "total_return_pct": r.total_return_pct,
             "cagr_pct": r.cagr_pct,
@@ -204,7 +205,20 @@ def api_signal(symbol: str, short: int = 5, long: int = 20) -> dict[str, Any]:
         candles = market.get_all_candles(client, symbol, interval="1d",
                                           limit=max(long * 3, 100))
         sig = backtest.latest_signal(candles, short, long)
-        return {"symbol": symbol, "signal": sig, "short": short, "long": long}
+
+        # 차트용: 왜 이 신호가 나왔는지 눈으로 보여주려고 종가+두 이평선을 같이 내려준다.
+        by_ts: dict[str, float] = {}
+        for c in candles:
+            by_ts[str(c.get("timestamp", ""))] = float(c["closePrice"])
+        dates = sorted(by_ts)
+        closes = [by_ts[d] for d in dates]
+        short_ma = backtest.sma(closes, short)
+        long_ma = backtest.sma(closes, long)
+
+        return {
+            "symbol": symbol, "signal": sig, "short": short, "long": long,
+            "dates": dates, "closes": closes, "short_ma": short_ma, "long_ma": long_ma,
+        }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -336,6 +350,42 @@ def api_optimize(
         raise api_error(e) from e
 
 
+@app.get("/api/optimize-robust")
+def api_optimize_robust(
+    symbol: str,
+    count: int = 1000,
+    short_min: int = 3,
+    short_max: int = 13,
+    long_min: int = 15,
+    long_max: int = 60,
+    step: int = 2,
+    window_days: int = 252,
+    step_days: int = 126,
+    metric: str = Query("win_rate_pct",
+                         pattern="^(win_rate_pct|mean_return_pct|worst_return_pct)$"),
+    top: int = 10,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    """optimize 와 달리 전체 기간 단일 수익률이 아니라 롤링 구간 승률/평균으로 순위를 매긴다."""
+    try:
+        client = get_client()
+        eff_count = max(count, window_days)
+        candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
+        ranked = backtest.optimize_ma_crossover_robust(
+            symbol, candles,
+            short_windows=list(range(short_min, short_max + 1, step)),
+            long_windows=list(range(long_min, long_max + 1, step)),
+            window_days=window_days, step_days=step_days,
+            metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
+        )
+        return {"symbol": symbol, "candle_count": len(candles), "metric": metric,
+                "window_days": window_days, "step_days": step_days,
+                "ranked": ranked[:top]}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
 @app.get("/api/validate")
 def api_validate(
     symbol: str,
@@ -367,6 +417,33 @@ def api_validate(
             "train_result": serialize_result(out["train_result"]),
             "test_result": serialize_result(out["test_result"]) if out["test_result"] else None,
         }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.get("/api/stresstest")
+def api_stresstest(
+    symbol: str,
+    count: int = 1000,
+    window_days: int = 252,
+    step_days: int = 126,
+    fee_bps: float = 5.0,
+    slippage_bps: float = 5.0,
+) -> dict[str, Any]:
+    try:
+        client = get_client()
+        eff_count = max(count, max(STRATEGY_MIN_COUNT.values()), window_days)
+        candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
+        out = backtest.evaluate_strategy_windows(
+            symbol, candles, window_days=window_days, step_days=step_days,
+            fee_bps=fee_bps, slippage_bps=slippage_bps,
+        )
+        out["candle_count"] = len(candles)
+        out["results"] = {
+            key: {**res, "strategy_label": backtest.STRATEGY_LABELS.get(key, key)}
+            for key, res in out["results"].items()
+        }
+        return out
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 

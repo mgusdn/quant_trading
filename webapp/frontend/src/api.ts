@@ -4,8 +4,10 @@ import type {
   CompareResponse,
   HoldingsResponse,
   OptimizeResponse,
+  OptimizeRobustResponse,
   PreviewOrder,
   SignalResponse,
+  StressTestResponse,
   ValidateResponse,
 } from "./types"
 
@@ -55,6 +57,10 @@ export const api = {
     getJson<CompareResponse>("/api/compare", { symbol, count }),
   optimize: (params: Record<string, unknown>) =>
     getJson<OptimizeResponse>("/api/optimize", params),
+  optimizeRobust: (params: Record<string, unknown>) =>
+    getJson<OptimizeRobustResponse>("/api/optimize-robust", params),
   validate: (params: Record<string, unknown>) =>
     getJson<ValidateResponse>("/api/validate", params),
+  stresstest: (params: Record<string, unknown>) =>
+    getJson<StressTestResponse>("/api/stresstest", params),
 }

@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { api } from "../api"
 import { Num } from "../components/PctTick"
+import { PriceChart } from "../components/PriceChart"
 import { useAsync } from "../useAsync"
 
 const SIGNAL_LABEL: Record<string, string> = { BUY: "매수 신호", SELL: "매도 신호", HOLD: "관망" }
@@ -76,6 +77,16 @@ export function SignalPage() {
               </button>
             )}
           </div>
+
+          <hr className="divider" />
+          <PriceChart
+            dates={signalCall.data.dates}
+            closes={signalCall.data.closes}
+            shortMa={signalCall.data.short_ma}
+            longMa={signalCall.data.long_ma}
+            shortLabel={`MA${signalCall.data.short}`}
+            longLabel={`MA${signalCall.data.long}`}
+          />
 
           {previewCall.error && (
             <div className="error-box" style={{ marginTop: 14 }}>

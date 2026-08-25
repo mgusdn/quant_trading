@@ -2,14 +2,18 @@ import { useState } from "react"
 import "./App.css"
 import { BacktestPage } from "./pages/BacktestPage"
 import { ComparePage } from "./pages/ComparePage"
+import { OptimizePage } from "./pages/OptimizePage"
+import { StressTestPage } from "./pages/StressTestPage"
 import { SignalPage } from "./pages/SignalPage"
 import { AccountPage } from "./pages/AccountPage"
 
-type Tab = "backtest" | "compare" | "signal" | "account"
+type Tab = "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
 
 const TABS: { id: Tab; label: string; glyph: string }[] = [
   { id: "backtest", label: "백테스트", glyph: "▤" },
   { id: "compare", label: "전략 비교", glyph: "▥" },
+  { id: "optimize", label: "파라미터 최적화", glyph: "◇" },
+  { id: "stresstest", label: "스트레스 테스트", glyph: "◪" },
   { id: "signal", label: "신호 확인", glyph: "◈" },
   { id: "account", label: "계좌 현황", glyph: "◎" },
 ]
@@ -62,6 +66,8 @@ function App() {
       <main className="main">
         {tab === "backtest" && <BacktestPage />}
         {tab === "compare" && <ComparePage />}
+        {tab === "optimize" && <OptimizePage />}
+        {tab === "stresstest" && <StressTestPage />}
         {tab === "signal" && <SignalPage />}
         {tab === "account" && <AccountPage />}
       </main>

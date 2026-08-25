@@ -32,6 +32,7 @@ export interface BacktestResult {
   equity_curve: number[]
   trades: Trade[]
   metrics: Metrics
+  correlations: Record<string, number> | null
 }
 
 export interface BacktestResponse {
@@ -60,6 +61,29 @@ export interface OptimizeResponse {
   ranked: OptimizeRanked[]
 }
 
+export interface OptimizeRobustRanked {
+  short_window: number
+  long_window: number
+  windows_evaluated: number
+  windows_skipped: number
+  mean_return_pct: number
+  median_return_pct: number
+  worst_return_pct: number
+  best_return_pct: number
+  win_rate_pct: number
+  worst_mdd_pct: number
+  total_trades: number
+}
+
+export interface OptimizeRobustResponse {
+  symbol: string
+  candle_count: number
+  metric: string
+  window_days: number
+  step_days: number
+  ranked: OptimizeRobustRanked[]
+}
+
 export interface ValidateResponse {
   symbol: string
   short_window: number
@@ -68,11 +92,41 @@ export interface ValidateResponse {
   test_result: BacktestResult | null
 }
 
+export interface StressTestWindowResult {
+  windows_evaluated?: number
+  windows_skipped?: number
+  mean_return_pct?: number
+  median_return_pct?: number
+  worst_return_pct?: number
+  best_return_pct?: number
+  win_rate_pct?: number
+  worst_mdd_pct?: number
+  total_trades?: number
+  strategy_label: string
+  error?: string
+  skipped?: number
+}
+
+export interface StressTestResponse {
+  symbol: string
+  window_days: number
+  step_days: number
+  windows_used: number
+  candle_count: number
+  fee_bps: number
+  slippage_bps: number
+  results: Record<string, StressTestWindowResult>
+}
+
 export interface SignalResponse {
   symbol: string
   signal: "BUY" | "SELL" | "HOLD"
   short: number
   long: number
+  dates: string[]
+  closes: number[]
+  short_ma: (number | null)[]
+  long_ma: (number | null)[]
 }
 
 export interface PreviewOrder {
