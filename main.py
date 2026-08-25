@@ -19,6 +19,8 @@
     python main.py backtest 005930 --strategy combo   # 추세필터+RSI(2)+IBS 콤보
     python main.py backtest 005930 --strategy vbo -k 0.6  # 변동성 돌파
     python main.py compare 005930            # ma/ibs/combo/vbo + 바이앤홀드 성과 한 번에 비교
+    python main.py stresstest 005930         # 1년 구간을 반년씩 밀어가며 전략별 일관성 진단
+    python main.py stresstest 005930 --window-days 126 --step-days 63
 
     ── 4단계: 수동 확인 매매 (계좌 지정 필요) ──
     python main.py signal 005930               # 지금 MA 크로스 신호가 있는지만 확인 (주문 없음)
@@ -236,6 +238,9 @@ def _print_backtest_result(result: backtest.BacktestResult, candle_count: int) -
         print(f"평균 수익거래: {result.avg_win_pct:+.2f}%")
     if result.avg_loss_pct is not None:
         print(f"평균 손실거래: {result.avg_loss_pct:+.2f}%")
+    if result.correlations:
+        pairs = ", ".join(f"{k}={v:+.2f}" for k, v in result.correlations.items())
+        print(f"구성전략 상관계수: {pairs}")
 
     if closed:
         print("\n최근 거래 내역:")
@@ -272,6 +277,10 @@ def cmd_compare(client: TossClient, args) -> None:
 
 
 def cmd_optimize(client: TossClient, args) -> None:
+    if args.robust:
+        cmd_optimize_robust(client, args)
+        return
+
     print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
     candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
     print(f"MA(short,long) 조합 탐색 중... (short {args.short_min}~{args.short_max}, "
@@ -296,7 +305,41 @@ def cmd_optimize(client: TossClient, args) -> None:
               f"{r.max_drawdown_pct:>7.2f}% {sharpe:>7} {len(r.closed_trades):>6}")
 
     print("\n⚠️  같은 데이터로 고른 최적 파라미터는 과최적화(overfitting) 위험이 있어요. "
-          "다른 종목/구간으로 반드시 교차 검증하세요 (validate 명령 참고).")
+          "다른 종목/구간으로 반드시 교차 검증하세요 (validate 명령, --robust 옵션 참고).")
+
+
+def cmd_optimize_robust(client: TossClient, args) -> None:
+    count = max(args.count, args.window_days)
+    print(f"{args.symbol} 일봉 {count}개 수집 중...")
+    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
+    print(f"{args.window_days}일 구간을 {args.step_days}일씩 밀어가며 MA(short,long) 조합의 "
+          f"일관성(기준: {args.robust_metric}) 탐색 중...")
+    ranked = backtest.optimize_ma_crossover_robust(
+        args.symbol, candles,
+        short_windows=list(range(args.short_min, args.short_max + 1, args.step)),
+        long_windows=list(range(args.long_min, args.long_max + 1, args.step)),
+        window_days=args.window_days, step_days=args.step_days,
+        metric=args.robust_metric,
+        fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+    )
+    if not ranked:
+        print("유효한 (short, long) 조합이 없어요 (구간 워밍업을 채운 조합이 없을 수 있어요).")
+        return
+
+    print(f"\n=== 상위 {min(args.top, len(ranked))}개 조합 — 롤링 구간 일관성 "
+          f"(기준: {args.robust_metric}) ===")
+    print(f"{'순위':<4} {'short':>6} {'long':>6} {'평균':>8} {'승률':>7} "
+          f"{'최악':>8} {'최악MDD':>8} {'구간수':>6}")
+    print("-" * 62)
+    for rank, r in enumerate(ranked[: args.top], start=1):
+        print(f"{rank:<4} {r['short_window']:>6} {r['long_window']:>6} "
+              f"{r['mean_return_pct']:>7.2f}% {r['win_rate_pct']:>6.1f}% "
+              f"{r['worst_return_pct']:>7.2f}% {r['worst_mdd_pct']:>7.2f}% "
+              f"{r['windows_evaluated']:>6}")
+
+    print("\n💡 전체 기간 단일 수익률이 아니라 여러 겹치는 구간에서의 승률/평균을 기준으로 "
+          "고른 조합이라 optimize(비-robust)보다 과최적화에 덜 취약해요. 그래도 같은 종목의 "
+          "겹치는 과거 구간이라 완전히 독립적인 검증은 아니에요.")
 
 
 def cmd_validate(client: TossClient, args) -> None:
@@ -328,6 +371,35 @@ def cmd_validate(client: TossClient, args) -> None:
                   "이 파라미터를 실전에 그대로 쓰지 마세요.")
     else:
         print("검증     캔들 부족으로 계산 불가 (--count 를 늘려보세요)")
+
+
+def cmd_stresstest(client: TossClient, args) -> None:
+    count = max(args.count, max(STRATEGY_MIN_COUNT.values()), args.window_days)
+    print(f"{args.symbol} 일봉 {count}개 수집 중...")
+    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
+    print(f"{args.window_days}일 구간을 {args.step_days}일씩 밀어가며 전략별 일관성 진단 중...")
+    out = backtest.evaluate_strategy_windows(
+        args.symbol, candles, window_days=args.window_days, step_days=args.step_days,
+        fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+    )
+
+    print(f"\n=== {args.symbol} 롤링 구간 스트레스 테스트 (구간 {out['windows_used']}개, "
+          f"수수료+슬리피지 편도 {args.fee_bps}bp+{args.slippage_bps}bp) ===")
+    print(f"{'전략':<28} {'평균':>8} {'중앙값':>8} {'최악':>8} {'최선':>8} "
+          f"{'승률':>7} {'최악MDD':>8} {'거래수':>6}")
+    print("-" * 92)
+    for key, res in out["results"].items():
+        label = backtest.STRATEGY_LABELS.get(key, key)
+        if "error" in res:
+            print(f"{label:<28} 스킵 ({res['error']}, {res['skipped']}개 구간)")
+            continue
+        print(f"{label:<28} {res['mean_return_pct']:>7.2f}% {res['median_return_pct']:>7.2f}% "
+              f"{res['worst_return_pct']:>7.2f}% {res['best_return_pct']:>7.2f}% "
+              f"{res['win_rate_pct']:>6.1f}% {res['worst_mdd_pct']:>7.2f}% "
+              f"{res['total_trades']:>6}")
+
+    print("\n⚠️  같은 종목의 겹치는 과거 구간들이라 서로 완전히 독립적인 검증은 아니에요. "
+          "승률이 낮거나 최악구간 손실이 크면 그 전략은 이 종목에서 일관성이 부족하다는 신호예요.")
 
 
 def cmd_signal(client: TossClient, args) -> None:
@@ -511,6 +583,16 @@ def main() -> int:
     p_opt.add_argument("--top", type=int, default=10, help="출력할 상위 조합 개수 (기본 10)")
     p_opt.add_argument("--fee-bps", type=float, default=0.0)
     p_opt.add_argument("--slippage-bps", type=float, default=0.0)
+    p_opt.add_argument("--robust", action="store_true",
+                        help="전체 기간 단일 수익률 대신, 롤링 구간별 승률/평균으로 순위를 매김 "
+                             "(과최적화에 덜 취약). --window-days/--step-days/--robust-metric 사용")
+    p_opt.add_argument("--window-days", type=int, default=252,
+                        help="[--robust] 구간 길이(거래일), 기본 252")
+    p_opt.add_argument("--step-days", type=int, default=126,
+                        help="[--robust] 이동 간격(거래일), 기본 126")
+    p_opt.add_argument("--robust-metric", default="win_rate_pct",
+                        choices=["win_rate_pct", "mean_return_pct", "worst_return_pct"],
+                        help="[--robust] 정렬 기준 (기본 win_rate_pct)")
 
     p_val = sub.add_parser("validate", help="학습/검증 구간 분할로 과최적화 여부 점검 (walk-forward)")
     p_val.add_argument("symbol", help="종목 코드")
@@ -531,6 +613,19 @@ def main() -> int:
     p_cmp.add_argument("symbol", help="종목 코드")
     p_cmp.add_argument("-n", "--count", type=int, default=400,
                         help="수집할 일봉 개수 (기본 400, 장기 지표 전략 감안)")
+
+    p_stress = sub.add_parser("stresstest", help="롤링 구간으로 전략별 일관성 진단")
+    p_stress.add_argument("symbol", help="종목 코드")
+    p_stress.add_argument("-n", "--count", type=int, default=1000,
+                           help="수집할 일봉 개수 (기본 1000)")
+    p_stress.add_argument("--window-days", type=int, default=252,
+                           help="구간 하나의 길이(거래일), 기본 252(약 1년)")
+    p_stress.add_argument("--step-days", type=int, default=126,
+                           help="다음 구간으로 밀어가는 간격(거래일), 기본 126(약 반년)")
+    p_stress.add_argument("--fee-bps", type=float, default=5.0,
+                           help="편도 수수료 bp (기본 5)")
+    p_stress.add_argument("--slippage-bps", type=float, default=5.0,
+                           help="편도 슬리피지 bp (기본 5)")
 
     p_sig = sub.add_parser("signal", help="지금 MA 크로스 신호 확인 (주문 없음)")
     p_sig.add_argument("symbol", help="종목 코드")
@@ -568,7 +663,7 @@ def main() -> int:
             "token": cmd_token, "price": cmd_price, "candles": cmd_candles,
             "accounts": cmd_accounts, "holdings": cmd_holdings,
             "backtest": cmd_backtest, "optimize": cmd_optimize, "validate": cmd_validate,
-            "compare": cmd_compare, "signal": cmd_signal,
+            "compare": cmd_compare, "stresstest": cmd_stresstest, "signal": cmd_signal,
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
         }[args.command](client, args)

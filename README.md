@@ -41,6 +41,7 @@ python main.py backtest 005930 --fee-bps 5 --slippage-bps 5 --position-pct 0.5
                                           # 편도 수수료·슬리피지 각 0.05%, 매수 시 현금의 50%만 투입
 python main.py optimize 005930           # MA(short,long) 조합 그리드서치, 상위 10개 출력
 python main.py optimize AAPL --metric sharpe_ratio --top 5 --step 1
+python main.py optimize 005930 --robust   # 전체기간 수익률 대신 롤링 구간 승률로 순위(과최적화에 덜 취약)
 python main.py validate 005930           # 학습 70%/검증 30% walk-forward 과최적화 점검
 
 python main.py backtest 005930 --strategy ibs      # IBS 평균회귀 (저가 근처 마감 시 매수)
@@ -51,6 +52,7 @@ python main.py backtest 005930 --strategy portfolio --allocations combo:0.5,vote
 python main.py backtest 005930 --strategy ma --regime-index KOSPI --regime-ma-period 200
                                           # 코스피가 200일선 아래인 날은 신규 매수 차단
 python main.py compare 005930            # ma/ibs/combo/vbo/vote/portfolio 한 번에 비교
+python main.py stresstest 005930         # 1년 구간을 반년씩 밀어가며 전략별 일관성 진단
 
 python main.py signal 005930             # 지금 MA 크로스 신호 확인 (주문 없음)
 python main.py buying-power              # 매수가능금액(KRW/USD) 조회
@@ -148,6 +150,9 @@ filtered_runner = backtest.apply_index_regime_filter(
     backtest.run_ma_crossover, index_candles, ma_period=200)
 regime_result = filtered_runner("005930", candles)  # 지수 약세 구간엔 신규 매수 안 함
 
+stress = backtest.evaluate_strategy_windows("005930", candles, window_days=252, step_days=126)
+# stress["results"]["ma"]["win_rate_pct"] 처럼 전략별 구간 승률 확인 (일관성 진단)
+
 cash = order.get_buying_power(client, "KRW")
 res = order.create_market_order(client, "005930", "BUY", quantity=1)   # 실제 주문!
 ```
@@ -194,6 +199,10 @@ res = order.create_market_order(client, "005930", "BUY", quantity=1)   # 실제 
 - 손절/익절은 종가 기준이라 일중 급락에는 반응하지 못함, 복수 종목 동시 보유(5단계에서 다룰 예정)
 - `optimize` 로 고른 파라미터는 같은 데이터에 대한 과최적화(overfitting) 위험이 있어요 —
   `validate` 명령(학습/검증 구간 분할)으로 다른 구간에서도 통하는지 교차 검증하세요.
+- 전체 기간 한 번의 백테스트는 우연히 있었던 상승장/하락장 하나에 결과가 좌우될 수 있어요 —
+  `stresstest` 명령으로 겹치는 롤링 구간마다 승률·최악손실을 확인해 일관성을 점검하세요.
+  `run_portfolio` 결과의 `correlations` 필드는 구성 전략 간 실제 상관계수도 보여줘요
+  (문서로만 "상관관계 낮은 전략을 섞으라"고 하지 않고 직접 측정).
 
 ## 알아두기
 

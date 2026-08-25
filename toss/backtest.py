@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import inspect
+import itertools
 import statistics
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -169,6 +170,70 @@ def donchian(
     return upper, lower
 
 
+def rolling_zscore(values: list[float], window: int) -> list[float | None]:
+    """롤링 z-score = (현재값 - 롤링평균) / 롤링표준편차.
+
+    gs-quant(goldmansachs/gs-quant) 의 timeseries.statistics.zscores 알고리즘을 참고해
+    외부 의존성(pandas/numpy) 없이 순수 파이썬으로 이식했다. 평균회귀 신호를 RSI/IBS보다
+    일반적인 형태로 보고 싶을 때 쓴다 — 값이 예: -2 면 최근 window 구간 평균보다 2표준편차
+    아래에 있다는 뜻(과매도 후보).
+    """
+    if window < 2:
+        raise ValueError("window 는 2 이상이어야 해요.")
+    n = len(values)
+    out: list[float | None] = [None] * n
+    for i in range(window - 1, n):
+        window_vals = values[i - window + 1:i + 1]
+        mean = sum(window_vals) / window
+        variance = sum((v - mean) ** 2 for v in window_vals) / window
+        std = variance ** 0.5
+        out[i] = (values[i] - mean) / std if std > 0 else 0.0
+    return out
+
+
+def rolling_correlation(x: list[float], y: list[float], window: int) -> list[float | None]:
+    """롤링 피어슨 상관계수(-1~1).
+
+    gs-quant 의 timeseries.econometrics.correlation 알고리즘을 참고해 순수 파이썬으로 이식.
+    두 시계열 길이가 같아야 한다. 표준편차가 0인 구간(둘 중 하나가 완전히 평평)은 None.
+    전체 구간 상관계수 하나만 필요하면 window=len(x) 로 호출해 마지막 값만 쓰면 된다.
+    """
+    if len(x) != len(y):
+        raise ValueError("x, y 길이가 같아야 해요.")
+    if window < 2:
+        raise ValueError("window 는 2 이상이어야 해요.")
+    n = len(x)
+    out: list[float | None] = [None] * n
+    for i in range(window - 1, n):
+        xs, ys = x[i - window + 1:i + 1], y[i - window + 1:i + 1]
+        mx, my = sum(xs) / window, sum(ys) / window
+        cov = sum((a - mx) * (b - my) for a, b in zip(xs, ys)) / window
+        sx = (sum((a - mx) ** 2 for a in xs) / window) ** 0.5
+        sy = (sum((b - my) ** 2 for b in ys) / window) ** 0.5
+        out[i] = cov / (sx * sy) if sx > 0 and sy > 0 else None
+    return out
+
+
+def rolling_max_drawdown(values: list[float], window: int) -> list[float | None]:
+    """직전 window개 구간만 놓고 본 최대낙폭(%, 양수). 전체 구간 누적 MDD와 달리
+    "최근에 얼마나 아팠는지"를 알려준다. gs-quant 의 timeseries.econometrics.max_drawdown
+    알고리즘을 참고해 순수 파이썬으로 이식."""
+    if window < 2:
+        raise ValueError("window 는 2 이상이어야 해요.")
+    n = len(values)
+    out: list[float | None] = [None] * n
+    for i in range(window - 1, n):
+        window_vals = values[i - window + 1:i + 1]
+        peak = window_vals[0]
+        mdd = 0.0
+        for v in window_vals:
+            peak = max(peak, v)
+            if peak > 0:
+                mdd = max(mdd, (peak - v) / peak * 100)
+        out[i] = mdd
+    return out
+
+
 def _dedupe_bars(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """캔들을 timestamp 순으로 정렬하고 중복 timestamp 는 하나로 합친다.
 
@@ -179,6 +244,59 @@ def _dedupe_bars(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for c in candles:
         by_ts[str(c.get("timestamp", ""))] = c
     return [by_ts[t] for t in sorted(by_ts)]
+
+
+def _rolling_windows(
+    bars: list[dict[str, Any]], window_days: int, step_days: int,
+) -> list[list[dict[str, Any]]]:
+    """중복 제거된 봉 목록을 겹치는 고정 길이 구간으로 자른다 (뒤쪽 남는 조각은 버림)."""
+    windows: list[list[dict[str, Any]]] = []
+    start = 0
+    while start + window_days <= len(bars):
+        windows.append(bars[start:start + window_days])
+        start += step_days
+    return windows
+
+
+def _window_aggregate(
+    runner: Callable[..., BacktestResult],
+    symbol: str,
+    windows: list[list[dict[str, Any]]],
+    **kwargs: Any,
+) -> dict[str, Any] | None:
+    """러너를 각 구간에 돌려 승률·평균/최악/최선 수익률 등을 집계한다.
+
+    구간에 필요한 워밍업 기간을 못 채우는 등 ValueError 가 나는 구간은 건너뛴다.
+    전 구간이 스킵되면 None.
+    """
+    returns: list[float] = []
+    mdds: list[float] = []
+    total_trades = 0
+    skipped = 0
+    for w in windows:
+        try:
+            r = runner(symbol, w, **kwargs)
+        except ValueError:
+            skipped += 1
+            continue
+        returns.append(r.total_return_pct)
+        mdds.append(r.max_drawdown_pct)
+        total_trades += len(r.closed_trades)
+
+    if not returns:
+        return None
+    positive = sum(1 for v in returns if v > 0)
+    return {
+        "windows_evaluated": len(returns),
+        "windows_skipped": skipped,
+        "mean_return_pct": round(sum(returns) / len(returns), 4),
+        "median_return_pct": round(statistics.median(returns), 4),
+        "worst_return_pct": round(min(returns), 4),
+        "best_return_pct": round(max(returns), 4),
+        "win_rate_pct": round(positive / len(returns) * 100, 1),
+        "worst_mdd_pct": round(max(mdds), 4),
+        "total_trades": total_trades,
+    }
 
 
 def _ordered_closes_times(candles: list[dict[str, Any]]) -> tuple[list[float], list[str]]:
@@ -234,6 +352,7 @@ class BacktestResult:
     slippage_bps: float = 0.0
     position_pct: float = 1.0
     periods_per_year: int = 252
+    correlations: dict[str, float] | None = None  # "portfolio" 전략에서만 채워짐
 
     @property
     def final_equity(self) -> float:
@@ -515,6 +634,62 @@ def optimize_ma_crossover(
 
     results.sort(key=sort_key, reverse=True)
     return results
+
+
+def optimize_ma_crossover_robust(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    short_windows: list[int] | None = None,
+    long_windows: list[int] | None = None,
+    window_days: int = 252,
+    step_days: int = 126,
+    metric: str = "win_rate_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> list[dict[str, Any]]:
+    """optimize_ma_crossover 와 같은 (short,long) 격자를 탐색하지만, 전체 기간 수익률 하나가
+    아니라 **겹치는 롤링 구간(window_days)에서의 일관성**으로 순위를 매긴다.
+
+    optimize_ma_crossover 는 "이 기간 전체에 가장 잘 맞는 조합"을 찾을 뿐이라, 한 번의 큰
+    상승장이 있었다면 그 상승장에만 맞는 조합을 골라버리는 과최적화 위험이 크다. 이 함수는
+    같은 조합을 여러 하위 구간에 나눠 돌려서 "여러 국면에서 두루 통하는" 조합을 우선한다
+    (기본 metric=win_rate_pct — 구간 중 몇 %가 플러스 수익이었는지).
+
+    반환: [{"short_window", "long_window", **_window_aggregate 결과}, ...]
+          metric 기준 내림차순 정렬. 모든 구간에서 스킵된 조합은 결과에서 제외.
+
+    ⚠️ 이것도 결국 같은 종목의 겹치는 과거 구간들이라 완전히 독립적인 검증은 아니에요.
+       다른 종목으로도 확인하세요.
+    """
+    if window_days < 2:
+        raise ValueError("window_days 는 2 이상이어야 해요.")
+    if step_days < 1:
+        raise ValueError("step_days 는 1 이상이어야 해요.")
+    short_windows = short_windows or list(range(3, 15, 2))
+    long_windows = long_windows or list(range(15, 65, 5))
+
+    bars = _dedupe_bars(candles)
+    windows = _rolling_windows(bars, window_days, step_days)
+    if not windows:
+        raise ValueError(
+            f"캔들이 부족해요 (window_days={window_days}개 필요, 중복 제거 후 {len(bars)}개)."
+        )
+
+    ranked: list[dict[str, Any]] = []
+    for s in short_windows:
+        for l in long_windows:
+            if s >= l:
+                continue
+            agg = _window_aggregate(
+                run_ma_crossover, symbol, windows,
+                short_window=s, long_window=l, fee_bps=fee_bps, slippage_bps=slippage_bps,
+            )
+            if agg is not None:
+                ranked.append({"short_window": s, "long_window": l, **agg})
+
+    # 동점(예: 승률 100% 여러 개)이면 평균 수익률로 한 번 더 가른다.
+    ranked.sort(key=lambda item: (item[metric], item["mean_return_pct"]), reverse=True)
+    return ranked
 
 
 def split_train_test(
@@ -1062,6 +1237,23 @@ def run_portfolio(
                                      exit_reason=reason))
     all_trades.sort(key=lambda t: t.entry_time)
     result.trades = all_trades
+
+    # 구성 전략 간 상관관계(일간 수익률 기준) — "상관관계 낮은 전략을 섞으라"는 원칙을
+    # 문서로만 말하지 않고 실제로 측정해서 보여준다.
+    keys = sorted(allocations)
+    if len(keys) >= 2 and min_len >= 3:
+        returns = {
+            key: [(normalized[key][i] - normalized[key][i - 1]) / normalized[key][i - 1]
+                  for i in range(1, min_len)]
+            for key in keys
+        }
+        result.correlations = {}
+        for a, b in itertools.combinations(keys, 2):
+            series = rolling_correlation(returns[a], returns[b], window=len(returns[a]))
+            corr = series[-1] if series else None
+            if corr is not None:
+                result.correlations[f"{a}-{b}"] = round(corr, 4)
+
     return result
 
 
@@ -1108,3 +1300,54 @@ STRATEGY_LABELS: dict[str, str] = {
     "vote": "투표 앙상블(MA+MACD+돈치안)",
     "portfolio": "포트폴리오(combo+vote 반반)",
 }
+
+
+def evaluate_strategy_windows(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    window_days: int = 252,
+    step_days: int = 126,
+    fee_bps: float = 5.0,
+    slippage_bps: float = 5.0,
+    strategies: dict[str, Callable[..., BacktestResult]] | None = None,
+) -> dict[str, Any]:
+    """실제 종목 데이터를 겹치는 롤링 구간(window_days)으로 잘라 여러 전략을 반복 실행하고,
+    구간마다 얼마나 일관되게 통했는지 진단한다.
+
+    단일 전체 기간 백테스트는 그 기간에 우연히 있었던 한 번의 상승장/하락장에 결과가
+    좌우될 수 있다 — offline_evaluation.py 가 합성 데이터로 하던 "여러 국면에서 검증"을
+    실제 종목의 과거 데이터에 대해서도 할 수 있게 일반화한 버전이다. 다만 이것도 결국
+    같은 종목의 겹치는 과거 구간들이라 서로 독립적이지 않다는 한계는 있다.
+
+    strategies: 기본값은 STRATEGY_RUNNERS 전체. 커스텀 러너 dict 를 넘겨도 됨.
+    반환: {symbol, window_days, step_days, windows_used, results: {전략키: {...집계}}}
+    """
+    if window_days < 2:
+        raise ValueError("window_days 는 2 이상이어야 해요.")
+    if step_days < 1:
+        raise ValueError("step_days 는 1 이상이어야 해요.")
+    strategies = strategies or STRATEGY_RUNNERS
+
+    bars = _dedupe_bars(candles)
+    windows = _rolling_windows(bars, window_days, step_days)
+    if not windows:
+        raise ValueError(
+            f"캔들이 부족해요 (window_days={window_days}개 필요, 중복 제거 후 {len(bars)}개)."
+        )
+
+    results: dict[str, Any] = {}
+    for name, runner in strategies.items():
+        agg = _window_aggregate(runner, symbol, windows, fee_bps=fee_bps, slippage_bps=slippage_bps)
+        results[name] = agg if agg is not None else {
+            "error": "모든 구간에서 캔들 부족으로 실행 불가", "skipped": len(windows),
+        }
+
+    return {
+        "symbol": symbol,
+        "window_days": window_days,
+        "step_days": step_days,
+        "windows_used": len(windows),
+        "fee_bps": fee_bps,
+        "slippage_bps": slippage_bps,
+        "results": results,
+    }

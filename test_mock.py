@@ -564,8 +564,17 @@ def test_run_portfolio():
         raise AssertionError("allocations 에 portfolio 자기 자신은 금지돼야 해요")
     except ValueError:
         pass
-    print(f"✅ run_portfolio 단일전략 재현 + 가중치 검증 + 거래 병합/정렬 OK "
-          f"(50:50 혼합 수익률 {mixed.total_return_pct:+.2f}%)")
+
+    # 두 전략 이상이면 구성 전략 간 상관관계가 채워지고, 단일 전략이면 None 이어야
+    # (ibs 는 이 합성 데이터에서 한 번도 거래가 없어 무상관 → vbo 로 검증: 둘 다 확실히 거래함)
+    assert port_solo.correlations is None, "단일 전략 배분은 상관관계가 없어야 해요"
+    corr_pair = backtest.run_portfolio("TEST", bars, {"ma": 0.5, "vbo": 0.5})
+    assert corr_pair.correlations is not None and "ma-vbo" in corr_pair.correlations, \
+        f"정렬된 키 조합('ma-vbo')이어야 하는데: {corr_pair.correlations}"
+    assert -1.0 <= corr_pair.correlations["ma-vbo"] <= 1.0
+    print(f"✅ run_portfolio 단일전략 재현 + 가중치 검증 + 거래 병합/정렬 + 상관관계 측정 OK "
+          f"(50:50 혼합 수익률 {mixed.total_return_pct:+.2f}%, "
+          f"ma-vbo 상관계수 {corr_pair.correlations['ma-vbo']:+.4f})")
 
 
 def test_portfolio_propagates_costs():
@@ -600,6 +609,101 @@ def test_ema_macd():
     valid = [h for h in hist if h is not None]
     assert valid and valid[-1] > 0, "가속 상승 구간에서 MACD 히스토그램은 양수여야 해요"
     print("✅ EMA(최신값 민감도) + MACD(히스토그램 부호) OK")
+
+
+def test_rolling_indicators():
+    # z-score: 튄 값은 큰(양수) z-score 를 가져야
+    vals = [100] * 20 + [130]
+    z = backtest.rolling_zscore(vals, window=10)
+    assert z[8] is None and z[9] is not None  # window=10 → 첫 유효값은 인덱스 9
+    assert z[-1] is not None and z[-1] > 2, f"급등 직후 z-score 는 커야 하는데 {z[-1]}"
+
+    # 상관계수: 동일 시계열 → +1, 완전 반대 시계열 → -1
+    x = [i + (i % 3) for i in range(30)]
+    same = backtest.rolling_correlation(x, x, window=30)
+    assert abs(same[-1] - 1.0) < 1e-9
+    inverse = backtest.rolling_correlation(x, [-v for v in x], window=30)
+    assert abs(inverse[-1] - (-1.0)) < 1e-9
+    try:
+        backtest.rolling_correlation([1, 2], [1, 2, 3], window=2)
+        raise AssertionError("길이가 다르면 에러여야 해요")
+    except ValueError:
+        pass
+
+    # 롤링 MDD: 직전 window 안의 고점→저점 낙폭만 봐야 (전체 누적 MDD와 다름)
+    eq = [1.0, 1.1, 1.2, 0.9, 1.0]
+    mdd = backtest.rolling_max_drawdown(eq, window=5)
+    assert abs(mdd[-1] - 25.0) < 0.01, f"1.2→0.9 은 -25%인데 {mdd[-1]}"
+    print(f"✅ rolling_zscore/rolling_correlation/rolling_max_drawdown "
+          f"(gs-quant 알고리즘 이식) OK")
+
+
+def test_evaluate_strategy_windows():
+    bars = _cyclic_bars(n=600)
+
+    out = backtest.evaluate_strategy_windows(
+        "TEST", bars, window_days=200, step_days=100,
+        strategies={"ma": backtest.run_ma_crossover, "vbo": backtest.run_volatility_breakout},
+    )
+    assert out["symbol"] == "TEST"
+    assert out["windows_used"] >= 2, "600일을 200일 구간/100일 스텝으로 자르면 여러 구간이 나와야 해요"
+    ma_res = out["results"]["ma"]
+    assert ma_res["windows_evaluated"] == out["windows_used"]
+    assert 0 <= ma_res["win_rate_pct"] <= 100
+    assert ma_res["worst_return_pct"] <= ma_res["mean_return_pct"] <= ma_res["best_return_pct"]
+
+    # 구간이 그 전략의 워밍업 기간보다 짧으면 스킵되고 error 로 표시돼야
+    out2 = backtest.evaluate_strategy_windows(
+        "TEST", bars, window_days=100, step_days=100,
+        strategies={"combo": backtest.run_trend_meanrev_combo},  # 기본 ma_filter=200 > window=100
+    )
+    assert "error" in out2["results"]["combo"]
+    assert out2["results"]["combo"]["skipped"] == out2["windows_used"]
+
+    # 전체 데이터보다 window_days 가 크면 에러
+    try:
+        backtest.evaluate_strategy_windows("TEST", bars, window_days=10_000)
+        raise AssertionError("데이터보다 큰 window_days 는 에러여야 해요")
+    except ValueError:
+        pass
+    print(f"✅ evaluate_strategy_windows 롤링 구간 진단 OK "
+          f"(윈도우 {out['windows_used']}개, ma 승률 {ma_res['win_rate_pct']}%)")
+
+
+def test_optimize_ma_crossover_robust():
+    bars = _cyclic_bars(n=600)
+
+    ranked = backtest.optimize_ma_crossover_robust(
+        "TEST", bars, short_windows=[3, 5], long_windows=[15, 20],
+        window_days=200, step_days=100,
+    )
+    assert ranked, "유효한 조합이 하나는 나와야 해요"
+    # win_rate_pct 기준 내림차순 정렬 확인 (동점이면 mean_return_pct 로 2차 정렬)
+    win_rates = [r["win_rate_pct"] for r in ranked]
+    assert win_rates == sorted(win_rates, reverse=True)
+    for a, b in zip(ranked, ranked[1:]):
+        if a["win_rate_pct"] == b["win_rate_pct"]:
+            assert a["mean_return_pct"] >= b["mean_return_pct"], \
+                "승률이 같으면 평균 수익률로 2차 정렬돼야 해요"
+    best = ranked[0]
+    assert set(best) >= {"short_window", "long_window", "windows_evaluated",
+                          "mean_return_pct", "win_rate_pct", "worst_mdd_pct"}
+
+    # 일반 optimize_ma_crossover 는 전체 기간 단일 수익률로만 순위를 매기므로
+    # robust 버전과 순위 기준(metric)이 다르다는 걸 확인 — 최소한 함수가 별개로 동작함을 보장
+    plain = backtest.optimize_ma_crossover(
+        "TEST", bars, short_windows=[3, 5], long_windows=[15, 20],
+    )
+    assert len(plain) > 0
+
+    try:
+        backtest.optimize_ma_crossover_robust("TEST", bars, window_days=100_000)
+        raise AssertionError("데이터보다 큰 window_days 는 에러여야 해요")
+    except ValueError:
+        pass
+    print(f"✅ optimize_ma_crossover_robust 롤링 구간 기반 파라미터 선택 OK "
+          f"(최고 조합 MA({best['short_window']},{best['long_window']}) "
+          f"승률 {best['win_rate_pct']}%, 평균수익 {best['mean_return_pct']:+.2f}%)")
 
 
 def test_atr():
@@ -914,6 +1018,9 @@ if __name__ == "__main__":
     test_voting_requires_majority()
     test_run_portfolio()
     test_portfolio_propagates_costs()
+    test_rolling_indicators()
+    test_evaluate_strategy_windows()
+    test_optimize_ma_crossover_robust()
     test_regime_filter_blocks_buy()
     test_order_quantity_or_amount_validation()
     test_order_mutations_blocked_by_default()
