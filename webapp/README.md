@@ -32,3 +32,12 @@ npm run dev                       # http://localhost:5173
 | 스트레스 테스트 | 겹치는 롤링 구간(예: 1년씩 반년 간격)으로 나눠 전략별 승률·최악손실 등 일관성 진단 |
 | 신호 확인 | 지금 시점 매수/매도 신호 + 미리보기 (실주문 없음) |
 | 계좌 현황 | 보유 종목·평가손익·매수가능금액 (`.env` 의 `TOSS_ACCOUNT_SEQ` 계좌 기준) |
+
+## 테스트
+
+`backend/test_app.py` 가 모든 엔드포인트를 실제 토스 API 없이(합성 데이터 + 모킹) 검증해요.
+
+```bash
+cd webapp/backend
+python test_app.py
+```

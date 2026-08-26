@@ -1,6 +1,7 @@
-# 토스증권 자동매매 봇 — 1~4단계: 인증 + 시세 + 계좌 + 백테스팅 + 수동 확인 매매
+# 토스증권 자동매매 봇 — 1~5단계: 인증 + 시세 + 계좌 + 백테스팅 + 수동 확인 매매 + 실시간 스트림
 
-로드맵 1단계(인증·시세), 2단계(계좌·자산), 3단계(백테스팅), 4단계(수동 확인 매매) 구현체입니다.
+로드맵 1단계(인증·시세), 2단계(계좌·자산), 3단계(백테스팅), 4단계(수동 확인 매매),
+5단계(실시간 체결·호가 스트림) 구현체입니다.
 
 ## ⚠️ 4단계부터는 실제 계좌의 실제 돈이 오갑니다
 
@@ -64,6 +65,9 @@ python main.py orders                    # 최근 주문 내역
 python main.py orders <orderId>          # 주문 상세
 python main.py cancel <orderId>          # 취소 dry-run (요청 안 나감)
 python main.py cancel <orderId> --live   # 실제 주문 취소 (y/n 확인)
+
+python main.py watch 005930 AAPL         # 체결가 실시간 스트림 (Ctrl+C 로 종료)
+python main.py watch 005930 --orderbook  # 호가까지 함께 구독
 ```
 
 `holdings`/`trade`/`buying-power` 등 계좌 관련 명령은 계좌를 지정해야 해요.
@@ -99,7 +103,8 @@ toss_bot/
 │   ├── account.py     # 계좌 목록 / 보유 종목·손익 조회
 │   ├── backtest.py    # 전략 6종(ma/ibs/combo/vbo/vote/portfolio) 시뮬레이션(수수료·슬리피지·분할매수)
 │   │                  #   + CAGR/샤프/손익비 등 지표 + 그리드서치·walk-forward + 최신 신호 판정
-│   └── order.py       # 매수가능금액/매도가능수량 조회 + 시장가 주문 생성·조회·취소
+│   ├── order.py       # 매수가능금액/매도가능수량 조회 + 시장가 주문 생성·조회·취소
+│   └── ws.py          # 실시간 체결·호가 WebSocket 스트림 (구독 상태 관리 + 자동 재연결)
 ├── webapp/            # 웹 대시보드 (FastAPI + React) — 읽기 전용, 실주문 없음. webapp/README.md 참고
 ├── .env.example
 ├── test_mock.py       # 오프라인 테스트 (API 키 없이 실행 가능)

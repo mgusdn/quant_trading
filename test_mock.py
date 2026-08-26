@@ -1,9 +1,13 @@
 """오프라인 mock 테스트: 실제 API 없이 인증·재시도·파싱 로직 검증."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
 import json
 import math
 import os
+import random
 from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest import mock
@@ -11,8 +15,12 @@ from unittest import mock
 from toss import TossClient, market, account, backtest, order
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
+from toss.ws import TossStream
 from offline_evaluation import build_cases, evaluate
-from main import cmd_cancel
+from main import (
+    cmd_backtest, cmd_cancel, cmd_compare, cmd_optimize, cmd_signal,
+    cmd_stresstest, cmd_trade, cmd_validate,
+)
 
 
 class FakeResp:
@@ -535,6 +543,21 @@ def _cyclic_bars(n=150):
     return [_mk_bar(i, p - 0.2, p + 0.5, p - 0.5, p) for i, p in enumerate(closes)]
 
 
+def _noisy_bars(n=1000, seed=7):
+    """일별 노이즈가 있는 결정론적 랜덤워크 — 사인파와 달리 combo(RSI(2)/IBS 과매도)도
+    실제로 거래가 나올 만큼 들쭉날쭉하다. 여러 전략을 동시에 굴리는 테스트(포트폴리오 등)에 쓴다."""
+    rng = random.Random(seed)
+    bars = []
+    price = 100.0
+    for i in range(n):
+        o = price
+        price += rng.uniform(-1.5, 1.6)
+        h = max(o, price) + rng.uniform(0, 1)
+        low = min(o, price) - rng.uniform(0, 1)
+        bars.append(_mk_bar(i, o, h, low, price))
+    return bars
+
+
 def test_run_portfolio():
     bars = _cyclic_bars()
 
@@ -932,6 +955,151 @@ def test_cancel_requires_live_and_confirmation():
     print("✅ 주문 취소 --live + 대화형 확인 이중 장치 OK")
 
 
+def _capture_stdout(fn, *args, **kwargs) -> str:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*args, **kwargs)
+    return buf.getvalue()
+
+
+def _backtest_args(**overrides) -> SimpleNamespace:
+    """cmd_backtest 의 argparse 기본값을 그대로 흉내낸 SimpleNamespace (main.py 의 p_bt 정의와 동기화)."""
+    defaults = dict(
+        symbol="TEST", strategy="ma", count=300, fee_bps=0.0, slippage_bps=0.0,
+        position_pct=1.0, no_benchmark=False,
+        short=5, long=20, stop_loss=None, take_profit=None,
+        ibs_buy=0.2, ibs_sell=0.8,
+        ma_filter=200, rsi_period=2, rsi_buy=10.0, rsi_sell=70.0,
+        combo_ibs_buy=0.2, max_hold_days=5, combo_stop_loss=-4.0,
+        k=0.5,
+        min_votes=2, vote_ma_short=5, vote_ma_long=20,
+        macd_fast=12, macd_slow=26, macd_signal=9,
+        donchian_entry=20, donchian_exit=10,
+        allocations="combo:0.5,vote:0.5",
+        regime_index=None, regime_ma_period=200,
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_cmd_backtest_ma_and_portfolio_output():
+    c = make_client()
+    with mock.patch("main.market.get_all_candles", return_value=_cyclic_bars(n=600)):
+        ma_out = _capture_stdout(cmd_backtest, c, _backtest_args(strategy="ma"))
+    # 사인파 데이터는 combo 가 한 번도 거래를 안 해 상관계수가 비어버리므로,
+    # combo/vote 둘 다 실제로 거래가 나오는 노이즈 있는 랜덤워크로 포트폴리오를 검증한다.
+    with mock.patch("main.market.get_all_candles", return_value=_noisy_bars(n=1000)):
+        port_out = _capture_stdout(
+            cmd_backtest, c, _backtest_args(strategy="portfolio", count=1000),
+        )
+    assert "MA 크로스" in ma_out and "총 수익률" in ma_out and "바이앤홀드 대비" in ma_out
+    assert "포트폴리오" in port_out and "구성전략 상관계수" in port_out
+    print("✅ cmd_backtest(ma/portfolio) 출력 OK")
+
+
+def test_cmd_backtest_unsupported_regime_strategy_warns_and_continues():
+    # main.py 의 CLI 는 (webapp API 와 달리) 지원 안 하는 조합에서 에러로 끊지 않고
+    # 경고만 찍은 뒤 필터 없이 정상 진행한다 — 의도된 그레이스풀 디그레이드.
+    c = make_client()
+    bars = _cyclic_bars(n=1000)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_backtest, c, _backtest_args(
+            strategy="portfolio", count=1000, regime_index="KOSPI",
+        ))
+    assert "지원하지 않아요" in out and "필터 없이 진행" in out
+    assert "총 수익률" in out, "경고 후에도 백테스트 자체는 끝까지 실행돼야 해요"
+    print("✅ cmd_backtest portfolio+regime_index 조합 경고 후 정상 진행 OK")
+
+
+def test_cmd_compare_lists_all_strategies():
+    c = make_client()
+    bars = _cyclic_bars(n=1000)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_compare, c, SimpleNamespace(symbol="TEST", count=1000))
+    for label in backtest.STRATEGY_LABELS.values():
+        assert label in out, f"compare 출력에 '{label}' 가 없어요"
+    assert "바이앤홀드" in out
+    print("✅ cmd_compare 전략 라벨 전체 출력 OK")
+
+
+def test_cmd_optimize_plain_and_robust():
+    c = make_client()
+    bars = _cyclic_bars(n=1000)
+    common = dict(symbol="TEST", count=1000, short_min=3, short_max=8,
+                  long_min=15, long_max=30, step=5, top=3,
+                  fee_bps=0.0, slippage_bps=0.0)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        plain_out = _capture_stdout(cmd_optimize, c, SimpleNamespace(
+            **common, metric="total_return_pct", robust=False,
+            window_days=252, step_days=126, robust_metric="win_rate_pct",
+        ))
+        robust_out = _capture_stdout(cmd_optimize, c, SimpleNamespace(
+            **common, metric="total_return_pct", robust=True,
+            window_days=252, step_days=126, robust_metric="win_rate_pct",
+        ))
+    assert "상위" in plain_out and "총수익률" in plain_out
+    assert "롤링 구간 일관성" in robust_out and "승률" in robust_out
+    print("✅ cmd_optimize 일반/--robust 두 경로 출력 OK")
+
+
+def test_cmd_validate_walk_forward_output():
+    c = make_client()
+    bars = _cyclic_bars(n=600)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_validate, c, SimpleNamespace(
+            symbol="TEST", count=600, train_ratio=0.7,
+            short_min=3, short_max=8, long_min=15, long_max=30, step=5,
+            metric="total_return_pct", fee_bps=0.0, slippage_bps=0.0,
+        ))
+    assert "선택된 파라미터" in out and "학습" in out
+    print("✅ cmd_validate walk-forward 출력 OK")
+
+
+def test_cmd_stresstest_output():
+    c = make_client()
+    bars = _cyclic_bars(n=1000)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_stresstest, c, SimpleNamespace(
+            symbol="TEST", count=1000, window_days=252, step_days=126,
+            fee_bps=5.0, slippage_bps=5.0,
+        ))
+    assert "롤링 구간 스트레스 테스트" in out
+    assert "MA 크로스" in out
+    print("✅ cmd_stresstest 출력 OK")
+
+
+def test_cmd_signal_output():
+    c = make_client()
+    bars = _cyclic_bars(n=120)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_signal, c, SimpleNamespace(symbol="TEST", short=5, long=20))
+    assert "MA(5,20)" in out
+    assert any(k in out for k in ("BUY", "SELL", "HOLD"))
+    print("✅ cmd_signal 출력 OK")
+
+
+def test_cmd_trade_dry_run_does_not_order():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/buying-power"):
+            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+        if url.endswith("/api/v1/prices"):
+            return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)), \
+         mock.patch("main.order.create_market_order") as create_order:
+        out = _capture_stdout(cmd_trade, c, SimpleNamespace(symbol="005930", side="buy", live=False))
+    create_order.assert_not_called()
+    assert "미리보기" in out and "dry-run" in out
+    print("✅ cmd_trade dry-run 시 실제 주문 미호출 확인 OK")
+
+
 def test_preview_market_order():
     c = make_client()
 
@@ -959,6 +1127,71 @@ def test_preview_market_order():
         assert sell["buying_power"] is None  # 매도는 매수가능금액과 무관
     print(f"✅ preview_market_order 미리보기 계산 OK "
           f"(매수 {buy['quantity']}주, 매도 {sell['quantity']}주)")
+
+
+def test_ws_subscribe_unsubscribe_state():
+    stream = TossStream(make_client())
+    stream.subscribe("trade:kr", ["005930", "000660"])
+    stream.subscribe("trade:kr", ["005930"])  # 중복 추가는 set 이라 무시됨
+    assert stream.subscriptions == {"trade:kr": {"005930", "000660"}}
+
+    stream.unsubscribe("trade:kr", ["000660"])
+    assert stream.subscriptions == {"trade:kr": {"005930"}}
+
+    stream.unsubscribe("trade:kr")  # codes 생략하면 채널 전체 해제
+    assert stream.subscriptions == {}
+
+    stream.unsubscribe("trade:kr")  # 이미 없는 채널 해제는 조용히 무시
+    print("✅ TossStream subscribe/unsubscribe 상태 관리 OK")
+
+
+def test_ws_payload_is_declarative_full_list():
+    stream = TossStream(make_client())
+    stream.subscribe("trade:kr", ["005930"])
+    stream.subscribe("orderbook:us", ["TSLA", "AAPL"])
+    payload = stream._payload()
+    assert {"type": "trade:kr", "codes": ["005930"]} in payload
+    assert {"type": "orderbook:us", "codes": ["AAPL", "TSLA"]} in payload  # codes 는 정렬됨
+    assert len(payload) == 2
+    print("✅ TossStream _payload() 선언형 전체 구독 목록 생성 OK")
+
+
+def test_ws_run_requires_at_least_one_subscription():
+    stream = TossStream(make_client())
+    try:
+        asyncio.run(stream.run())
+        raise AssertionError("구독 없이 run() 하면 ValueError 가 나야 해요")
+    except ValueError:
+        pass
+    print("✅ TossStream run() 구독 없이 호출 시 ValueError OK")
+
+
+def test_ws_dispatch_calls_sync_and_async_callbacks():
+    received: list[tuple[str, dict]] = []
+    sync_stream = TossStream(make_client(), on_message=lambda d: received.append(("sync", d)))
+    asyncio.run(sync_stream._dispatch(json.dumps({"type": "trade:kr", "data": {"code": "005930"}})))
+    assert received == [("sync", {"type": "trade:kr", "data": {"code": "005930"}})]
+
+    async def on_message(d):
+        received.append(("async", d))
+
+    async_stream = TossStream(make_client(), on_message=on_message)
+    asyncio.run(async_stream._dispatch(json.dumps({"type": "pong"})))
+    assert received[-1] == ("async", {"type": "pong"})
+    print("✅ TossStream _dispatch() 동기/비동기 콜백 모두 호출 OK")
+
+
+def test_ws_dispatch_handles_error_frame_and_bad_json():
+    received: list[dict] = []
+    stream = TossStream(make_client(), on_message=lambda d: received.append(d))
+
+    asyncio.run(stream._dispatch(json.dumps(
+        {"type": "error", "error": {"code": "x", "message": "y"}})))
+    assert received[-1]["type"] == "error"  # 에러 프레임도 콜백에는 그대로 전달됨(로그만 추가)
+
+    asyncio.run(stream._dispatch("이건 JSON이 아니에요"))
+    assert len(received) == 1  # JSON 파싱에 실패하면 콜백을 호출하지 않음
+    print("✅ TossStream _dispatch() 에러 프레임 로깅 + 잘못된 JSON 무시 OK")
 
 
 def test_offline_evaluation_fixture():
@@ -1027,6 +1260,19 @@ if __name__ == "__main__":
     test_order_create_and_buying_power()
     test_order_mutations_are_not_retried()
     test_cancel_requires_live_and_confirmation()
+    test_cmd_backtest_ma_and_portfolio_output()
+    test_cmd_backtest_unsupported_regime_strategy_warns_and_continues()
+    test_cmd_compare_lists_all_strategies()
+    test_cmd_optimize_plain_and_robust()
+    test_cmd_validate_walk_forward_output()
+    test_cmd_stresstest_output()
+    test_cmd_signal_output()
+    test_cmd_trade_dry_run_does_not_order()
     test_preview_market_order()
+    test_ws_subscribe_unsubscribe_state()
+    test_ws_payload_is_declarative_full_list()
+    test_ws_run_requires_at_least_one_subscription()
+    test_ws_dispatch_calls_sync_and_async_callbacks()
+    test_ws_dispatch_handles_error_frame_and_bad_json()
     test_offline_evaluation_fixture()
     print("\n모든 mock 테스트 통과 🎉")

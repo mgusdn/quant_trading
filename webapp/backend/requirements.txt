@@ -1,2 +1,3 @@
 fastapi>=0.110
 uvicorn[standard]>=0.29
+httpx>=0.27  # test_app.py 의 FastAPI TestClient 용 (런타임에는 불필요)

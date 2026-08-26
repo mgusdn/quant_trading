@@ -32,14 +32,20 @@
     python main.py orders                      # 최근 주문 내역
     python main.py orders <orderId>             # 주문 상세
     python main.py cancel <orderId>              # 주문 취소
+
+    ── 5단계: 실시간 체결/호가 스트림 (Ctrl+C 로 종료) ──
+    python main.py watch 005930 AAPL            # 체결가 실시간 스트림
+    python main.py watch 005930 --orderbook     # 호가까지 함께 구독
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 
 from toss import TossClient, market, account, backtest, order
+from toss.ws import TossStream
 
 
 def cmd_token(client: TossClient, _args) -> None:
@@ -490,6 +496,42 @@ def cmd_cancel(client: TossClient, args) -> None:
     print(f"✅ 취소 요청 완료: {result}")
 
 
+def _print_ws_message(data: dict) -> None:
+    msg_type = data.get("type")
+    if msg_type == "subscriptions":
+        print(f"📡 구독 확인: {data.get('subscriptions', data)}")
+    elif msg_type == "error":
+        err = data.get("error", {})
+        print(f"❌ 서버 에러: {err.get('code')} {err.get('message')}")
+    elif msg_type == "pong":
+        pass  # 조용히 무시 (연결 유지 확인용)
+    elif msg_type in ("trade:kr", "trade:us"):
+        d = data.get("data", data)
+        print(f"💹 {d.get('code', '?')} 체결가 {d.get('price', '?')} "
+              f"수량 {d.get('volume', d.get('quantity', '?'))}")
+    elif msg_type in ("orderbook:kr", "orderbook:us"):
+        d = data.get("data", data)
+        print(f"📊 {d.get('code', '?')} 호가 업데이트")
+    else:
+        print(data)
+
+
+def cmd_watch(client: TossClient, args) -> None:
+    stream = TossStream(client, on_message=_print_ws_message)
+    for symbol in args.symbols:
+        channel = "trade:kr" if order.is_kr_symbol(symbol) else "trade:us"
+        stream.subscribe(channel, [symbol])
+        if args.orderbook:
+            ob_channel = "orderbook:kr" if order.is_kr_symbol(symbol) else "orderbook:us"
+            stream.subscribe(ob_channel, [symbol])
+
+    print(f"📡 구독 시작: {stream.subscriptions} (Ctrl+C 로 종료)")
+    try:
+        asyncio.run(stream.run())
+    except KeyboardInterrupt:
+        print("\n종료할게요.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="토스증권 Open API 시세 조회")
     parser.add_argument("-v", "--verbose", action="store_true", help="디버그 로그")
@@ -651,6 +693,10 @@ def main() -> int:
     p_cancel.add_argument("--live", action="store_true",
                           help="실제 취소 요청 전송 (없으면 요청하지 않고 끝남)")
 
+    p_watch = sub.add_parser("watch", help="실시간 체결/호가 스트림 (Ctrl+C 로 종료)")
+    p_watch.add_argument("symbols", nargs="+", help="종목 코드 (여러 개 가능)")
+    p_watch.add_argument("--orderbook", action="store_true", help="호가도 함께 구독")
+
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -666,6 +712,7 @@ def main() -> int:
             "compare": cmd_compare, "stresstest": cmd_stresstest, "signal": cmd_signal,
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
+            "watch": cmd_watch,
         }[args.command](client, args)
         return 0
     except Exception as e:  # noqa: BLE001
