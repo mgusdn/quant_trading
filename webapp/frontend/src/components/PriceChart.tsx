@@ -47,9 +47,9 @@ export function PriceChart({ dates, closes, shortMa, longMa, shortLabel, longLab
           }}
           labelStyle={{ color: "var(--text-dim)" }}
         />
-        <Line type="monotone" dataKey="close" name="종가" stroke="var(--text-dim)" dot={false} strokeWidth={1.5} isAnimationActive={false} />
-        <Line type="monotone" dataKey="short" name={shortLabel} stroke="var(--accent)" dot={false} strokeWidth={2} connectNulls isAnimationActive={false} />
-        <Line type="monotone" dataKey="long" name={longLabel} stroke="var(--fall)" dot={false} strokeWidth={2} connectNulls isAnimationActive={false} />
+        <Line type="monotone" dataKey="close" name="종가" stroke="var(--border)" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+        <Line type="monotone" dataKey="short" name={shortLabel} stroke="var(--accent)" dot={false} strokeWidth={2.5} connectNulls isAnimationActive={false} />
+        <Line type="monotone" dataKey="long" name={longLabel} stroke="var(--text)" dot={false} strokeWidth={2} connectNulls isAnimationActive={false} />
       </LineChart>
     </ResponsiveContainer>
   )

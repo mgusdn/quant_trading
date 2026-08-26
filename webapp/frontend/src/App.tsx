@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, type ReactElement } from "react"
 import "./App.css"
 import { BacktestPage } from "./pages/BacktestPage"
 import { ComparePage } from "./pages/ComparePage"
@@ -6,16 +6,24 @@ import { OptimizePage } from "./pages/OptimizePage"
 import { StressTestPage } from "./pages/StressTestPage"
 import { SignalPage } from "./pages/SignalPage"
 import { AccountPage } from "./pages/AccountPage"
+import {
+  IconAccount,
+  IconBacktest,
+  IconCompare,
+  IconOptimize,
+  IconSignal,
+  IconStressTest,
+} from "./components/NavIcons"
 
 type Tab = "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
 
-const TABS: { id: Tab; label: string; glyph: string }[] = [
-  { id: "backtest", label: "백테스트", glyph: "▤" },
-  { id: "compare", label: "전략 비교", glyph: "▥" },
-  { id: "optimize", label: "파라미터 최적화", glyph: "◇" },
-  { id: "stresstest", label: "스트레스 테스트", glyph: "◪" },
-  { id: "signal", label: "신호 확인", glyph: "◈" },
-  { id: "account", label: "계좌 현황", glyph: "◎" },
+const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => ReactElement }[] = [
+  { id: "backtest", label: "백테스트", Icon: IconBacktest },
+  { id: "compare", label: "전략 비교", Icon: IconCompare },
+  { id: "optimize", label: "파라미터 최적화", Icon: IconOptimize },
+  { id: "stresstest", label: "스트레스 테스트", Icon: IconStressTest },
+  { id: "signal", label: "신호 확인", Icon: IconSignal },
+  { id: "account", label: "계좌 현황", Icon: IconAccount },
 ]
 
 function App() {
@@ -29,12 +37,12 @@ function App() {
             <svg viewBox="0 0 32 32" fill="none">
               <path
                 d="M7 21L13 13L18 17L25 8"
-                stroke="var(--accent)"
-                strokeWidth="2.4"
+                stroke="#ffffff"
+                strokeWidth="2.6"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
-              <circle cx="25" cy="8" r="2.2" fill="var(--rise)" />
+              <circle cx="25" cy="8" r="2.4" fill="var(--rise)" />
             </svg>
           </div>
           <div className="brand-text">
@@ -50,7 +58,9 @@ function App() {
               className={`nav-item ${tab === t.id ? "active" : ""}`}
               onClick={() => setTab(t.id)}
             >
-              <span className="nav-glyph">{t.glyph}</span>
+              <span className="nav-glyph">
+                <t.Icon />
+              </span>
               {t.label}
             </button>
           ))}
