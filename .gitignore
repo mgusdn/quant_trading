@@ -21,6 +21,11 @@ venv/
 # Logs
 *.log
 
+# 유튜브 백테스트 — 캔들 캐시·생성 리포트 (재생성 가능, git 제외)
+data/cache/*
+!data/cache/.gitkeep
+reports/
+
 # 웹 대시보드
 webapp/frontend/node_modules/
 webapp/frontend/dist/

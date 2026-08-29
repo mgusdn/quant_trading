@@ -8,11 +8,13 @@ import json
 import math
 import os
 import random
+import tempfile
 from datetime import date, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, order
+from toss import TossClient, market, account, backtest, order, summaries
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
@@ -1218,6 +1220,143 @@ def test_offline_evaluation_fixture():
     print("✅ 결정론적 다기간 상승/하락/횡보 오프라인 평가 fixture OK")
 
 
+def test_summary_parser():
+    text = """---
+video_id: dQw4w9WgXcQ
+url: https://www.youtube.com/watch?v=dQw4w9WgXcQ
+channel: 소수몽키
+title: "테스트 영상"
+published_at: 2026-08-20T19:30:00+09:00
+summary_written_at: 2026-08-29
+
+mentions:
+  - symbol: "005930"
+    name: 삼성전자
+    market: KR
+    stance: BULLISH
+    conviction: HIGH
+    horizon_months: 6
+    quote: "지금 이 가격대는 무조건 모아간다"
+
+  - symbol: "AAPL"
+    name: 애플
+    market: US
+    stance: MENTION_ONLY
+    conviction: LOW
+    horizon_months: null
+    quote: "지켜보고는 있다 정도의 언급"
+
+rules:
+  - id: rsi2-200ma
+    description: "200일선 위 + RSI(2) < 10 매수"
+    kind: entry_exit
+    params:
+      ma_filter: 200
+      rsi_period: 2
+---
+
+본문은 파싱하지 않는다.
+"""
+    summary = summaries.parse_summary_text(text, path="sample.md")
+    assert summary is not None
+    assert summary.video_id == "dQw4w9WgXcQ"
+    assert summary.channel == "소수몽키"
+    assert summary.published_at == "2026-08-20T19:30:00+09:00"
+    assert summary.summary_written_at == "2026-08-29"
+    assert len(summary.mentions) == 2
+
+    m0, m1 = summary.mentions
+    assert (m0.symbol, m0.market, m0.stance, m0.horizon_months) == ("005930", "KR", "BULLISH", 6)
+    assert (m1.symbol, m1.stance, m1.horizon_months) == ("AAPL", "MENTION_ONLY", None)
+
+    assert len(summary.rules) == 1
+    assert summary.rules[0].id == "rsi2-200ma"
+    assert summary.rules[0].params == {"ma_filter": 200, "rsi_period": 2}
+
+    picks = summaries.actionable_mentions(summary.mentions)
+    assert [m.symbol for m in picks] == ["005930"], "MENTION_ONLY는 픽에서 제외돼야 해요"
+    print("✅ 요약본 frontmatter 파싱 + MENTION_ONLY 제외 OK")
+
+
+def test_summary_parser_skips_file_missing_required_key():
+    bad_text = """---
+video_id: abc123
+url: https://youtu.be/abc123
+channel: 테스트채널
+title: "제목만 있음"
+---
+본문
+"""
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        result = summaries.parse_summary_text(bad_text, path="bad.md")
+    assert result is None, "published_at 누락 시 None을 반환해야 해요"
+    assert "WARN" in buf.getvalue() and "published_at" in buf.getvalue()
+    print("✅ 필수 키 누락 파일 스킵 + WARN 출력 OK")
+
+
+def test_summary_parser_skips_invalid_mention_keeps_others():
+    text = """---
+video_id: v2
+url: https://youtu.be/v2
+channel: 채널
+title: "제목"
+published_at: 2026-01-01T00:00:00+09:00
+
+mentions:
+  - symbol: "000660"
+    name: SK하이닉스
+    market: KR
+    stance: BOGUS_STANCE
+    conviction: HIGH
+    quote: "잘못된 stance 값"
+
+  - symbol: "MU"
+    name: 마이크론
+    market: US
+    stance: BULLISH
+    conviction: MID
+    quote: "정상 항목"
+
+rules: []
+---
+"""
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        summary = summaries.parse_summary_text(text, path="mixed.md")
+    assert summary is not None, "개별 mention 오류로 파일 전체를 버리면 안 돼요"
+    assert len(summary.mentions) == 1
+    assert summary.mentions[0].symbol == "MU"
+    assert "WARN" in buf.getvalue() and "stance" in buf.getvalue()
+    print("✅ 잘못된 mention 항목만 스킵하고 나머지는 정상 파싱 OK")
+
+
+def test_load_summaries_ignores_underscore_and_broken_files():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        d = Path(tmpdir)
+        (d / "_TEMPLATE.md").write_text("---\nvideo_id: x\n---\n", encoding="utf-8")
+        (d / "broken.md").write_text("frontmatter가 없는 파일\n", encoding="utf-8")
+        (d / "2026-01-01_채널_제목.md").write_text("""---
+video_id: v1
+url: https://youtu.be/v1
+channel: 채널
+title: "제목"
+published_at: 2026-01-01T00:00:00+09:00
+
+mentions: []
+rules: []
+---
+""", encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            results = summaries.load_summaries(d)
+
+    assert len(results) == 1, "_로 시작하는 파일과 손상된 파일은 제외돼야 해요"
+    assert results[0].video_id == "v1"
+    print("✅ summaries/ 디렉터리 스캔: '_' 파일 무시 + 손상 파일 스킵 OK")
+
+
 if __name__ == "__main__":
     test_token_and_prices()
     test_429_retry_and_candles()
@@ -1275,4 +1414,8 @@ if __name__ == "__main__":
     test_ws_dispatch_calls_sync_and_async_callbacks()
     test_ws_dispatch_handles_error_frame_and_bad_json()
     test_offline_evaluation_fixture()
+    test_summary_parser()
+    test_summary_parser_skips_file_missing_required_key()
+    test_summary_parser_skips_invalid_mention_keeps_others()
+    test_load_summaries_ignores_underscore_and_broken_files()
     print("\n모든 mock 테스트 통과 🎉")
