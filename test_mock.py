@@ -1603,6 +1603,84 @@ def test_evaluate_pick_missing_when_no_entry_after_published():
     print("✅ evaluate_pick: published_at 이후 캔들이 없으면 MissingPick(no_entry_after_published) OK")
 
 
+def test_attach_benchmark_computes_alpha_for_kr():
+    stock_bars = _daily_series("2026-01-05", n=25, start=100.0, step=1.0)
+    index_bars = _daily_series("2026-01-05", n=25, start=2000.0, step=5.0)
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])
+    mention = summaries.Mention(symbol="005930", name="삼성전자", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+
+    pick = picks.evaluate_pick(summary, mention, stock_bars)
+    picks.attach_benchmark(pick, index_bars)
+
+    assert pick.benchmark_symbol == "KOSPI"
+    # 지수 +5: close[5]=2000+6*5=2030 → +1.5%. 종목 +5는 +6.0% → alpha +4.5%p
+    assert round(pick.benchmark_returns_pct[5], 4) == 1.5
+    assert round(pick.alpha_pct[5], 4) == round(6.0 - 1.5, 4)
+    # 지수 +20: close[20]=2000+21*5=2105 → +5.25%. 종목 +20은 +21.0% → alpha +15.75%p
+    assert round(pick.benchmark_returns_pct[20], 4) == 5.25
+    assert round(pick.alpha_pct[20], 4) == round(21.0 - 5.25, 4)
+    # 데이터 부족한 지평선(+60/+120)은 종목/지수 둘 다 None
+    assert pick.benchmark_returns_pct[60] is None and pick.alpha_pct[60] is None
+    print("✅ attach_benchmark: KOSPI 대비 초과수익(alpha) 계산 OK")
+
+
+def test_attach_benchmark_none_for_unsupported_market():
+    stock_bars = _daily_series("2026-01-05", n=25)
+    index_bars = _daily_series("2026-01-05", n=25, start=2000.0, step=5.0)  # 있어도 US엔 못 씀
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])
+    mention = summaries.Mention(symbol="AAPL", name="애플", market="US",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+
+    pick = picks.evaluate_pick(summary, mention, stock_bars)
+    picks.attach_benchmark(pick, index_bars)
+
+    assert pick.benchmark_symbol is None, "토스 API가 미국 지수를 지원하지 않아 US는 벤치마크가 없어야 해요"
+    assert all(v is None for v in pick.benchmark_returns_pct.values())
+    assert all(v is None for v in pick.alpha_pct.values())
+    print("✅ attach_benchmark: 미국(NASDAQ 미지원)은 심볼 None + 전부 None OK")
+
+
+def test_attach_benchmark_none_when_index_data_missing():
+    stock_bars = _daily_series("2026-01-05", n=25)
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])
+    mention = summaries.Mention(symbol="000660", name="SK하이닉스", market="KR",
+                                 stance="BEARISH", conviction="MID", quote="q")
+    pick = picks.evaluate_pick(summary, mention, stock_bars)
+    picks.attach_benchmark(pick, [])  # 지수 캐시가 아직 없는 상황
+    assert pick.benchmark_symbol == "KOSPI"
+    assert all(v is None for v in pick.benchmark_returns_pct.values())
+    print("✅ attach_benchmark: 지수 데이터가 없으면 심볼은 알되 값은 전부 None OK")
+
+
+def test_evaluate_picks_with_index_benchmark_end_to_end():
+    stock_bars = _daily_series("2026-01-05", n=25, start=100.0, step=1.0)
+    index_bars = _daily_series("2026-01-05", n=25, start=2000.0, step=5.0)
+    mention = summaries.Mention(symbol="005930", name="삼성전자", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [mention])
+
+    results, missing = picks.evaluate_picks(
+        [summary], {"005930": stock_bars}, index_candles_by_market={"KR": index_bars},
+    )
+    assert not missing
+    assert len(results) == 1
+    assert results[0].benchmark_symbol == "KOSPI"
+    assert round(results[0].alpha_pct[5], 4) == round(6.0 - 1.5, 4)
+    print("✅ evaluate_picks: index_candles_by_market 넘기면 벤치마크까지 한 번에 계산 OK")
+
+
+def test_evaluate_picks_without_index_param_stays_backward_compatible():
+    stock_bars = _daily_series("2026-01-05", n=25)
+    mention = summaries.Mention(symbol="005930", name="삼성전자", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [mention])
+    results, _ = picks.evaluate_picks([summary], {"005930": stock_bars})  # index 파라미터 생략
+    assert results[0].benchmark_symbol is None
+    assert results[0].benchmark_returns_pct == {}
+    print("✅ evaluate_picks: index_candles_by_market 생략 시 M4 때와 동일(하위호환) OK")
+
+
 def test_evaluate_picks_skips_mention_only_and_collects_missing():
     bars = _daily_series("2026-01-05", n=25)
     good_mention = summaries.Mention(symbol="GOOD", name="굿", market="KR",
@@ -1706,4 +1784,9 @@ if __name__ == "__main__":
     test_evaluate_pick_missing_when_no_candles()
     test_evaluate_pick_missing_when_no_entry_after_published()
     test_evaluate_picks_skips_mention_only_and_collects_missing()
+    test_attach_benchmark_computes_alpha_for_kr()
+    test_attach_benchmark_none_for_unsupported_market()
+    test_attach_benchmark_none_when_index_data_missing()
+    test_evaluate_picks_with_index_benchmark_end_to_end()
+    test_evaluate_picks_without_index_param_stays_backward_compatible()
     print("\n모든 mock 테스트 통과 🎉")

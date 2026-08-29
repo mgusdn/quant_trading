@@ -14,7 +14,7 @@
 - [x] **M3. 거래일 정렬** — `published_at` → 다음 거래일 매핑 (휴장일은 캔들 존재 여부로 판정)
       · ★ 미래참조 테스트가 이번 작업 전체에서 제일 중요
 - [x] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
-- [ ] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합
+- [x] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합 (KR만; US는 BLOCKED 참고)
 - [ ] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
 - [ ] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
 - [ ] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M5 (2026-08-30)
+- 무엇을: `toss/picks.py`에 `attach_benchmark()` + `evaluate_picks(..., index_candles_by_market=...)` 추가. `market.py`의 지수 캔들 수집(`get_index_candles`/`get_all_index_candles`)은 이전 세션(ensemble-strategy 작업)에서 이미 구현돼 있어 재사용만 함. KR 픽은 KOSPI 대비 alpha를 계산하고, US 픽은 아래 BLOCKED 사유로 `benchmark_symbol=None` + 전부 None.
+- 왜 그렇게: **추측하지 않고 실제 API로 확인**함 — `GET /api/v1/market-indicators/prices`에 존재하지 않는 심볼을 보내 400 에러의 `allowedValues`를 받아냄: `["KOSPI","KOSDAQ","KR_BOND_2Y","KR_BOND_3Y","KR_BOND_5Y","KR_BOND_10Y","KR_BOND_20Y","KR_BOND_30Y"]` — 미국 지수(NASDAQ 등)는 토스 Open API 자체에 아예 없음. 조용히 0이나 QQQ 같은 ETF로 대체하면 스펙이 요구한 "지수" 벤치마크가 아니게 되므로, 값 대신 None으로 명시하고 사용자 확인이 필요한 BLOCKED로 남김.
+- 다음 반복이 알아야 할 것: M6(비용 모델)부터. `PickResult.horizon_returns_pct`/`benchmark_returns_pct`는 지금 전부 비용(수수료/세금/슬리피지) 미반영 원시 수익률 — M6에서 진입가/청산가에 비용을 적용한 버전을 추가할 것. **[BLOCKED] US 벤치마크를 계속 비워둘지, 대체 지수/ETF(예: QQQ)를 쓸지는 M7(리포트) 전에 사용자에게 물어볼 것** — 이 로그와 아래 BLOCKED 섹션 참고.
 
 ### M4 (2026-08-30)
 - 무엇을: `toss/picks.py` — `evaluate_pick`(단일 픽: entry_candle 기반 +5/+20/+60/+120 보유기간 수익률·MFE·MAE, 캔들 없음/진입불가 시 MissingPick) + `evaluate_picks`(요약본 전체 순회, `actionable_mentions`로 BULLISH/BEARISH만 평가). 벤치마크(alpha)와 수수료/세금/슬리피지는 아직 반영 안 함 — 각각 M5/M6에서 이 원시 수익률에 얹을 예정.
@@ -69,6 +74,7 @@
 ## BLOCKED
 
 <!-- 추측으로 코딩하지 말고 여기에 남긴 뒤 다음 항목으로 넘어갈 것 -->
+- [ ] [M5] **미국 종목 벤치마크(alpha) 계산 불가** — 토스 Open API `market-indicators`가 지원하는 심볼은 `KOSPI`, `KOSDAQ`, `KR_BOND_2Y/3Y/5Y/10Y/20Y/30Y`뿐이고 미국 지수(NASDAQ 등)가 없음(2026-08-30 실API 400 응답으로 확인). 현재는 US 픽의 `benchmark_returns_pct`/`alpha_pct`가 전부 None. 사용자 결정 필요: ① US는 계속 벤치마크 없이 절대수익률만 보고 ② 대체로 QQQ/SPY 같은 ETF 캔들(`market.get_all_candles`로 일반 종목처럼 수집 가능)을 "지수 대신"으로 쓸지 — ②를 선택하면 `picks.BENCHMARK_SYMBOL_BY_MARKET["US"]`를 그 심볼로 바꾸면 됨.
 - [ ] [M6] 국내 매도 거래세·토스 수수료 실제값 확인 필요 — 우선 `--fee-bps 15 --tax-bps 15 --slippage-bps 10` 기본값으로 진행 중
 - [ ] [M8] 표본 수 11건(BULLISH/BEARISH 기준)로 스펙의 최소 30건에 미달 — 결과는 항상 `[표본 부족]` 라벨과 함께 제시할 것. 표본을 늘리려면 사용자가 동일 채널의 다른 기간 영상을 추가로 준비해야 함.
 - [ ] [M11] 실데이터 검증은 허용 IP가 등록된 사용자 로컬에서만 가능 — 구현 완료 후 사용자에게 실행 요청할 것

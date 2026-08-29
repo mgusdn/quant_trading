@@ -20,6 +20,15 @@ from .tradingdays import find_entry_index
 
 DEFAULT_HORIZONS: tuple[int, ...] = (5, 20, 60, 120)
 
+# market -> 벤치마크 지수 심볼. 2026-08-30에 실제 API(`GET /api/v1/market-indicators/prices`)로
+# 확인한 결과 허용되는 심볼은 KOSPI/KOSDAQ/KR 국채뿐이고 미국 지수(NASDAQ 등)는 아예 지원하지
+# 않는다 (400 unsupported-symbol, allowedValues에 미국 지수 없음) — docs/BACKTEST_PROGRESS.md
+# BLOCKED 참고. 그래서 US는 지금 벤치마크를 낼 수 없어 None으로 둔다.
+BENCHMARK_SYMBOL_BY_MARKET: dict[str, str | None] = {
+    "KR": "KOSPI",
+    "US": None,
+}
+
 
 @dataclass
 class PickResult:
@@ -36,6 +45,10 @@ class PickResult:
     horizon_returns_pct: dict[int, float | None] = field(default_factory=dict)
     mfe_pct: dict[int, float | None] = field(default_factory=dict)
     mae_pct: dict[int, float | None] = field(default_factory=dict)
+    # 지수 벤치마크(M5). benchmark_symbol이 None이면(현재 US) 이 시장은 벤치마크를 낼 수 없다는 뜻.
+    benchmark_symbol: str | None = None
+    benchmark_returns_pct: dict[int, float | None] = field(default_factory=dict)
+    alpha_pct: dict[int, float | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -93,15 +106,69 @@ def evaluate_pick(
     )
 
 
+def attach_benchmark(
+    pick: PickResult,
+    index_candles: list[dict[str, Any]] | None,
+    horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+) -> PickResult:
+    """pick과 같은 진입일·보유기간의 지수 수익률(벤치마크)을 계산해 alpha를 채운다.
+
+    `pick.market`에 대응하는 벤치마크가 없거나(BENCHMARK_SYMBOL_BY_MARKET 참고, 현재 US)
+    index_candles가 비어 있으면 전부 None으로 둔다 — 조용히 0으로 채우면 "지수 대비 이겼다"는
+    거짓 신호가 되므로 반드시 None(계산 불가)으로 구분한다.
+    """
+    symbol = BENCHMARK_SYMBOL_BY_MARKET.get(pick.market)
+    pick.benchmark_symbol = symbol
+    if symbol is None or not index_candles:
+        pick.benchmark_returns_pct = {h: None for h in horizons}
+        pick.alpha_pct = {h: None for h in horizons}
+        return pick
+
+    ordered = sorted(index_candles, key=lambda c: str(c.get("timestamp", "")))
+    entry_idx = None
+    for i, c in enumerate(ordered):
+        # 종목 진입일과 "같은 날 또는 그 이후 첫 거래일"의 지수 시가를 쓴다
+        # (같은 국내 거래소 캘린더를 공유하므로 보통은 정확히 같은 날짜가 잡힌다).
+        if str(c.get("timestamp", "")) >= pick.entry_timestamp:
+            entry_idx = i
+            break
+    if entry_idx is None:
+        pick.benchmark_returns_pct = {h: None for h in horizons}
+        pick.alpha_pct = {h: None for h in horizons}
+        return pick
+
+    entry_price = float(ordered[entry_idx]["openPrice"])
+    bench_returns: dict[int, float | None] = {}
+    alpha: dict[int, float | None] = {}
+    for h in horizons:
+        exit_index = entry_idx + h
+        stock_ret = pick.horizon_returns_pct.get(h)
+        if exit_index >= len(ordered) or stock_ret is None:
+            bench_returns[h] = None
+            alpha[h] = None
+            continue
+        exit_close = float(ordered[exit_index]["closePrice"])
+        bench_ret = (exit_close / entry_price - 1) * 100
+        bench_returns[h] = bench_ret
+        alpha[h] = stock_ret - bench_ret
+
+    pick.benchmark_returns_pct = bench_returns
+    pick.alpha_pct = alpha
+    return pick
+
+
 def evaluate_picks(
     summaries_list: list[Summary],
     candles_by_symbol: dict[str, list[dict[str, Any]]],
     horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+    index_candles_by_market: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[list[PickResult], list[MissingPick]]:
     """모든 요약본의 actionable(BULLISH/BEARISH) 픽을 평가한다.
 
     MENTION_ONLY/NEUTRAL은 픽이 아니므로(§2 파서 규칙) 이 함수는 애초에 건드리지 않는다
     — 그런 mention들의 건수 집계는 리포트 단계(M7)의 몫이다.
+    `index_candles_by_market`을 주면({"KR": kospi_candles, ...}) 벤치마크/alpha까지 채운다;
+    생략하면(기본값 None) M4 때처럼 원시 수익률만 계산한다(하위 호환).
     """
     results: list[PickResult] = []
     missing: list[MissingPick] = []
@@ -111,6 +178,9 @@ def evaluate_picks(
                                      horizons=horizons)
             if isinstance(outcome, MissingPick):
                 missing.append(outcome)
-            else:
-                results.append(outcome)
+                continue
+            if index_candles_by_market is not None:
+                attach_benchmark(outcome, index_candles_by_market.get(outcome.market),
+                                  horizons=horizons)
+            results.append(outcome)
     return results, missing
