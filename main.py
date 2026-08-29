@@ -36,6 +36,10 @@
     ── 5단계: 실시간 체결/호가 스트림 (Ctrl+C 로 종료) ──
     python main.py watch 005930 AAPL            # 체결가 실시간 스트림
     python main.py watch 005930 --orderbook     # 호가까지 함께 구독
+
+    ── 6단계: 유튜브 요약본 기반 백테스트 (docs/youtube-backtest-spec.md) ──
+    python main.py fetch --from-summaries        # summaries/ 에 등장한 모든 종목 캔들 캐시 수집
+    python main.py fetch --from-summaries --refresh   # 캐시 무시하고 강제로 다시 수집
 """
 from __future__ import annotations
 
@@ -44,7 +48,7 @@ import asyncio
 import logging
 import sys
 
-from toss import TossClient, market, account, backtest, order
+from toss import TossClient, market, account, backtest, cache, order, summaries
 from toss.ws import TossStream
 
 
@@ -532,6 +536,32 @@ def cmd_watch(client: TossClient, args) -> None:
         print("\n종료할게요.")
 
 
+def cmd_fetch(client: TossClient, args) -> None:
+    if not args.from_summaries:
+        print("❌ 오류: --from-summaries 플래그가 필요해요 (다른 수집 방식은 아직 없어요).",
+              file=sys.stderr)
+        return
+
+    parsed = summaries.load_summaries(args.summaries_dir)
+    if not parsed:
+        print(f"{args.summaries_dir}/ 에 유효한 요약본이 없어요.")
+        return
+
+    symbols: set[str] = set()
+    for s in parsed:
+        for m in s.mentions:
+            symbols.add(m.symbol)
+    ordered = sorted(symbols)
+
+    print(f"요약본 {len(parsed)}개에서 종목 {len(ordered)}개 발견: {', '.join(ordered)}")
+    counts = cache.fetch_symbols(
+        client, ordered, need=args.count, refresh=args.refresh, cache_dir=args.cache_dir,
+    )
+    for symbol in ordered:
+        n = counts[symbol]
+        print(f"  ✅ {symbol}: 캔들 {n}개 → {args.cache_dir}/{symbol}_1d.json")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="토스증권 Open API 시세 조회")
     parser.add_argument("-v", "--verbose", action="store_true", help="디버그 로그")
@@ -697,6 +727,16 @@ def main() -> int:
     p_watch.add_argument("symbols", nargs="+", help="종목 코드 (여러 개 가능)")
     p_watch.add_argument("--orderbook", action="store_true", help="호가도 함께 구독")
 
+    p_fetch = sub.add_parser("fetch", help="요약본에 등장한 종목 캔들을 캐시에 수집 (로컬 전용)")
+    p_fetch.add_argument("--from-summaries", action="store_true",
+                          help="summaries/ 안의 모든 종목을 수집 대상으로 삼음")
+    p_fetch.add_argument("--refresh", action="store_true",
+                          help="캐시 무시하고 강제로 다시 수집")
+    p_fetch.add_argument("-n", "--count", type=int, default=800,
+                          help="종목별 수집할 일봉 개수 (기본 800)")
+    p_fetch.add_argument("--summaries-dir", default="summaries", help="요약본 디렉터리 (기본 summaries)")
+    p_fetch.add_argument("--cache-dir", default="data/cache", help="캔들 캐시 디렉터리 (기본 data/cache)")
+
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -712,7 +752,7 @@ def main() -> int:
             "compare": cmd_compare, "stresstest": cmd_stresstest, "signal": cmd_signal,
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
-            "watch": cmd_watch,
+            "watch": cmd_watch, "fetch": cmd_fetch,
         }[args.command](client, args)
         return 0
     except Exception as e:  # noqa: BLE001

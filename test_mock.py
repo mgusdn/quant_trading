@@ -14,13 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, order, summaries
+from toss import TossClient, market, account, backtest, cache, order, summaries
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
 from offline_evaluation import build_cases, evaluate
 from main import (
-    cmd_backtest, cmd_cancel, cmd_compare, cmd_optimize, cmd_signal,
+    cmd_backtest, cmd_cancel, cmd_compare, cmd_fetch, cmd_optimize, cmd_signal,
     cmd_stresstest, cmd_trade, cmd_validate,
 )
 
@@ -1357,6 +1357,122 @@ rules: []
     print("✅ summaries/ 디렉터리 스캔: '_' 파일 무시 + 손상 파일 스킵 OK")
 
 
+def test_cache_load_reads_existing_file_without_client():
+    bars = _cyclic_bars(n=30)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache.save_candles("TEST", "1d", bars, cache_dir=tmpdir)
+        # client=None 이어도 캐시 파일이 있으면 네트워크 없이 읽어야 한다.
+        loaded = cache.load_candles(None, "TEST", need=30, cache_dir=tmpdir)
+    assert len(loaded) == 30
+    assert loaded[0]["timestamp"] == bars[0]["timestamp"]
+    print("✅ cache.load_candles: 캐시 파일이 있으면 client 없이도 오프라인으로 읽음 OK")
+
+
+def test_cache_load_fetches_and_saves_when_missing():
+    bars = _cyclic_bars(n=50)
+    c = make_client()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with mock.patch("toss.cache.market.get_all_candles", return_value=bars) as fake:
+            loaded = cache.load_candles(c, "NEWSYM", need=50, cache_dir=tmpdir)
+        assert fake.call_count == 1
+        # 저장까지 됐는지: 다시 읽을 때는 get_all_candles 가 또 호출되면 안 된다.
+        with mock.patch("toss.cache.market.get_all_candles",
+                         side_effect=AssertionError("캐시가 있는데 네트워크를 또 불렀어요")):
+            loaded_again = cache.load_candles(c, "NEWSYM", need=50, cache_dir=tmpdir)
+    assert len(loaded) == 50 and len(loaded_again) == 50
+    print("✅ cache.load_candles: 캐시 없으면 수집 후 저장, 다음부터는 재사용 OK")
+
+
+def test_cache_load_raises_on_insufficient_candles():
+    bars = _cyclic_bars(n=10)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache.save_candles("SHORT", "1d", bars, cache_dir=tmpdir)
+        try:
+            cache.load_candles(None, "SHORT", need=20, cache_dir=tmpdir)
+            raise AssertionError("캔들 부족인데 예외가 안 났어요")
+        except ValueError as e:
+            assert "20" in str(e) and "10" in str(e)
+    print("✅ cache.load_candles: 캔들 부족 시 필요/현재 개수 포함 ValueError OK")
+
+
+def test_cache_load_refresh_forces_refetch():
+    old_bars = _cyclic_bars(n=20)
+    new_bars = _cyclic_bars(n=40)
+    c = make_client()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache.save_candles("SYM", "1d", old_bars, cache_dir=tmpdir)
+        with mock.patch("toss.cache.market.get_all_candles", return_value=new_bars) as fake:
+            loaded = cache.load_candles(c, "SYM", need=40, refresh=True, cache_dir=tmpdir)
+        assert fake.call_count == 1
+    assert len(loaded) == 40
+    print("✅ cache.load_candles: refresh=True 면 캐시 있어도 강제로 재수집 OK")
+
+
+def test_fetch_symbols_skips_cached_and_sleeps_between_network_calls():
+    bars = _cyclic_bars(n=15)
+    c = make_client()
+    sleep_calls = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache.save_candles("CACHED", "1d", bars, cache_dir=tmpdir)
+        with mock.patch("toss.cache.market.get_all_candles", return_value=bars) as fake, \
+             mock.patch("toss.cache.time.sleep", side_effect=sleep_calls.append):
+            counts = cache.fetch_symbols(
+                c, ["CACHED", "NEW1", "NEW2"], need=15, cache_dir=tmpdir,
+            )
+    assert counts == {"CACHED": 15, "NEW1": 15, "NEW2": 15}
+    assert fake.call_count == 2, "이미 캐시된 CACHED는 네트워크를 부르면 안 돼요"
+    assert len(sleep_calls) == 1, "실제 네트워크 호출 2건 사이에만 1번 sleep 해야 해요"
+    print("✅ cache.fetch_symbols: 캐시된 종목 스킵 + 네트워크 호출 사이만 sleep OK")
+
+
+def test_cmd_fetch_from_summaries_collects_all_mentioned_symbols():
+    good = """---
+video_id: v1
+url: https://youtu.be/v1
+channel: 채널
+title: "제목"
+published_at: 2026-01-01T00:00:00+09:00
+
+mentions:
+  - symbol: "005930"
+    name: 삼성전자
+    market: KR
+    stance: BULLISH
+    conviction: HIGH
+    quote: "인용1"
+  - symbol: "AAPL"
+    name: 애플
+    market: US
+    stance: MENTION_ONLY
+    conviction: LOW
+    quote: "인용2"
+rules: []
+---
+"""
+    bars = _cyclic_bars(n=10)
+    c = make_client()
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        (Path(summaries_dir) / "2026-01-01_채널_제목.md").write_text(good, encoding="utf-8")
+        with mock.patch("toss.cache.market.get_all_candles", return_value=bars):
+            out = _capture_stdout(cmd_fetch, c, SimpleNamespace(
+                from_summaries=True, refresh=False, count=10,
+                summaries_dir=summaries_dir, cache_dir=cache_dir,
+            ))
+        assert (Path(cache_dir) / "005930_1d.json").exists()
+        assert (Path(cache_dir) / "AAPL_1d.json").exists()
+    assert "005930" in out and "AAPL" in out and "종목 2개" in out
+    print("✅ cmd_fetch --from-summaries: 요약본 등장 종목 전체 캐시 수집 OK")
+
+
+def test_cmd_fetch_without_flag_errors_gracefully():
+    c = make_client()
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        cmd_fetch(c, SimpleNamespace(from_summaries=False))
+    assert "--from-summaries" in buf.getvalue()
+    print("✅ cmd_fetch: --from-summaries 없이 호출하면 에러 메시지만 출력 OK")
+
+
 if __name__ == "__main__":
     test_token_and_prices()
     test_429_retry_and_candles()
@@ -1418,4 +1534,11 @@ if __name__ == "__main__":
     test_summary_parser_skips_file_missing_required_key()
     test_summary_parser_skips_invalid_mention_keeps_others()
     test_load_summaries_ignores_underscore_and_broken_files()
+    test_cache_load_reads_existing_file_without_client()
+    test_cache_load_fetches_and_saves_when_missing()
+    test_cache_load_raises_on_insufficient_candles()
+    test_cache_load_refresh_forces_refetch()
+    test_fetch_symbols_skips_cached_and_sleeps_between_network_calls()
+    test_cmd_fetch_from_summaries_collects_all_mentioned_symbols()
+    test_cmd_fetch_without_flag_errors_gracefully()
     print("\n모든 mock 테스트 통과 🎉")

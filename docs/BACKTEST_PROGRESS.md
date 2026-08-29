@@ -10,7 +10,7 @@
 
 - [x] **M1. 요약본 파서** — `toss/summaries.py`: frontmatter 파싱 + 스키마 검증 + 누락 시 WARN 후 계속
       · `summaries/` 에 샘플 3개(KR 2 + US 1)를 만들어 파싱 확인
-- [ ] **M2. 캔들 캐시** — `toss/cache.py` + `main.py fetch --from-summaries` (기본 실행은 완전 오프라인)
+- [x] **M2. 캔들 캐시** — `toss/cache.py` + `main.py fetch --from-summaries` (기본 실행은 완전 오프라인)
 - [ ] **M3. 거래일 정렬** — `published_at` → 다음 거래일 매핑 (휴장일은 캔들 존재 여부로 판정)
       · ★ 미래참조 테스트가 이번 작업 전체에서 제일 중요
 - [ ] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M2 (2026-08-30)
+- 무엇을: `toss/cache.py`(`load_candles`/`save_candles`/`fetch_symbols`) + `main.py fetch --from-summaries [--refresh]` 추가. 기본 실행은 캐시 파일만 읽는 완전 오프라인, 캐시가 없거나 `--refresh`일 때만 `market.get_all_candles()`로 네트워크 수집 후 `data/cache/{symbol}_1d.json`에 저장.
+- 왜 그렇게: 허용 IP 제한 때문에 실데이터는 로컬에서만 받을 수 있어(CLAUDE.md) 캐시를 파일로 영속화. `fetch_symbols`는 이미 캐시된 종목은 건너뛰고, 실제로 네트워크를 부르는 종목 사이에만 60ms sleep을 넣어 불필요한 대기 없이 rate limit(캔들 20회/초)을 지킴. `cmd_fetch`는 스펙 §6 그대로 `--from-summaries` 플래그를 필수로 두고, summaries의 모든 mention(픽 여부 무관)에서 종목을 모음 — 지수(코스피/나스닥) 수집은 범위 밖(M5)이라 포함하지 않음.
+- 다음 반복이 알아야 할 것: M3(거래일 정렬)부터. `cache.load_candles(client, symbol, need, refresh, cache_dir)`가 반환하는 캔들은 시간순 정렬이 보장되지 않을 수 있으므로(캐시 원본이 API 응답 순서 그대로) M3/M4에서 쓰기 전에 `sorted(candles, key=lambda c: str(c.get("timestamp","")))`를 반드시 거칠 것 (CLAUDE.md 컨벤션).
 
 ### M1 (2026-08-30)
 - 무엇을: `toss/summaries.py` 작성 — 들여쓰기 기반 mini-YAML 파서(`_parse_block`), `parse_summary_text`(frontmatter 1건 파싱), `load_summaries`(디렉터리 스캔), `actionable_mentions`(BULLISH/BEARISH만 픽으로 필터). 필수 키 누락/값 오류는 해당 파일 또는 mention 항목만 건너뛰고 WARN(stderr) 후 계속.
