@@ -13,7 +13,7 @@
 - [x] **M2. 캔들 캐시** — `toss/cache.py` + `main.py fetch --from-summaries` (기본 실행은 완전 오프라인)
 - [x] **M3. 거래일 정렬** — `published_at` → 다음 거래일 매핑 (휴장일은 캔들 존재 여부로 판정)
       · ★ 미래참조 테스트가 이번 작업 전체에서 제일 중요
-- [ ] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
+- [x] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
 - [ ] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합
 - [ ] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
 - [ ] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M4 (2026-08-30)
+- 무엇을: `toss/picks.py` — `evaluate_pick`(단일 픽: entry_candle 기반 +5/+20/+60/+120 보유기간 수익률·MFE·MAE, 캔들 없음/진입불가 시 MissingPick) + `evaluate_picks`(요약본 전체 순회, `actionable_mentions`로 BULLISH/BEARISH만 평가). 벤치마크(alpha)와 수수료/세금/슬리피지는 아직 반영 안 함 — 각각 M5/M6에서 이 원시 수익률에 얹을 예정.
+- 왜 그렇게: 스펙 §5 표를 그대로 구현하되 "비용 차감 후"는 M6 스코프라 지금은 원시(raw) 수익률만 계산. 지평선(+60/+120)에 대해 아직 그만큼 미래 데이터가 없는 경우는 MISSING이 아니라 그 지평선 값만 None으로 두어(해당 픽 자체는 유효, +5/+20은 계산 가능) 데이터가 쌓일수록 자동으로 채워지게 설계.
+- 다음 반복이 알아야 할 것: M5(지수 벤치마크)부터. `PickResult.entry_index`/`entry_timestamp`를 그대로 지수 캔들에도 적용해 같은 진입일·보유기간의 지수 수익률(alpha 계산용)을 구하면 됨 — KR→KOSPI, US→NASDAQ 지수 심볼은 tossapiguide.md의 market-indicators 엔드포인트 문서를 반드시 확인하고 추측하지 말 것(CLAUDE.md).
 
 ### M3 (2026-08-30)
 - 무엇을: `toss/tradingdays.py` — `find_entry_index`/`entry_candle`: 캔들을 내부에서 정렬한 뒤 `timestamp > published_at`인 첫 캔들(그 시가가 진입가)을 찾음. 별도 휴장일 캘린더 없이, 그 날짜 캔들이 존재하지 않으면(주말·공휴일) 자연히 건너뛰어짐.

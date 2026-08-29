@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, cache, order, summaries, tradingdays
+from toss import TossClient, market, account, backtest, cache, order, picks, summaries, tradingdays
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
@@ -1527,6 +1527,99 @@ def test_entry_candle_sorts_unordered_input():
     print("✅ 진입 시점: 정렬 안 된 캔들 입력도 내부에서 정렬 후 처리 OK")
 
 
+def _daily_series(day0_iso: str, n: int, start: float = 100.0, step: float = 1.0) -> list[dict]:
+    """day0_iso부터 매일 open->open+step 으로 오르는 결정론적 연속 시가·종가 캔들 n개.
+    close[i] = start + (i+1)*step, open[i] = start + i*step."""
+    y, m, d = map(int, day0_iso.split("-"))
+    base = date(y, m, d)
+    bars = []
+    price = start
+    for i in range(n):
+        o = price
+        price = o + step
+        h = max(o, price) + 0.3
+        l = min(o, price) - 0.3
+        day = (base + timedelta(days=i)).isoformat()
+        bars.append({"timestamp": f"{day}T09:00:00+09:00",
+                     "openPrice": o, "highPrice": h, "lowPrice": l, "closePrice": price})
+    return bars
+
+
+def _make_summary(published_at: str, mentions: list, video_id: str = "vid1") -> summaries.Summary:
+    return summaries.Summary(
+        path=Path("dummy.md"), video_id=video_id, url="https://youtu.be/" + video_id,
+        channel="채널", title="제목", published_at=published_at, summary_written_at=None,
+        mentions=mentions, rules=[],
+    )
+
+
+def test_evaluate_pick_computes_holding_returns_and_mfe_mae():
+    bars = _daily_series("2026-01-05", n=25)  # idx0 close=101 ... idx24 close=125
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])  # published 전날 저녁
+    mention = summaries.Mention(symbol="TEST", name="테스트", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+
+    result = picks.evaluate_pick(summary, mention, bars)
+    assert isinstance(result, picks.PickResult)
+    assert result.entry_index == 0
+    assert result.entry_price == 100.0
+    assert result.entry_timestamp.startswith("2026-01-05")
+
+    # +5 거래일: close[5] = 100 + 6*1 = 106 → +6.0%
+    assert round(result.horizon_returns_pct[5], 4) == 6.0
+    # +20 거래일: close[20] = 100 + 21*1 = 121 → +21.0%
+    assert round(result.horizon_returns_pct[20], 4) == 21.0
+    # 데이터가 25개뿐이라 +60/+120은 아직 계산 불가 → None (MISSING이 아니라 그 지평선만 미확정)
+    assert result.horizon_returns_pct[60] is None
+    assert result.horizon_returns_pct[120] is None
+
+    # +5 구간(idx0~5) MFE: 최고가는 idx5의 high=101.3+5=106.3 → (106.3/100-1)*100
+    assert round(result.mfe_pct[5], 4) == round((106.3 / 100 - 1) * 100, 4)
+    # +5 구간 MAE: 최저가는 idx0의 low=99.7 → -0.3%
+    assert round(result.mae_pct[5], 4) == round((99.7 / 100 - 1) * 100, 4)
+    print("✅ evaluate_pick: 보유기간 수익률(+5/+20) + 지평선 데이터부족(None) + MFE/MAE OK")
+
+
+def test_evaluate_pick_missing_when_no_candles():
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])
+    mention = summaries.Mention(symbol="DELISTED", name="상폐종목", market="KR",
+                                 stance="BEARISH", conviction="MID", quote="q")
+    result = picks.evaluate_pick(summary, mention, [])
+    assert isinstance(result, picks.MissingPick)
+    assert result.reason == "candles_not_found"
+    assert result.symbol == "DELISTED"
+    print("✅ evaluate_pick: 캔들이 아예 없으면 MissingPick(candles_not_found) OK")
+
+
+def test_evaluate_pick_missing_when_no_entry_after_published():
+    bars = _daily_series("2026-01-05", n=10)
+    # published_at을 캔들 마지막 날짜보다도 훨씬 뒤로 설정 → 진입할 다음 거래일이 없음
+    summary = _make_summary("2026-06-01T00:00:00+09:00", [])
+    mention = summaries.Mention(symbol="STALE", name="캐시오래됨", market="US",
+                                 stance="BULLISH", conviction="LOW", quote="q")
+    result = picks.evaluate_pick(summary, mention, bars)
+    assert isinstance(result, picks.MissingPick)
+    assert result.reason == "no_entry_after_published"
+    print("✅ evaluate_pick: published_at 이후 캔들이 없으면 MissingPick(no_entry_after_published) OK")
+
+
+def test_evaluate_picks_skips_mention_only_and_collects_missing():
+    bars = _daily_series("2026-01-05", n=25)
+    good_mention = summaries.Mention(symbol="GOOD", name="굿", market="KR",
+                                      stance="BULLISH", conviction="HIGH", quote="q1")
+    ignored_mention = summaries.Mention(symbol="IGNORED", name="무시됨", market="KR",
+                                         stance="MENTION_ONLY", conviction="LOW", quote="q2")
+    missing_mention = summaries.Mention(symbol="MISSING_SYM", name="결손", market="US",
+                                         stance="BEARISH", conviction="MID", quote="q3")
+    summary = _make_summary("2026-01-04T20:00:00+09:00",
+                             [good_mention, ignored_mention, missing_mention])
+
+    results, missing = picks.evaluate_picks([summary], {"GOOD": bars})
+    assert [r.symbol for r in results] == ["GOOD"], "MENTION_ONLY는 애초에 평가 대상이 아니어야 해요"
+    assert len(missing) == 1 and missing[0].symbol == "MISSING_SYM"
+    print("✅ evaluate_picks: MENTION_ONLY 제외 + MISSING 종목 집계 OK")
+
+
 def test_cmd_fetch_without_flag_errors_gracefully():
     c = make_client()
     buf = io.StringIO()
@@ -1609,4 +1702,8 @@ if __name__ == "__main__":
     test_entry_excludes_exact_timestamp_match()
     test_entry_returns_none_when_no_future_candle()
     test_entry_candle_sorts_unordered_input()
+    test_evaluate_pick_computes_holding_returns_and_mfe_mae()
+    test_evaluate_pick_missing_when_no_candles()
+    test_evaluate_pick_missing_when_no_entry_after_published()
+    test_evaluate_picks_skips_mention_only_and_collects_missing()
     print("\n모든 mock 테스트 통과 🎉")

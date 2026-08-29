@@ -1,7 +1,8 @@
 from .client import TossClient, TossApiError
-from . import cache, market, account, backtest, order, summaries, tradingdays, ws
+from . import cache, market, account, backtest, order, picks, summaries, tradingdays, ws
 
 __all__ = [
     "TossClient", "TossApiError",
-    "cache", "market", "account", "backtest", "order", "summaries", "tradingdays", "ws",
+    "cache", "market", "account", "backtest", "order", "picks", "summaries",
+    "tradingdays", "ws",
 ]
