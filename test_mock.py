@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, cache, order, summaries
+from toss import TossClient, market, account, backtest, cache, order, summaries, tradingdays
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
@@ -1464,6 +1464,69 @@ rules: []
     print("✅ cmd_fetch --from-summaries: 요약본 등장 종목 전체 캐시 수집 OK")
 
 
+def _week_bar(day: str, o: float, h: float, l: float, c: float, hour: str = "09") -> dict:
+    return {"timestamp": f"{day}T{hour}:00:00+09:00",
+            "openPrice": o, "highPrice": h, "lowPrice": l, "closePrice": c}
+
+
+def test_entry_next_trading_day():
+    # 월요일 장중/장마감 후 캔들만 있고, 화요일 캔들이 다음 거래일.
+    candles = [
+        _week_bar("2026-07-13", 100, 106, 99, 105),   # 월
+        _week_bar("2026-07-14", 106, 112, 105, 110),  # 화
+        _week_bar("2026-07-15", 110, 115, 108, 112),  # 수
+    ]
+    # 월요일 장 마감 후(저녁 8시) 업로드 → 월요일 종가(105)로 잡히면 안 되고 화요일 시가(106)로 진입.
+    entry = tradingdays.entry_candle(candles, "2026-07-13T20:00:00+09:00")
+    assert entry is not None
+    assert entry["timestamp"].startswith("2026-07-14")
+    assert entry["openPrice"] == 106, "당일 종가가 아니라 다음 거래일 시가여야 해요"
+    print("✅ 진입 시점: 장마감 후 업로드 → 다음 거래일 시가 OK (당일 종가로 잡히면 실패)")
+
+
+def test_entry_skips_holiday():
+    # 금요일 캔들과 (주말 캔들 없이) 다음 월요일 캔들만 존재.
+    candles = [
+        _week_bar("2026-07-17", 120, 126, 119, 125),  # 금
+        _week_bar("2026-07-20", 130, 136, 129, 135),  # 월 (토/일 캔들 없음)
+    ]
+    entry = tradingdays.entry_candle(candles, "2026-07-17T21:00:00+09:00")
+    assert entry is not None
+    assert entry["timestamp"].startswith("2026-07-20")
+    assert entry["openPrice"] == 130
+    print("✅ 진입 시점: 금요일 저녁 업로드 → 주말 건너뛰고 월요일 진입 OK")
+
+
+def test_entry_excludes_exact_timestamp_match():
+    candles = [
+        _week_bar("2026-07-13", 100, 106, 99, 105),
+        _week_bar("2026-07-14", 106, 112, 105, 110),
+    ]
+    # published_at이 캔들 timestamp와 정확히 같으면 "그 이후"가 아니므로 제외돼야 한다.
+    idx = tradingdays.find_entry_index(candles, "2026-07-13T09:00:00+09:00")
+    assert idx == 1, "동일 시각 캔들 자체를 진입으로 쓰면 미래참조가 될 수 있어요"
+    print("✅ 진입 시점: published_at과 정확히 같은 timestamp는 제외(엄격한 '이후') OK")
+
+
+def test_entry_returns_none_when_no_future_candle():
+    candles = [_week_bar("2026-07-13", 100, 106, 99, 105)]
+    assert tradingdays.entry_candle(candles, "2026-07-20T09:00:00+09:00") is None
+    assert tradingdays.find_entry_index(candles, "2026-07-20T09:00:00+09:00") is None
+    print("✅ 진입 시점: published_at 이후 캔들이 없으면 None(데이터 부족) OK")
+
+
+def test_entry_candle_sorts_unordered_input():
+    # 캐시 원본이 API 응답 순서 그대로라 정렬 안 돼 있을 수 있음 — 함수가 알아서 정렬해야 한다.
+    candles = [
+        _week_bar("2026-07-15", 110, 115, 108, 112),
+        _week_bar("2026-07-13", 100, 106, 99, 105),
+        _week_bar("2026-07-14", 106, 112, 105, 110),
+    ]
+    entry = tradingdays.entry_candle(candles, "2026-07-13T20:00:00+09:00")
+    assert entry["timestamp"].startswith("2026-07-14")
+    print("✅ 진입 시점: 정렬 안 된 캔들 입력도 내부에서 정렬 후 처리 OK")
+
+
 def test_cmd_fetch_without_flag_errors_gracefully():
     c = make_client()
     buf = io.StringIO()
@@ -1541,4 +1604,9 @@ if __name__ == "__main__":
     test_fetch_symbols_skips_cached_and_sleeps_between_network_calls()
     test_cmd_fetch_from_summaries_collects_all_mentioned_symbols()
     test_cmd_fetch_without_flag_errors_gracefully()
+    test_entry_next_trading_day()
+    test_entry_skips_holiday()
+    test_entry_excludes_exact_timestamp_match()
+    test_entry_returns_none_when_no_future_candle()
+    test_entry_candle_sorts_unordered_input()
     print("\n모든 mock 테스트 통과 🎉")

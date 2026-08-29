@@ -11,7 +11,7 @@
 - [x] **M1. 요약본 파서** — `toss/summaries.py`: frontmatter 파싱 + 스키마 검증 + 누락 시 WARN 후 계속
       · `summaries/` 에 샘플 3개(KR 2 + US 1)를 만들어 파싱 확인
 - [x] **M2. 캔들 캐시** — `toss/cache.py` + `main.py fetch --from-summaries` (기본 실행은 완전 오프라인)
-- [ ] **M3. 거래일 정렬** — `published_at` → 다음 거래일 매핑 (휴장일은 캔들 존재 여부로 판정)
+- [x] **M3. 거래일 정렬** — `published_at` → 다음 거래일 매핑 (휴장일은 캔들 존재 여부로 판정)
       · ★ 미래참조 테스트가 이번 작업 전체에서 제일 중요
 - [ ] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
 - [ ] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M3 (2026-08-30)
+- 무엇을: `toss/tradingdays.py` — `find_entry_index`/`entry_candle`: 캔들을 내부에서 정렬한 뒤 `timestamp > published_at`인 첫 캔들(그 시가가 진입가)을 찾음. 별도 휴장일 캘린더 없이, 그 날짜 캔들이 존재하지 않으면(주말·공휴일) 자연히 건너뛰어짐.
+- 왜 그렇게: 토스 API 응답이 국내/해외 모두 이미 KST(+09:00)로 통일돼 있어(이전 세션에서 AAPL 캔들 timestamp가 "...+09:00"으로 확인됨) 국가별 분기 없이 문자열 비교 하나로 충분함. `>`(초과, 이상 아님)로 엄격히 비교해 published_at과 정확히 같은 시각의 캔들도 미래참조 방지 차원에서 배제.
+- 다음 반복이 알아야 할 것: M4(이벤트 스터디 엔진)부터. `entry_candle()`이 반환하는 캔들의 `openPrice`가 진입가, 그 캔들의 (정렬된 리스트 기준) 인덱스에서 +5/+20/+60/+120을 더한 캔들의 `closePrice`로 보유기간 수익률을 계산하면 됨 — `find_entry_index()`가 그 인덱스를 직접 준다.
 
 ### M2 (2026-08-30)
 - 무엇을: `toss/cache.py`(`load_candles`/`save_candles`/`fetch_symbols`) + `main.py fetch --from-summaries [--refresh]` 추가. 기본 실행은 캐시 파일만 읽는 완전 오프라인, 캐시가 없거나 `--refresh`일 때만 `market.get_all_candles()`로 네트워크 수집 후 `data/cache/{symbol}_1d.json`에 저장.
