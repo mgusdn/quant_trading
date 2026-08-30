@@ -1625,20 +1625,23 @@ def test_attach_benchmark_computes_alpha_for_kr():
     print("✅ attach_benchmark: KOSPI 대비 초과수익(alpha) 계산 OK")
 
 
-def test_attach_benchmark_none_for_unsupported_market():
-    stock_bars = _daily_series("2026-01-05", n=25)
-    index_bars = _daily_series("2026-01-05", n=25, start=2000.0, step=5.0)  # 있어도 US엔 못 씀
+def test_attach_benchmark_computes_alpha_for_us_using_qqq_proxy():
+    # 토스 API가 미국 지수(NASDAQ 등)를 지원하지 않아 QQQ ETF를 대용 지수로 쓰기로 함
+    # (docs/BACKTEST_PROGRESS.md 참고). 가져오는 방식만 다를 뿐 계산 로직은 KR과 동일.
+    stock_bars = _daily_series("2026-01-05", n=25, start=100.0, step=1.0)
+    qqq_bars = _daily_series("2026-01-05", n=25, start=400.0, step=2.0)
     summary = _make_summary("2026-01-04T20:00:00+09:00", [])
     mention = summaries.Mention(symbol="AAPL", name="애플", market="US",
                                  stance="BULLISH", conviction="HIGH", quote="q")
 
     pick = picks.evaluate_pick(summary, mention, stock_bars)
-    picks.attach_benchmark(pick, index_bars)
+    picks.attach_benchmark(pick, qqq_bars)
 
-    assert pick.benchmark_symbol is None, "토스 API가 미국 지수를 지원하지 않아 US는 벤치마크가 없어야 해요"
-    assert all(v is None for v in pick.benchmark_returns_pct.values())
-    assert all(v is None for v in pick.alpha_pct.values())
-    print("✅ attach_benchmark: 미국(NASDAQ 미지원)은 심볼 None + 전부 None OK")
+    assert pick.benchmark_symbol == "QQQ"
+    # QQQ +5: close[5]=400+6*2=412 → +3.0%. 종목 +5는 +6.0% → alpha +3.0%p
+    assert round(pick.benchmark_returns_pct[5], 4) == 3.0
+    assert round(pick.alpha_pct[5], 4) == round(6.0 - 3.0, 4)
+    print("✅ attach_benchmark: 미국은 QQQ ETF를 NASDAQ 대용으로 alpha 계산 OK")
 
 
 def test_attach_benchmark_none_when_index_data_missing():
@@ -1785,7 +1788,7 @@ if __name__ == "__main__":
     test_evaluate_pick_missing_when_no_entry_after_published()
     test_evaluate_picks_skips_mention_only_and_collects_missing()
     test_attach_benchmark_computes_alpha_for_kr()
-    test_attach_benchmark_none_for_unsupported_market()
+    test_attach_benchmark_computes_alpha_for_us_using_qqq_proxy()
     test_attach_benchmark_none_when_index_data_missing()
     test_evaluate_picks_with_index_benchmark_end_to_end()
     test_evaluate_picks_without_index_param_stays_backward_compatible()

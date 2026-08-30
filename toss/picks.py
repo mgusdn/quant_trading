@@ -20,13 +20,17 @@ from .tradingdays import find_entry_index
 
 DEFAULT_HORIZONS: tuple[int, ...] = (5, 20, 60, 120)
 
-# market -> 벤치마크 지수 심볼. 2026-08-30에 실제 API(`GET /api/v1/market-indicators/prices`)로
-# 확인한 결과 허용되는 심볼은 KOSPI/KOSDAQ/KR 국채뿐이고 미국 지수(NASDAQ 등)는 아예 지원하지
-# 않는다 (400 unsupported-symbol, allowedValues에 미국 지수 없음) — docs/BACKTEST_PROGRESS.md
-# BLOCKED 참고. 그래서 US는 지금 벤치마크를 낼 수 없어 None으로 둔다.
-BENCHMARK_SYMBOL_BY_MARKET: dict[str, str | None] = {
+# market -> 벤치마크 심볼. 2026-08-30에 실제 API(`GET /api/v1/market-indicators/prices`)로
+# 확인한 결과 지수 엔드포인트가 허용하는 심볼은 KOSPI/KOSDAQ/KR 국채뿐이고 미국 지수(NASDAQ 등)는
+# 아예 지원하지 않는다 (400 unsupported-symbol). 그래서 US는 진짜 지수가 아니라 QQQ ETF를
+# NASDAQ-100 대용으로 쓰기로 사용자와 합의했다 (docs/BACKTEST_PROGRESS.md 로그 참고).
+#
+# 주의: 가져오는 방법이 다르다 — KOSPI는 지수 전용 엔드포인트
+# (market.get_all_index_candles, `/market-indicators/{symbol}/candles`)로,
+# QQQ는 일반 종목과 똑같이(market.get_all_candles, `/candles`)로 수집해야 한다.
+BENCHMARK_SYMBOL_BY_MARKET: dict[str, str] = {
     "KR": "KOSPI",
-    "US": None,
+    "US": "QQQ",
 }
 
 
