@@ -676,13 +676,25 @@ def cmd_picks(client: TossClient, args) -> None:
             print(f"  MISSING({reason}): {', '.join(sorted(set(syms)))}")
     print()
 
-    if args.group:
+    # 매수(BULLISH)/회피(BEARISH) 픽은 항상 나눠서 보여준다 (§2: BEARISH는 "별도 집계") —
+    # 합쳐서 승률을 내면 회피 콜이 적중한 경우(alpha<0)까지 "패배"로 셀 위험이 있다.
+    stance_groups = picks.group_picks(results, "stance")
+    for stance_label, group_results in stance_groups.items():
+        title = "매수(BULLISH)" if stance_label == "BULLISH" else "회피(BEARISH)"
+        print(f"--- {title} 픽 (n={len(group_results)}) ---")
+        _print_picks_table(group_results, horizons)
+        if stance_label == "BEARISH":
+            print("  ※ 회피 픽은 alpha(초과수익)가 음수여야 판단이 맞은 것 — "
+                  "위 승률은 이미 그렇게 부호 보정된 값입니다.")
+        print()
+
+    if args.group and args.group != "stance":
         for label, group_results in picks.group_picks(results, args.group).items():
             print(f"--- {args.group}={label} (n={len(group_results)}) ---")
             _print_picks_table(group_results, horizons)
             print()
 
-    print("--- 전체 합산 ---")
+    print("--- 전체 합산 (매수+회피 혼합 — 위 stance별 표를 우선 참고하세요) ---")
     _print_picks_table(results, horizons)
     print()
 

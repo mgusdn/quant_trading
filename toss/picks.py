@@ -254,6 +254,20 @@ def apply_costs(
     return pick
 
 
+def _directional_alpha(pick: PickResult, horizon: int) -> float | None:
+    """"이 픽의 방향 판단이 맞았는가"를 stance에 맞게 부호 조정한 alpha.
+
+    BULLISH(매수 픽)는 alpha 그대로(지수보다 더 올랐으면 맞은 것).
+    BEARISH(회피 픽)는 alpha 부호를 뒤집는다 — 회피하라던 종목이 지수보다 덜 오르거나
+    더 빠졌어야(원본 alpha<0) 그 회피 판단이 맞은 것이기 때문 (§2: BEARISH는 회피 픽으로
+    별도 집계, 숏 포지션을 잡는 게 아니므로 원본 alpha의 부호가 그대로 "성과"가 아니다).
+    """
+    a = pick.alpha_pct.get(horizon)
+    if a is None:
+        return None
+    return a if pick.stance == "BULLISH" else -a
+
+
 def sanity_guard(results: list[PickResult], horizon: int) -> list[str]:
     """스펙 §3 '결과 의심 규칙(sanity guard)'을 특정 지평선(거래일) 기준으로 점검한다.
 
@@ -281,13 +295,14 @@ def sanity_guard(results: list[PickResult], horizon: int) -> list[str]:
             f"> 100% — 비현실적일 수 있음, 미래참조/과최적화 의심"
         )
 
-    alphas = [r.alpha_pct.get(horizon) for r in sample if r.alpha_pct.get(horizon) is not None]
-    if alphas:
-        win_rate = sum(1 for a in alphas if a > 0) / len(alphas) * 100
+    directional = [_directional_alpha(r, horizon) for r in sample]
+    directional = [d for d in directional if d is not None]
+    if directional:
+        win_rate = sum(1 for d in directional if d > 0) / len(directional) * 100
         if win_rate > 90:
-            warnings.append(f"⚠️ 승률 {win_rate:.1f}% (n={len(alphas)}) > 90% — 미래참조 의심")
-        if all(a > 0 for a in alphas):
-            warnings.append(f"⚠️ 지수 대비 초과수익이 표본 {len(alphas)}건 전부 (+) — 미래참조 의심")
+            warnings.append(f"⚠️ 승률 {win_rate:.1f}% (n={len(directional)}) > 90% — 미래참조 의심")
+        if all(d > 0 for d in directional):
+            warnings.append(f"⚠️ 방향 판단이 표본 {len(directional)}건 전부 적중(+) — 미래참조 의심")
 
     return warnings
 
@@ -295,23 +310,30 @@ def sanity_guard(results: list[PickResult], horizon: int) -> list[str]:
 def aggregate_by_horizon(
     results: list[PickResult], horizons: tuple[int, ...] = DEFAULT_HORIZONS,
 ) -> dict[int, dict[str, Any]]:
-    """§5 "전체 집계" — 지평선별 표본 수 n, 평균·중앙값(원시/비용반영), 승률(alpha>0 비율).
+    """§5 "전체 집계" — 지평선별 표본 수 n, 평균·중앙값(원시/비용반영), 승률.
 
     n/median은 이상치에 흔들리기 쉬운 평균만 보지 말라는 스펙 지시(§5)를 그대로 따른다.
+    평균·중앙값은 "그 종목을 실제로 들고 있었다면"의 사실값이라 stance와 무관하게 원시
+    수익률 그대로 쓰지만, 승률은 "방향 판단이 맞았는가"를 물어야 하므로 BEARISH(회피) 픽은
+    `_directional_alpha`로 부호를 뒤집어 계산한다 — 안 그러면 회피 콜이 적중해서 alpha가
+    음수로 나온 걸 "패배"로 잘못 세게 된다. `results`에 BULLISH/BEARISH가 섞여 있으면
+    `group_picks(results, "stance")`로 나눠서 따로 보는 걸 권장한다(§2: "별도 집계").
     """
     out: dict[int, dict[str, Any]] = {}
     for h in horizons:
         raw = [r.horizon_returns_pct[h] for r in results if r.horizon_returns_pct.get(h) is not None]
         after_cost = [r.horizon_returns_pct_after_cost[h] for r in results
                       if r.horizon_returns_pct_after_cost.get(h) is not None]
-        alphas = [r.alpha_pct[h] for r in results if r.alpha_pct.get(h) is not None]
+        directional = [_directional_alpha(r, h) for r in results]
+        directional = [d for d in directional if d is not None]
         out[h] = {
             "n": len(raw),
             "mean_pct": (sum(raw) / len(raw)) if raw else None,
             "median_pct": statistics.median(raw) if raw else None,
             "mean_after_cost_pct": (sum(after_cost) / len(after_cost)) if after_cost else None,
-            "alpha_n": len(alphas),
-            "win_rate_pct": (sum(1 for a in alphas if a > 0) / len(alphas) * 100) if alphas else None,
+            "alpha_n": len(directional),
+            "win_rate_pct": (sum(1 for d in directional if d > 0) / len(directional) * 100)
+                            if directional else None,
         }
     return out
 

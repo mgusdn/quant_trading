@@ -1827,8 +1827,8 @@ def test_sanity_guard_flags_high_win_rate_and_all_positive_alpha():
     warnings = picks.sanity_guard(sample, horizon=5)
     assert not any("표본 부족" in w for w in warnings)
     assert any("승률" in w and "90" in w for w in warnings)
-    assert any("전부 (+)" in w for w in warnings)
-    print("✅ sanity_guard: 승률>90% + 초과수익 전부(+) 미래참조 의심 경고 OK")
+    assert any("전부 적중" in w for w in warnings)
+    print("✅ sanity_guard: 승률>90% + 방향판단 전부적중 미래참조 의심 경고 OK")
 
 
 def test_sanity_guard_flags_annualized_over_100():
@@ -1836,8 +1836,31 @@ def test_sanity_guard_flags_annualized_over_100():
     sample = [_make_pick_result(10.0, None) for _ in range(30)]
     warnings = picks.sanity_guard(sample, horizon=5)
     assert any("연환산" in w and "100%" in w for w in warnings)
-    assert not any("승률" in w or "전부 (+)" in w for w in warnings), "alpha가 없으면 승률 검사는 건너뛰어야 해요"
+    assert not any("승률" in w or "전부 적중" in w for w in warnings), "alpha가 없으면 승률 검사는 건너뛰어야 해요"
     print("✅ sanity_guard: 연환산 수익률 100% 초과 경고 + alpha 없으면 승률검사 스킵 OK")
+
+
+def test_directional_alpha_flips_sign_for_bearish():
+    bullish_win = _make_pick_result(1.0, 3.0)             # BULLISH 기본값, alpha +3 → 맞음
+    bearish_win = _make_pick_result(1.0, -3.0)
+    bearish_win.stance = "BEARISH"                          # 회피한 종목이 지수보다 덜 올랐음 → 맞음
+    bearish_lose = _make_pick_result(1.0, 3.0)
+    bearish_lose.stance = "BEARISH"                         # 회피한 종목이 지수보다 더 올랐음(오라클처럼) → 틀림
+
+    assert picks._directional_alpha(bullish_win, 5) == 3.0
+    assert picks._directional_alpha(bearish_win, 5) == 3.0
+    assert picks._directional_alpha(bearish_lose, 5) == -3.0
+    print("✅ _directional_alpha: BULLISH는 그대로, BEARISH는 부호 반전 OK")
+
+
+def test_aggregate_by_horizon_win_rate_uses_directional_alpha():
+    correct_bearish = _make_pick_result(1.0, -5.0)
+    correct_bearish.stance = "BEARISH"   # 맞은 회피 콜 (alpha 음수)
+    wrong_bearish = _make_pick_result(1.0, 5.0)
+    wrong_bearish.stance = "BEARISH"     # 틀린 회피 콜 (alpha 양수 — 오라클 사례처럼 오히려 상승)
+    agg = picks.aggregate_by_horizon([correct_bearish, wrong_bearish], horizons=(5,))
+    assert agg[5]["win_rate_pct"] == 50.0, "맞은 회피 콜 1건/틀린 회피 콜 1건이면 승률 50%여야 해요"
+    print("✅ aggregate_by_horizon: BEARISH 승률이 부호보정 없이 뒤집혀 계산되지 않음 확인 OK")
 
 
 def test_sanity_guard_no_warnings_for_healthy_sample():
@@ -2182,6 +2205,8 @@ if __name__ == "__main__":
     test_sanity_guard_flags_small_sample()
     test_sanity_guard_flags_high_win_rate_and_all_positive_alpha()
     test_sanity_guard_flags_annualized_over_100()
+    test_directional_alpha_flips_sign_for_bearish()
+    test_aggregate_by_horizon_win_rate_uses_directional_alpha()
     test_sanity_guard_no_warnings_for_healthy_sample()
     test_evaluate_pick_flags_post_hoc_summary()
     test_quality_labels_flags_coverage_post_hoc_and_sample()
