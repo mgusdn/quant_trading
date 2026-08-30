@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import io
 import json
 import math
@@ -1780,15 +1781,54 @@ def test_evaluate_picks_skips_mention_only_and_collects_missing():
     print("✅ evaluate_picks: MENTION_ONLY 제외 + MISSING 종목 집계 OK")
 
 
+def test_evaluate_pick_flags_post_hoc_summary():
+    stock_bars = _daily_series("2026-01-05", n=25)
+    mention = summaries.Mention(symbol="TEST", name="테스트", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    late_summary = summaries.Summary(
+        path=Path("d.md"), video_id="v1", url="u", channel="c", title="t",
+        published_at="2026-01-04T20:00:00+09:00", summary_written_at="2026-08-30",
+        mentions=[mention], rules=[],
+    )
+    on_time_summary = dataclasses.replace(late_summary, summary_written_at="2026-01-05")
+
+    late_pick = picks.evaluate_pick(late_summary, mention, stock_bars)
+    on_time_pick = picks.evaluate_pick(on_time_summary, mention, stock_bars)
+
+    assert late_pick.post_hoc is True
+    assert on_time_pick.post_hoc is False
+    print("✅ evaluate_pick: summary_written_at이 한참 늦으면 post_hoc=True, 당일이면 False OK")
+
+
+def test_quality_labels_flags_coverage_post_hoc_and_sample():
+    post_hoc_pick = _make_pick_result(1.0, 1.0)
+    post_hoc_pick.post_hoc = True
+    results = [post_hoc_pick] + [_make_pick_result(1.0, 1.0) for _ in range(4)]
+
+    labels_low_coverage = picks.quality_labels(results, coverage_pct=50.0)
+    assert any("커버리지 부족" in l for l in labels_low_coverage)
+    assert any("사후작성" in l and "1/5" in l for l in labels_low_coverage)
+    assert any("표본 부족" in l and "5건" in l for l in labels_low_coverage)
+
+    labels_no_coverage = picks.quality_labels(results, coverage_pct=None)
+    assert any("커버리지 미기록" in l for l in labels_no_coverage)
+
+    labels_healthy = picks.quality_labels([_make_pick_result(1.0, 1.0) for _ in range(30)], coverage_pct=90.0)
+    assert labels_healthy == ["✅ 커버리지 90.0%"]
+    print("✅ quality_labels: 커버리지/사후작성/표본부족 라벨 + 건강한 경우 커버리지만 표시 OK")
+
+
 def _write_summary_file(directory: Path, filename: str, video_id: str, published_at: str,
-                         symbol: str, market: str, stance: str, conviction: str) -> None:
+                         symbol: str, market: str, stance: str, conviction: str,
+                         summary_written_at: str | None = None) -> None:
+    written_line = f"summary_written_at: {summary_written_at}\n" if summary_written_at else ""
     text = f"""---
 video_id: {video_id}
 url: https://youtu.be/{video_id}
 channel: 채널
 title: "제목"
 published_at: {published_at}
-
+{written_line}
 mentions:
   - symbol: "{symbol}"
     name: 종목
@@ -1806,7 +1846,7 @@ rules: []
 def _picks_args(**overrides) -> SimpleNamespace:
     defaults = dict(horizon="5,20", group=None, fee_bps=0.0, tax_bps=0.0, slippage_bps=0.0,
                      summaries_dir="summaries", cache_dir="data/cache",
-                     json=False, reports_dir="reports")
+                     json=False, reports_dir="reports", coverage_pct=None)
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
 
@@ -1827,6 +1867,23 @@ def test_cmd_picks_end_to_end_table_and_summary():
     assert "+5거래일" in out and "+20거래일" in out
     assert "표본 부족" in out, "표본 1건이면 sanity guard가 경고해야 해요"
     print("✅ cmd_picks: 실제 파일 기반 end-to-end 표 + 요약문단 + sanity guard 출력 OK")
+
+
+def test_cmd_picks_prints_quality_labels_with_coverage_pct():
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        _write_summary_file(Path(summaries_dir), "2026-01-01_ch_a.md", "v1",
+                             "2026-01-04T20:00:00+09:00", "005930", "KR", "BULLISH", "HIGH",
+                             summary_written_at="2026-08-30")  # published보다 8개월 가까이 늦게 작성 → 사후작성
+        cache.save_candles("005930", "1d", _daily_series("2026-01-05", n=25), cache_dir=cache_dir)
+        cache.save_candles("KOSPI", "1d",
+                            _daily_series("2026-01-05", n=25, start=2000.0, step=5.0), cache_dir=cache_dir)
+        out = _capture_stdout(cmd_picks, make_client(), _picks_args(
+            summaries_dir=summaries_dir, cache_dir=cache_dir, coverage_pct=50.0,
+        ))
+    assert "커버리지 부족" in out and "50.0%" in out
+    assert "사후작성" in out and "1/1" in out
+    assert "표본 부족" in out
+    print("✅ cmd_picks: --coverage-pct 반영 + 커버리지/사후작성/표본부족 라벨 출력 OK")
 
 
 def test_cmd_picks_reports_missing_symbol_without_crashing():
@@ -1976,7 +2033,10 @@ if __name__ == "__main__":
     test_sanity_guard_flags_high_win_rate_and_all_positive_alpha()
     test_sanity_guard_flags_annualized_over_100()
     test_sanity_guard_no_warnings_for_healthy_sample()
+    test_evaluate_pick_flags_post_hoc_summary()
+    test_quality_labels_flags_coverage_post_hoc_and_sample()
     test_cmd_picks_end_to_end_table_and_summary()
+    test_cmd_picks_prints_quality_labels_with_coverage_pct()
     test_cmd_picks_reports_missing_symbol_without_crashing()
     test_cmd_picks_group_by_conviction()
     test_cmd_picks_json_writes_report_file()

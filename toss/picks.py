@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import statistics
 from dataclasses import dataclass, field
+from datetime import date as _date
+from datetime import datetime
 from typing import Any
 
 from .summaries import Mention, Summary, actionable_mentions
@@ -26,6 +28,25 @@ DEFAULT_HORIZONS: tuple[int, ...] = (5, 20, 60, 120)
 DEFAULT_FEE_BPS = 15.0
 DEFAULT_TAX_BPS = 15.0
 DEFAULT_SLIPPAGE_BPS = 10.0
+
+# M8 라벨링 기본값(§3 규칙 3/4, §8).
+DEFAULT_POST_HOC_THRESHOLD_DAYS = 3
+DEFAULT_MIN_SAMPLE = 30
+
+
+def _is_post_hoc(summary: Summary, threshold_days: int = DEFAULT_POST_HOC_THRESHOLD_DAYS) -> bool:
+    """summary_written_at이 published_at보다 threshold_days 넘게 늦으면 True.
+
+    형식이 이상해서 판단할 수 없으면(파싱 실패) 보수적으로 False — 없는 사실을 지어내지 않는다.
+    """
+    if not summary.summary_written_at:
+        return False
+    try:
+        published_date = datetime.fromisoformat(summary.published_at).date()
+        written_date = _date.fromisoformat(summary.summary_written_at[:10])
+    except ValueError:
+        return False
+    return (written_date - published_date).days > threshold_days
 
 # market -> 벤치마크 심볼. 2026-08-30에 실제 API(`GET /api/v1/market-indicators/prices`)로
 # 확인한 결과 지수 엔드포인트가 허용하는 심볼은 KOSPI/KOSDAQ/KR 국채뿐이고 미국 지수(NASDAQ 등)는
@@ -62,6 +83,8 @@ class PickResult:
     alpha_pct: dict[int, float | None] = field(default_factory=dict)
     # 비용(수수료/세금/슬리피지) 반영 후 보유기간 수익률(M6). apply_costs() 호출 전에는 비어 있다.
     horizon_returns_pct_after_cost: dict[int, float | None] = field(default_factory=dict)
+    # M8 라벨링: summary_written_at이 published_at보다 크게 늦으면 True (사후정보 혼입 의심, §3 규칙 4).
+    post_hoc: bool = False
 
 
 @dataclass
@@ -116,6 +139,7 @@ def evaluate_pick(
         stance=mention.stance, conviction=mention.conviction,
         entry_index=idx, entry_price=entry_price, entry_timestamp=str(entry_bar["timestamp"]),
         horizon_returns_pct=horizon_returns, mfe_pct=mfe, mae_pct=mae,
+        post_hoc=_is_post_hoc(summary),
     )
 
 
@@ -308,3 +332,36 @@ def group_picks(results: list[PickResult], group: str) -> dict[str, list[PickRes
     for r in results:
         buckets.setdefault(key_fn(r), []).append(r)
     return dict(sorted(buckets.items()))
+
+
+def quality_labels(
+    results: list[PickResult],
+    coverage_pct: float | None = None,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> list[str]:
+    """§3/§8 라벨링 — 커버리지 부족 / 사후작성 / 표본 부족을 사람이 바로 알아볼 문구로 만든다.
+
+    표본 부족(sanity_guard가 지평선별로 이미 경고)과 달리, 여기 세 라벨은 리포트 맨 위에
+    한 번만 붙는 전체 데이터셋 품질 표시다.
+    """
+    labels: list[str] = []
+
+    if coverage_pct is None:
+        labels.append("ℹ️ 커버리지 미기록 — 대상 기간에 채널이 올린 영상 수 대비 요약본 비율을 확인하지 않았어요")
+    elif coverage_pct < 80:
+        labels.append(f"🚩 [커버리지 부족] {coverage_pct:.1f}% (< 80%) — 선택 편향 의심, 결과 해석에 주의하세요")
+    else:
+        labels.append(f"✅ 커버리지 {coverage_pct:.1f}%")
+
+    post_hoc_n = sum(1 for r in results if r.post_hoc)
+    if post_hoc_n:
+        labels.append(
+            f"🚩 [사후작성] 픽 {post_hoc_n}/{len(results)}건이 영상 발행 "
+            f"{DEFAULT_POST_HOC_THRESHOLD_DAYS}일 이후에 요약이 작성됐어요 — "
+            f"stance/conviction 판단에 사후 정보가 섞였을 수 있어요"
+        )
+
+    if len(results) < min_sample:
+        labels.append(f"🚩 [표본 부족] 픽 {len(results)}건 (< {min_sample}건) — 통계적 결론을 내리지 마세요")
+
+    return labels

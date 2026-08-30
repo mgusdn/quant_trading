@@ -633,6 +633,9 @@ def cmd_picks(client: TossClient, args) -> None:
 
     print(f"=== 유튜브 픽 이벤트 스터디 (요약본 {len(parsed)}개, 픽 {len(results)}건, "
           f"MISSING {len(missing)}건) ===")
+    for label in picks.quality_labels(results, coverage_pct=args.coverage_pct):
+        print(label)
+    print()
     if missing:
         by_reason: dict[str, list[str]] = {}
         for m in missing:
@@ -672,6 +675,8 @@ def cmd_picks(client: TossClient, args) -> None:
             "cost_bps": {"fee": args.fee_bps, "tax": args.tax_bps, "slippage": args.slippage_bps},
             "summary_count": len(parsed),
             "pick_count": len(results),
+            "coverage_pct": args.coverage_pct,
+            "quality_labels": picks.quality_labels(results, coverage_pct=args.coverage_pct),
             "missing": [dataclasses.asdict(m) for m in missing],
             "aggregate": {str(h): v for h, v in picks.aggregate_by_horizon(results, horizons).items()},
             "picks": [dataclasses.asdict(r) for r in results],
@@ -871,6 +876,8 @@ def main() -> int:
     p_picks.add_argument("--json", action="store_true",
                           help="reports/picks_{YYYYMMDD}.json 으로도 저장")
     p_picks.add_argument("--reports-dir", default="reports", help="--json 저장 위치 (기본 reports)")
+    p_picks.add_argument("--coverage-pct", type=float, default=None,
+                          help="대상 기간 채널 영상 수 대비 요약본 비율(%%) — 사람이 직접 확인해 입력 (기본: 미기록)")
 
     args = parser.parse_args()
     logging.basicConfig(

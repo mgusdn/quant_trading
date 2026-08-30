@@ -17,7 +17,7 @@
 - [x] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합 (KR=KOSPI, US=QQQ ETF 대용)
 - [x] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
 - [x] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
-- [ ] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
+- [x] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
 - [ ] **M9. 규칙 전략** — rules 파싱 → `backtest.py`에 `run_rule_strategy`, `--strategy rule:{id}` 연결
 - [ ] **M10. 조합 비교** — `main.py picks-strategy`: 픽 단순보유 × vote/combo × 지수 3열
 - [ ] **M11. 마무리** — README 갱신, 전체 테스트 통과, 사용자에게 로컬 실데이터 실행 요청
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M8 (2026-08-30)
+- 무엇을: `toss/picks.py`에 `_is_post_hoc()`(published_at 대비 summary_written_at이 3일 넘게 늦으면 True, PickResult.post_hoc 필드로 노출) + `quality_labels()`(커버리지/사후작성/표본부족 3라벨) 추가. `main.py picks`에 `--coverage-pct`를 새로 받아 리포트 맨 위에 라벨을 출력하고 `--json`에도 포함.
+- 왜 그렇게: 커버리지%는 채널 전체 업로드 이력을 봐야 알 수 있어 로컬 파일만으로 자동 계산이 불가능 — 그래서 CLI 파라미터로 사람이 입력하게 하고, 안 주면 "미기록"으로 정직하게 표시(0%나 100%로 임의 추정하지 않음). 사후작성은 반대로 완전히 자동 계산 가능해서 evaluate_pick 안에서 바로 계산.
+- 다음 반복이 알아야 할 것: M9(규칙 전략)부터. 지금 우리 실제 summaries/ 8개는 전부 `summary_written_at: 2026-08-30`인데 published_at은 7월이라(M0 준비 당시 기록) **전부 [사후작성] 라벨이 붙을 것** — `python main.py picks`로 실행하면 확인 가능. 이건 버그가 아니라 이번 배치가 사후에(한 달 넘게 지나서) 만들어진 데이터셋이라는 정직한 신호임.
 
 ### M7 (2026-08-30)
 - 무엇을: `main.py picks` 커맨드 추가 — `toss/picks.py`에 `aggregate_by_horizon()`/`group_picks()`를 새로 얹고, evaluate_picks→apply_costs→sanity_guard를 한 파이프라인으로 묶어 표(지평선별 표본/평균/중앙값/비용반영평균/승률) + `--group conviction|market|stance|year` 세부표 + 한국어 요약 문단 + `--json`(reports/picks_{YYYYMMDD}.json) 출력. 캐시 없는 종목은 죽지 않고 MISSING으로 보고.
