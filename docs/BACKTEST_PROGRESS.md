@@ -20,7 +20,7 @@
 - [x] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
 - [x] **M9. 규칙 전략** — rules 파싱 → `backtest.py`에 `run_rule_strategy`, `--strategy rule:{id}` 연결
 - [x] **M10. 조합 비교** — `main.py picks-strategy`: 픽 단순보유 × vote/combo × 지수 3열
-- [ ] **M11. 마무리** — README 갱신, 전체 테스트 통과, 사용자에게 로컬 실데이터 실행 요청
+- [x] **M11. 마무리** — README 갱신, 전체 테스트 통과, 사용자에게 로컬 실데이터 실행 요청
 
 > M4까지만 끝나도 의미 있는 결과가 나온다. M8까지가 "믿을 수 있는 리포트"의 최소선.
 
@@ -29,6 +29,13 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M11 (2026-08-30) — 체크리스트 전부 [x], 마무리
+- 무엇을: README.md에 "6단계: 유튜브 요약본 기반 백테스트" 절 추가(실행 순서 5단계, 알려진 한계 요약) + 구조 트리에 새 파일들(summaries.py/cache.py/tradingdays.py/picks.py, docs/, summaries/, data/cache/) 반영 + 사용법 예시 블록에 fetch/picks/picks-strategy/rule: 명령 추가. `python test_mock.py` 전체 통과 재확인.
+- 왜 그렇게: 스펙 §11이 요구한 3가지(README 갱신/전체테스트/사용자에게 로컬 실행 요청)를 그대로 수행. 특히 README에 "지금 캐시는 60개짜리 개발용이니 --refresh -n 400으로 다시 받으라"는 경고를 명시해, 다음에 이 프로젝트를 보는 사람(사람이든 AI든)이 M10의 "전부 데이터부족" 결과를 착각하지 않게 함.
+- **사용자에게 요청**: 이 백테스트 결과를 실제로 신뢰하려면 로컬에서 직접 아래를 실행해야 합니다 — ① `python main.py fetch --from-summaries --refresh -n 400` (지금 캐시는 60개뿐이라 picks-strategy가 전부 데이터부족으로 나옴), ② `python main.py picks --coverage-pct 100`(2026-07-13~07-28 기간 커버리지는 이전 세션에서 이미 8/8=100%로 확인됨), ③ 결론을 내리기엔 표본(11건)이 스펙 최소치(30건)에 못 미치므로, 신뢰할 만한 결과를 원하면 같은 채널의 다른 기간 영상을 요약본으로 추가해 표본을 늘려야 합니다.
+
+체크리스트 M1~M11 전부 [x] — **LOOP DONE**
 
 ### M10 (2026-08-30)
 - 무엇을: `toss/picks.py`에 `compare_strategy_to_hold()` 추가(픽 진입 인덱스부터 캔들을 잘라 단순보유/전략(vote·combo)/지수보유 3가지를 `run_buy_and_hold`·`STRATEGY_RUNNERS`로 각각 돌리고 MDD 개선 여부 판정) + `main.py picks-strategy --strategy vote|combo` CLI. 전략이 최소 캔들 수를 못 채우면(ValueError) 그 종목만 "데이터 부족"으로 건너뛰고 리포트는 계속됨.
