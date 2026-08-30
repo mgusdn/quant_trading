@@ -15,7 +15,7 @@
       · ★ 미래참조 테스트가 이번 작업 전체에서 제일 중요
 - [x] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
 - [x] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합 (KR=KOSPI, US=QQQ ETF 대용)
-- [ ] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
+- [x] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
 - [ ] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
 - [ ] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
 - [ ] **M9. 규칙 전략** — rules 파싱 → `backtest.py`에 `run_rule_strategy`, `--strategy rule:{id}` 연결
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M6 (2026-08-30)
+- 무엇을: `toss/picks.py`에 `apply_costs()`(매수 fee+slippage / 매도 fee+tax+slippage 반영한 `horizon_returns_pct_after_cost`)와 `sanity_guard()`(표본<30, 연환산>100%, 승률>90%, alpha 전부(+) 4가지 경고) 추가. 기본값은 스펙 §3 그대로 `DEFAULT_FEE_BPS=15, DEFAULT_TAX_BPS=15, DEFAULT_SLIPPAGE_BPS=10`.
+- 왜 그렇게: `apply_costs`는 캔들을 다시 안 읽고 이미 계산된 `entry_price`+`horizon_returns_pct`에서 청산가를 역산해 순수 함수로 구현 — evaluate_pick과 결합도를 낮춤. 실제 국내 매도세·토스 수수료 정확한 값은 여전히 미확인이라(BLOCKED 유지) 자리표시자 기본값만 사용, 하드코딩하지 않고 파라미터로 열어둠.
+- 다음 반복이 알아야 할 것: M7(리포트)부터. 방금 실제 데이터로 픽 11건을 직접 실행해봤는데(사용자 질문에 답하며) `apply_costs`/`sanity_guard`는 아직 그 임시 스크립트에 연결 안 함 — M7의 `main.py picks` 커맨드에서 이 두 함수와 attach_benchmark를 한 파이프라인으로 묶고, sanity_guard 경고를 리포트 상단에 출력할 것. 지금 표본(11건)은 이미 sanity_guard가 "표본 부족" 경고를 낼 것으로 예상됨(테스트로 검증됨).
 
 ### M5 (2026-08-30)
 - 무엇을: `toss/picks.py`에 `attach_benchmark()` + `evaluate_picks(..., index_candles_by_market=...)` 추가. `market.py`의 지수 캔들 수집(`get_index_candles`/`get_all_index_candles`)은 이전 세션(ensemble-strategy 작업)에서 이미 구현돼 있어 재사용만 함. KR 픽은 KOSPI 대비 alpha를 계산하고, US 픽은 아래 BLOCKED 사유로 `benchmark_symbol=None` + 전부 None.

@@ -4,8 +4,8 @@
 `tradingdays.find_entry_index()`로 찾은 진입가 대비 +5/+20/+60/+120 거래일 보유기간
 수익률과, 보유 중 최대 상승폭(MFE)/최대 하락폭(MAE)을 계산한다.
 
-지수 대비 초과수익(alpha, M5)과 수수료/세금/슬리피지(cost, M6)는 여기서 다루지 않는다 —
-이 모듈은 원시(raw) 보유기간 수익률만 계산하는 기반 계층이다.
+지수 대비 초과수익(alpha, M5)은 `attach_benchmark()`가, 수수료/세금/슬리피지 반영
+수익률(M6)은 `apply_costs()`가 원시(raw) 보유기간 수익률 위에 덧붙인다.
 
 캔들이 아예 없거나(상폐·데이터 결손) published_at 이후 진입할 캔들이 없는 종목은
 조용히 빼지 않고 MissingPick으로 분류한다 (§3 규칙 5, 생존편향 방지).
@@ -19,6 +19,12 @@ from .summaries import Mention, Summary, actionable_mentions
 from .tradingdays import find_entry_index
 
 DEFAULT_HORIZONS: tuple[int, ...] = (5, 20, 60, 120)
+
+# 비용 모델 기본값(§3). 국내 매도 거래세·토스 실제 수수료율은 아직 확인 전이라(BLOCKED 참고)
+# 스펙이 제시한 자리표시자 기본값을 그대로 쓴다 — 실제값 확인 전까지 하드코딩 금지.
+DEFAULT_FEE_BPS = 15.0
+DEFAULT_TAX_BPS = 15.0
+DEFAULT_SLIPPAGE_BPS = 10.0
 
 # market -> 벤치마크 심볼. 2026-08-30에 실제 API(`GET /api/v1/market-indicators/prices`)로
 # 확인한 결과 지수 엔드포인트가 허용하는 심볼은 KOSPI/KOSDAQ/KR 국채뿐이고 미국 지수(NASDAQ 등)는
@@ -53,6 +59,8 @@ class PickResult:
     benchmark_symbol: str | None = None
     benchmark_returns_pct: dict[int, float | None] = field(default_factory=dict)
     alpha_pct: dict[int, float | None] = field(default_factory=dict)
+    # 비용(수수료/세금/슬리피지) 반영 후 보유기간 수익률(M6). apply_costs() 호출 전에는 비어 있다.
+    horizon_returns_pct_after_cost: dict[int, float | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -188,3 +196,71 @@ def evaluate_picks(
                                   horizons=horizons)
             results.append(outcome)
     return results, missing
+
+
+def apply_costs(
+    pick: PickResult,
+    fee_bps: float = DEFAULT_FEE_BPS,
+    tax_bps: float = DEFAULT_TAX_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+) -> PickResult:
+    """왕복 비용(매수 fee+slippage, 매도 fee+tax+slippage)을 반영한 보유기간 수익률을 계산한다.
+
+    이미 계산된 `horizon_returns_pct`와 `entry_price`로부터 청산가를 역산해 쓰므로
+    캔들을 다시 조회할 필요가 없다. 데이터 부족으로 원래 None인 지평선은 그대로 None.
+    """
+    buy_rate = (fee_bps + slippage_bps) / 10000
+    sell_rate = (fee_bps + tax_bps + slippage_bps) / 10000
+    effective_entry = pick.entry_price * (1 + buy_rate)
+
+    after_cost: dict[int, float | None] = {}
+    for h in horizons:
+        raw = pick.horizon_returns_pct.get(h)
+        if raw is None:
+            after_cost[h] = None
+            continue
+        exit_close = pick.entry_price * (1 + raw / 100)
+        effective_exit = exit_close * (1 - sell_rate)
+        after_cost[h] = (effective_exit / effective_entry - 1) * 100
+
+    pick.horizon_returns_pct_after_cost = after_cost
+    return pick
+
+
+def sanity_guard(results: list[PickResult], horizon: int) -> list[str]:
+    """스펙 §3 '결과 의심 규칙(sanity guard)'을 특정 지평선(거래일) 기준으로 점검한다.
+
+    - 표본 수 < 30건 → 표본 부족 경고
+    - 평균 수익률의 연환산이 100% 초과 → 비현실적/미래참조 의심
+    - 승률(초과수익 > 0 비율) > 90% → 미래참조 의심
+    - 초과수익이 표본 전체에서 전부 (+) → 미래참조 의심
+
+    벤치마크(alpha)가 아직 없는 픽(=index_candles_by_market 없이 계산한 경우)은
+    승률/초과수익 검사에서 자연히 제외된다(alpha_pct가 비어 있으므로).
+    """
+    warnings: list[str] = []
+    sample = [r for r in results if r.horizon_returns_pct.get(horizon) is not None]
+    n = len(sample)
+    if n < 30:
+        warnings.append(f"⚠️ 표본 부족: +{horizon}거래일 기준 유효 픽 {n}건 (최소 30건) — 결론 내리지 말 것")
+    if n == 0:
+        return warnings
+
+    avg_return = sum(r.horizon_returns_pct[horizon] for r in sample) / n
+    annualized = ((1 + avg_return / 100) ** (252 / horizon) - 1) * 100
+    if annualized > 100:
+        warnings.append(
+            f"⚠️ 연환산 수익률 {annualized:.1f}% (+{horizon}거래일 평균 {avg_return:+.2f}%) "
+            f"> 100% — 비현실적일 수 있음, 미래참조/과최적화 의심"
+        )
+
+    alphas = [r.alpha_pct.get(horizon) for r in sample if r.alpha_pct.get(horizon) is not None]
+    if alphas:
+        win_rate = sum(1 for a in alphas if a > 0) / len(alphas) * 100
+        if win_rate > 90:
+            warnings.append(f"⚠️ 승률 {win_rate:.1f}% (n={len(alphas)}) > 90% — 미래참조 의심")
+        if all(a > 0 for a in alphas):
+            warnings.append(f"⚠️ 지수 대비 초과수익이 표본 {len(alphas)}건 전부 (+) — 미래참조 의심")
+
+    return warnings

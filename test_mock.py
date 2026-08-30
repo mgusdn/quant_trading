@@ -1684,6 +1684,85 @@ def test_evaluate_picks_without_index_param_stays_backward_compatible():
     print("✅ evaluate_picks: index_candles_by_market 생략 시 M4 때와 동일(하위호환) OK")
 
 
+def test_apply_costs_zero_cost_matches_raw_return():
+    stock_bars = _daily_series("2026-01-05", n=25)
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])
+    mention = summaries.Mention(symbol="TEST", name="테스트", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    pick = picks.evaluate_pick(summary, mention, stock_bars)
+    picks.apply_costs(pick, fee_bps=0, tax_bps=0, slippage_bps=0)
+    assert pick.horizon_returns_pct_after_cost[5] == pick.horizon_returns_pct[5]
+    assert pick.horizon_returns_pct_after_cost[60] is None
+    print("✅ apply_costs: 비용 0이면 원시 수익률과 동일 + 데이터부족 지평선은 None 유지 OK")
+
+
+def test_apply_costs_matches_manual_round_trip_formula():
+    stock_bars = _daily_series("2026-01-05", n=25)
+    summary = _make_summary("2026-01-04T20:00:00+09:00", [])
+    mention = summaries.Mention(symbol="TEST", name="테스트", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    pick = picks.evaluate_pick(summary, mention, stock_bars)
+    fee_bps, tax_bps, slippage_bps = picks.DEFAULT_FEE_BPS, picks.DEFAULT_TAX_BPS, picks.DEFAULT_SLIPPAGE_BPS
+    picks.apply_costs(pick, fee_bps=fee_bps, tax_bps=tax_bps, slippage_bps=slippage_bps)
+
+    entry_price = pick.entry_price
+    for h in (5, 20):
+        raw = pick.horizon_returns_pct[h]
+        exit_close = entry_price * (1 + raw / 100)
+        expected_entry = entry_price * (1 + (fee_bps + slippage_bps) / 10000)
+        expected_exit = exit_close * (1 - (fee_bps + tax_bps + slippage_bps) / 10000)
+        expected = (expected_exit / expected_entry - 1) * 100
+        assert round(pick.horizon_returns_pct_after_cost[h], 8) == round(expected, 8)
+        assert pick.horizon_returns_pct_after_cost[h] < raw, "왕복 비용 반영 후에는 항상 원시 수익률보다 낮아야 해요"
+    print("✅ apply_costs: 매수(fee+slippage)/매도(fee+tax+slippage) 공식과 일치 + 항상 원시보다 낮음 OK")
+
+
+def _make_pick_result(return_pct: float | None, alpha_val: float | None, horizon: int = 5) -> "picks.PickResult":
+    return picks.PickResult(
+        video_id="v", published_at="2026-01-01T00:00:00+09:00", symbol="X", market="KR",
+        stance="BULLISH", conviction="HIGH", entry_index=0, entry_price=100.0,
+        entry_timestamp="2026-01-02T09:00:00+09:00",
+        horizon_returns_pct={horizon: return_pct}, mfe_pct={horizon: None}, mae_pct={horizon: None},
+        benchmark_symbol="KOSPI",
+        benchmark_returns_pct={horizon: 0.0 if alpha_val is not None else None},
+        alpha_pct={horizon: alpha_val},
+    )
+
+
+def test_sanity_guard_flags_small_sample():
+    sample = [_make_pick_result(1.0, 0.5) for _ in range(5)]
+    warnings = picks.sanity_guard(sample, horizon=5)
+    assert any("표본 부족" in w and "5건" in w for w in warnings)
+    print("✅ sanity_guard: 표본 30건 미만이면 표본 부족 경고 OK")
+
+
+def test_sanity_guard_flags_high_win_rate_and_all_positive_alpha():
+    sample = [_make_pick_result(1.0, 2.0) for _ in range(30)]  # alpha 전부 +2.0
+    warnings = picks.sanity_guard(sample, horizon=5)
+    assert not any("표본 부족" in w for w in warnings)
+    assert any("승률" in w and "90" in w for w in warnings)
+    assert any("전부 (+)" in w for w in warnings)
+    print("✅ sanity_guard: 승률>90% + 초과수익 전부(+) 미래참조 의심 경고 OK")
+
+
+def test_sanity_guard_flags_annualized_over_100():
+    # +5거래일에 +10%면 연환산이 천문학적으로 커진다. alpha는 None으로 둬서 이 검사만 격리.
+    sample = [_make_pick_result(10.0, None) for _ in range(30)]
+    warnings = picks.sanity_guard(sample, horizon=5)
+    assert any("연환산" in w and "100%" in w for w in warnings)
+    assert not any("승률" in w or "전부 (+)" in w for w in warnings), "alpha가 없으면 승률 검사는 건너뛰어야 해요"
+    print("✅ sanity_guard: 연환산 수익률 100% 초과 경고 + alpha 없으면 승률검사 스킵 OK")
+
+
+def test_sanity_guard_no_warnings_for_healthy_sample():
+    # 30건, +20거래일 평균 +1%(연환산 약 13%), alpha는 절반 +/- 로 승률 50% → 아무 경고도 없어야 함
+    sample = ([_make_pick_result(1.0, 1.0, horizon=20) for _ in range(15)]
+              + [_make_pick_result(1.0, -1.0, horizon=20) for _ in range(15)])
+    warnings = picks.sanity_guard(sample, horizon=20)
+    assert warnings == [], f"건강한 표본인데 경고가 떴어요: {warnings}"
+    print("✅ sanity_guard: 정상 범위 표본은 경고 없음 OK")
+
+
 def test_evaluate_picks_skips_mention_only_and_collects_missing():
     bars = _daily_series("2026-01-05", n=25)
     good_mention = summaries.Mention(symbol="GOOD", name="굿", market="KR",
@@ -1792,4 +1871,10 @@ if __name__ == "__main__":
     test_attach_benchmark_none_when_index_data_missing()
     test_evaluate_picks_with_index_benchmark_end_to_end()
     test_evaluate_picks_without_index_param_stays_backward_compatible()
+    test_apply_costs_zero_cost_matches_raw_return()
+    test_apply_costs_matches_manual_round_trip_formula()
+    test_sanity_guard_flags_small_sample()
+    test_sanity_guard_flags_high_win_rate_and_all_positive_alpha()
+    test_sanity_guard_flags_annualized_over_100()
+    test_sanity_guard_no_warnings_for_healthy_sample()
     print("\n모든 mock 테스트 통과 🎉")
