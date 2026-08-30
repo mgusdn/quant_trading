@@ -18,6 +18,7 @@ from datetime import date as _date
 from datetime import datetime
 from typing import Any
 
+from . import backtest
 from .summaries import Mention, Summary, actionable_mentions
 from .tradingdays import find_entry_index
 
@@ -365,3 +366,51 @@ def quality_labels(
         labels.append(f"🚩 [표본 부족] 픽 {len(results)}건 (< {min_sample}건) — 통계적 결론을 내리지 마세요")
 
     return labels
+
+
+def compare_strategy_to_hold(
+    pick: PickResult,
+    candles: list[dict[str, Any]],
+    index_candles: list[dict[str, Any]] | None,
+    strategy: str,
+    **strategy_kwargs: Any,
+) -> dict[str, Any]:
+    """§5 "픽 + 타이밍 전략 조합" — 픽 진입 시점부터 단순보유 vs 전략(vote/combo 등) 적용 vs
+    지수보유 3열을 비교한다. 판정 기준은 스펙 그대로 수익률이 아니라 MDD 감소 여부다.
+
+    전략이 요구하는 워밍업 기간(예: combo 기본 200일선)을 캔들이 못 채우면 해당 항목만
+    None으로 두고(에러로 리포트 전체를 죽이지 않음), `mdd_improved`도 None(판단 불가)이 된다.
+    """
+    runner = backtest.STRATEGY_RUNNERS.get(strategy)
+    if runner is None:
+        raise ValueError(f"지원하지 않는 전략이에요: {strategy!r} (선택지: {sorted(backtest.STRATEGY_RUNNERS)})")
+
+    ordered = sorted(candles, key=lambda c: str(c.get("timestamp", "")))
+    sliced = ordered[pick.entry_index:]
+
+    def _safe_run(fn: Any) -> Any:
+        try:
+            return fn()
+        except ValueError:
+            return None
+
+    hold = _safe_run(lambda: backtest.run_buy_and_hold(pick.symbol, sliced))
+    strat = _safe_run(lambda: runner(pick.symbol, sliced, **strategy_kwargs))
+
+    index_hold = None
+    if index_candles:
+        idx_ordered = sorted(index_candles, key=lambda c: str(c.get("timestamp", "")))
+        idx_entry = next(
+            (i for i, c in enumerate(idx_ordered) if str(c.get("timestamp", "")) >= pick.entry_timestamp),
+            None,
+        )
+        if idx_entry is not None:
+            index_hold = _safe_run(
+                lambda: backtest.run_buy_and_hold(pick.benchmark_symbol or "INDEX", idx_ordered[idx_entry:])
+            )
+
+    mdd_improved = None
+    if hold is not None and strat is not None:
+        mdd_improved = strat.max_drawdown_pct < hold.max_drawdown_pct
+
+    return {"hold": hold, "strategy": strat, "index_hold": index_hold, "mdd_improved": mdd_improved}

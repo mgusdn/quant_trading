@@ -21,8 +21,8 @@ from toss.config import Credentials
 from toss.ws import TossStream
 from offline_evaluation import build_cases, evaluate
 from main import (
-    cmd_backtest, cmd_cancel, cmd_compare, cmd_fetch, cmd_optimize, cmd_picks, cmd_signal,
-    cmd_stresstest, cmd_trade, cmd_validate,
+    cmd_backtest, cmd_cancel, cmd_compare, cmd_fetch, cmd_optimize, cmd_picks,
+    cmd_picks_strategy, cmd_signal, cmd_stresstest, cmd_trade, cmd_validate,
 )
 
 
@@ -2021,6 +2021,62 @@ def test_cmd_picks_json_writes_report_file():
     print("✅ cmd_picks --json: reports/picks_{날짜}.json 저장 OK")
 
 
+def test_compare_strategy_to_hold_computes_mdd_comparison():
+    bars = _noisy_bars(n=60, seed=3)
+    index_bars = _noisy_bars(n=60, seed=9)
+    summary = _make_summary("2025-12-31T00:00:00+09:00", [])
+    mention = summaries.Mention(symbol="TEST", name="테스트", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    pick = picks.evaluate_pick(summary, mention, bars)
+    picks.attach_benchmark(pick, index_bars)
+
+    cmp = picks.compare_strategy_to_hold(pick, bars, index_bars, "vote")
+    assert cmp["hold"] is not None and cmp["strategy"] is not None and cmp["index_hold"] is not None
+    assert cmp["mdd_improved"] in (True, False)
+    print("✅ compare_strategy_to_hold: 단순보유/vote전략/지수보유 3열 + MDD비교 플래그 OK")
+
+
+def test_compare_strategy_to_hold_none_when_insufficient_data():
+    bars = _noisy_bars(n=60, seed=3)  # combo 기본 ma_filter=200 이라 60개론 부족
+    summary = _make_summary("2025-12-31T00:00:00+09:00", [])
+    mention = summaries.Mention(symbol="TEST", name="테스트", market="KR",
+                                 stance="BULLISH", conviction="HIGH", quote="q")
+    pick = picks.evaluate_pick(summary, mention, bars)
+    cmp = picks.compare_strategy_to_hold(pick, bars, None, "combo")
+    assert cmp["strategy"] is None
+    assert cmp["mdd_improved"] is None
+    print("✅ compare_strategy_to_hold: 전략 최소 캔들 수 미달이면 None(데이터부족) 처리 OK")
+
+
+def test_cmd_picks_strategy_prints_comparison_table():
+    bars = _noisy_bars(n=60, seed=3)
+    index_bars = _noisy_bars(n=60, seed=9)
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        _write_summary_file(Path(summaries_dir), "s.md", "v1", "2025-12-31T00:00:00+09:00",
+                             "005930", "KR", "BULLISH", "HIGH")
+        cache.save_candles("005930", "1d", bars, cache_dir=cache_dir)
+        cache.save_candles("KOSPI", "1d", index_bars, cache_dir=cache_dir)
+        out = _capture_stdout(cmd_picks_strategy, make_client(), SimpleNamespace(
+            strategy="vote", summaries_dir=summaries_dir, cache_dir=cache_dir,
+        ))
+    assert "005930" in out
+    assert "MDD 개선" in out
+    print("✅ cmd_picks_strategy: 단순보유 vs vote전략 vs 지수보유 비교표 출력 OK")
+
+
+def test_cmd_picks_strategy_reports_insufficient_data_for_combo():
+    bars = _noisy_bars(n=60, seed=3)
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        _write_summary_file(Path(summaries_dir), "s.md", "v1", "2025-12-31T00:00:00+09:00",
+                             "005930", "KR", "BULLISH", "HIGH")
+        cache.save_candles("005930", "1d", bars, cache_dir=cache_dir)
+        out = _capture_stdout(cmd_picks_strategy, make_client(), SimpleNamespace(
+            strategy="combo", summaries_dir=summaries_dir, cache_dir=cache_dir,
+        ))
+    assert "데이터 부족" in out
+    print("✅ cmd_picks_strategy: combo처럼 캔들이 부족한 전략은 죽지 않고 데이터부족 보고 OK")
+
+
 def test_cmd_fetch_without_flag_errors_gracefully():
     c = make_client()
     buf = io.StringIO()
@@ -2102,6 +2158,10 @@ if __name__ == "__main__":
     test_cache_load_refresh_forces_refetch()
     test_fetch_symbols_skips_cached_and_sleeps_between_network_calls()
     test_cmd_fetch_from_summaries_collects_all_mentioned_symbols()
+    test_compare_strategy_to_hold_computes_mdd_comparison()
+    test_compare_strategy_to_hold_none_when_insufficient_data()
+    test_cmd_picks_strategy_prints_comparison_table()
+    test_cmd_picks_strategy_reports_insufficient_data_for_combo()
     test_cmd_fetch_without_flag_errors_gracefully()
     test_entry_next_trading_day()
     test_entry_skips_holiday()

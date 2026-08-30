@@ -44,6 +44,7 @@
     python main.py picks --horizon 20,60,120 --group conviction
     python main.py picks --json                   # reports/picks_{YYYYMMDD}.json 저장
     python main.py backtest 005930 --strategy rule:rsi2-200ma   # 영상 매매 규칙 단독 백테스트
+    python main.py picks-strategy --strategy vote   # 픽 단순보유 vs vote전략 vs 지수보유 (MDD 비교)
 """
 from __future__ import annotations
 
@@ -716,6 +717,58 @@ def cmd_picks(client: TossClient, args) -> None:
         print(f"\n💾 저장: {out_path}")
 
 
+def cmd_picks_strategy(client: TossClient, args) -> None:
+    parsed = summaries.load_summaries(args.summaries_dir)
+    if not parsed:
+        print(f"{args.summaries_dir}/ 에 유효한 요약본이 없어요.")
+        return
+
+    mention_symbols = sorted({m.symbol for s in parsed for m in s.mentions})
+    candles_by_symbol = {sym: _load_cached_or_empty(sym, args.cache_dir) for sym in mention_symbols}
+    index_candles_by_market = {
+        market_code: _load_cached_or_empty(symbol, args.cache_dir)
+        for market_code, symbol in picks.BENCHMARK_SYMBOL_BY_MARKET.items()
+    }
+
+    results, missing = picks.evaluate_picks(
+        parsed, candles_by_symbol, index_candles_by_market=index_candles_by_market,
+    )
+    label = backtest.STRATEGY_LABELS.get(args.strategy, args.strategy)
+    print(f"=== 픽 종목 타이밍전략 비교: 단순보유 vs {label} vs 지수보유 (판정 기준: MDD 감소) ===")
+    print(f"{'종목':8s} {'단순%':>8s} {'단순MDD':>9s} {'전략%':>8s} {'전략MDD':>9s} "
+          f"{'지수%':>8s} {'MDD개선':>8s}")
+    print("-" * 66)
+
+    def f(v: float | None) -> str:
+        return f"{v:+.1f}%" if v is not None else "-"
+
+    evaluated = 0
+    improved = 0
+    for r in results:
+        cmp = picks.compare_strategy_to_hold(
+            r, candles_by_symbol.get(r.symbol, []), index_candles_by_market.get(r.market), args.strategy,
+        )
+        hold, strat, idx = cmp["hold"], cmp["strategy"], cmp["index_hold"]
+        if hold is None or strat is None:
+            print(f"{r.symbol:8s}  데이터 부족 ('{args.strategy}' 전략의 최소 캔들 수 미달)")
+            continue
+        evaluated += 1
+        if cmp["mdd_improved"]:
+            improved += 1
+        print(f"{r.symbol:8s} {f(hold.total_return_pct):>8s} {f(hold.max_drawdown_pct):>9s} "
+              f"{f(strat.total_return_pct):>8s} {f(strat.max_drawdown_pct):>9s} "
+              f"{f(idx.total_return_pct) if idx else '-':>8s} "
+              f"{'YES' if cmp['mdd_improved'] else 'no':>8s}")
+
+    print()
+    if evaluated:
+        print(f"MDD 개선 종목: {improved}/{evaluated}건 ({improved / evaluated * 100:.0f}%) "
+              "— 판정 기준은 수익률이 아니라 MDD 감소입니다.")
+    else:
+        print(f"'{args.strategy}' 전략을 적용할 만큼 캔들이 쌓인 종목이 없어요 "
+              "(최소 캔들 수 미달 — data/cache를 --refresh 로 더 오래 수집해보세요).")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="토스증권 Open API 시세 조회")
     parser.add_argument("-v", "--verbose", action="store_true", help="디버그 로그")
@@ -912,6 +965,13 @@ def main() -> int:
     p_picks.add_argument("--coverage-pct", type=float, default=None,
                           help="대상 기간 채널 영상 수 대비 요약본 비율(%%) — 사람이 직접 확인해 입력 (기본: 미기록)")
 
+    p_ps = sub.add_parser("picks-strategy",
+                           help="픽 종목에 타이밍 전략(vote/combo) 적용 시 MDD 개선 여부 비교")
+    p_ps.add_argument("--strategy", default="vote", choices=["vote", "combo"],
+                       help="적용할 타이밍 전략 (기본 vote)")
+    p_ps.add_argument("--summaries-dir", default="summaries", help="요약본 디렉터리 (기본 summaries)")
+    p_ps.add_argument("--cache-dir", default="data/cache", help="캔들 캐시 디렉터리 (기본 data/cache)")
+
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -928,6 +988,7 @@ def main() -> int:
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
             "watch": cmd_watch, "fetch": cmd_fetch, "picks": cmd_picks,
+            "picks-strategy": cmd_picks_strategy,
         }[args.command](client, args)
         return 0
     except Exception as e:  # noqa: BLE001
