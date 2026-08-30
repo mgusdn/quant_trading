@@ -10,7 +10,7 @@ import math
 import os
 import random
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1511,6 +1511,99 @@ def test_fetch_symbols_skips_cached_and_sleeps_between_network_calls():
     print("✅ cache.fetch_symbols: 캐시된 종목 스킵 + 네트워크 호출 사이만 sleep OK")
 
 
+def _fake_stock(symbol: str, name: str) -> dict:
+    return {"symbol": symbol, "name": name, "securityType": "STOCK",
+            "isCommonShare": True, "isinCode": f"ISIN-{symbol}"}
+
+
+def test_get_all_stocks_calls_correct_endpoint_and_validates_market():
+    c = make_client()
+    with mock.patch.object(c, "get", return_value={"result": [_fake_stock("005930", "삼성전자")]}) as fake_get:
+        rows = market.get_all_stocks(c, "KOSPI")
+    fake_get.assert_called_once_with(
+        "/api/v1/stocks/all",
+        params={"market": "KOSPI", "securityType": "STOCK", "commonShare": "true"})
+    assert rows[0]["name"] == "삼성전자"
+    try:
+        market.get_all_stocks(c, "MARS")
+        raise AssertionError("잘못된 market 인데 예외가 안 났어요")
+    except ValueError:
+        pass
+    print("✅ market.get_all_stocks: 엔드포인트 파라미터 + market 검증 OK")
+
+
+def test_cache_load_all_stocks_aggregates_markets_and_tags_market_field():
+    c = make_client()
+    per_market = {
+        "KOSPI": [_fake_stock("005930", "삼성전자")],
+        "KOSDAQ": [_fake_stock("035720", "카카오")],
+        "NYSE": [],
+        "NASDAQ": [_fake_stock("AAPL", "Apple")],
+        "AMEX": [],
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with mock.patch("toss.cache.market.get_all_stocks",
+                         side_effect=lambda client, mkt: per_market[mkt]) as fake, \
+             mock.patch("toss.cache.time.sleep"):
+            stocks = cache.load_all_stocks(c, cache_dir=tmpdir)
+        assert fake.call_count == 5
+        by_symbol = {s["symbol"]: s for s in stocks}
+        assert by_symbol["005930"]["market"] == "KOSPI"
+        assert by_symbol["AAPL"]["market"] == "NASDAQ"
+        # 캐시 저장 후 재호출 시 네트워크 없이 재사용
+        with mock.patch("toss.cache.market.get_all_stocks",
+                         side_effect=AssertionError("캐시가 있는데 또 호출했어요")):
+            cached = cache.load_all_stocks(c, cache_dir=tmpdir)
+        assert len(cached) == len(stocks)
+    print("✅ cache.load_all_stocks: 마켓별 수집·market 태깅 + 캐시 재사용 OK")
+
+
+def test_cache_load_all_stocks_refreshes_after_max_age():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache.save_all_stocks([_fake_stock("005930", "삼성전자")], cache_dir=tmpdir)
+        path = Path(tmpdir) / "stocks_all.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["fetched_at"] = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+        c = make_client()
+        with mock.patch("toss.cache.market.get_all_stocks",
+                         return_value=[_fake_stock("035720", "카카오")]) as fake, \
+             mock.patch("toss.cache.time.sleep"):
+            stocks = cache.load_all_stocks(c, markets=("KOSPI",), max_age_hours=24, cache_dir=tmpdir)
+        assert fake.call_count == 1
+        assert stocks[0]["symbol"] == "035720"
+    print("✅ cache.load_all_stocks: max_age_hours 지나면 재수집 OK")
+
+
+def test_cache_search_stocks_ranks_symbol_then_name_then_contains():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        stocks = [
+            {**_fake_stock("005930", "삼성전자"), "market": "KOSPI"},
+            {**_fake_stock("000660", "SK하이닉스"), "market": "KOSPI"},
+            {**_fake_stock("005935", "삼성전자우"), "market": "KOSPI"},
+        ]
+        cache.save_all_stocks(stocks, cache_dir=tmpdir)
+        results = cache.search_stocks(None, "삼성전자", cache_dir=tmpdir)
+    assert [r["symbol"] for r in results] == ["005930", "005935"]
+    print("✅ cache.search_stocks: 이름 시작일치 우선 정렬 OK")
+
+
+def test_cache_search_stocks_matches_symbol_case_insensitively():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache.save_all_stocks(
+            [{**_fake_stock("AAPL", "Apple Inc."), "market": "NASDAQ"}], cache_dir=tmpdir)
+        results = cache.search_stocks(None, "aapl", cache_dir=tmpdir)
+    assert results[0]["symbol"] == "AAPL"
+    print("✅ cache.search_stocks: 심볼 대소문자 무시 매칭 OK")
+
+
+def test_cache_search_stocks_blank_query_returns_empty_without_loading():
+    results = cache.search_stocks(None, "   ", cache_dir="/nonexistent/should/not/be/read")
+    assert results == []
+    print("✅ cache.search_stocks: 빈 검색어는 캐시 조회 없이 빈 리스트 OK")
+
+
 def test_cmd_fetch_from_summaries_collects_all_mentioned_symbols():
     good = """---
 video_id: v1
@@ -2180,6 +2273,12 @@ if __name__ == "__main__":
     test_cache_load_raises_on_insufficient_candles()
     test_cache_load_refresh_forces_refetch()
     test_fetch_symbols_skips_cached_and_sleeps_between_network_calls()
+    test_get_all_stocks_calls_correct_endpoint_and_validates_market()
+    test_cache_load_all_stocks_aggregates_markets_and_tags_market_field()
+    test_cache_load_all_stocks_refreshes_after_max_age()
+    test_cache_search_stocks_ranks_symbol_then_name_then_contains()
+    test_cache_search_stocks_matches_symbol_case_insensitively()
+    test_cache_search_stocks_blank_query_returns_empty_without_loading()
     test_cmd_fetch_from_summaries_collects_all_mentioned_symbols()
     test_compare_strategy_to_hold_computes_mdd_comparison()
     test_compare_strategy_to_hold_none_when_insufficient_data()

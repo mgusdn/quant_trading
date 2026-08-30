@@ -35,11 +35,19 @@ export interface BacktestResult {
   correlations: Record<string, number> | null
 }
 
+export interface RegimeCoverage {
+  index: string
+  total_days: number
+  covered_days: number
+  coverage_pct: number
+}
+
 export interface BacktestResponse {
   result: BacktestResult
   candle_count: number
   requested_count: number
   benchmark?: BacktestResult
+  regime_coverage?: RegimeCoverage
 }
 
 export interface CompareResponse {
@@ -167,4 +175,26 @@ export interface AccountItem {
   accountNo: string
   accountSeq: number
   accountType: string
+}
+
+export interface StockSearchItem {
+  symbol: string
+  name: string
+  market: string
+}
+
+export interface StockSearchResponse {
+  query: string
+  results: StockSearchItem[]
+}
+
+export interface WatchlistItem {
+  symbol: string
+  name: string
+  market: string
+  added_at: string
+}
+
+export interface WatchlistResponse {
+  items: WatchlistItem[]
 }

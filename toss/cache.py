@@ -114,3 +114,102 @@ def fetch_symbols(
         result[symbol] = len(candles)
         fetched_any = True
     return result
+
+
+# ── 종목 전체 목록 캐시 (종목명 검색용) ──────────────────────────────────
+
+STOCKS_ALL_MARKETS = ("KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX")
+_STOCKS_ALL_FILENAME = "stocks_all.json"
+
+
+def _stocks_all_path(cache_dir: Path | str) -> Path:
+    return Path(cache_dir) / _STOCKS_ALL_FILENAME
+
+
+def save_all_stocks(
+    stocks: list[dict[str, Any]],
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+) -> Path:
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = _stocks_all_path(cache_dir)
+    payload = {
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "stocks": stocks,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def load_all_stocks(
+    client: TossClient | None,
+    markets: tuple[str, ...] = STOCKS_ALL_MARKETS,
+    max_age_hours: float = 24.0,
+    refresh: bool = False,
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    sleep_seconds: float = 0.1,
+) -> list[dict[str, Any]]:
+    """마켓별 전체 종목 목록(이름 검색용)을 캐시에서 읽는다.
+
+    캐시가 없거나 max_age_hours 보다 오래됐을 때만 market.get_all_stocks() 로
+    새로 수집한다(토스 권장: 하루 배치로 갱신되는 저변동 데이터라 자주 부를 필요 없음).
+    각 종목 항목에 어느 market 에서 왔는지 "market" 필드를 채워 넣는다.
+    """
+    path = _stocks_all_path(cache_dir)
+
+    if not refresh and path.exists():
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        fetched_at = datetime.fromisoformat(payload["fetched_at"])
+        age_hours = (datetime.now(timezone.utc) - fetched_at).total_seconds() / 3600
+        if age_hours < max_age_hours:
+            return payload["stocks"]
+
+    if client is None:
+        raise ValueError(
+            f"종목 목록 캐시가 없거나 {max_age_hours}시간보다 오래됐는데 "
+            "client 없이는 새로 수집할 수 없어요."
+        )
+
+    stocks: list[dict[str, Any]] = []
+    for i, mkt in enumerate(markets):
+        if i > 0:
+            time.sleep(sleep_seconds)
+        rows = market.get_all_stocks(client, mkt)
+        for row in rows:
+            row["market"] = mkt
+        stocks.extend(rows)
+
+    save_all_stocks(stocks, cache_dir=cache_dir)
+    return stocks
+
+
+def search_stocks(
+    client: TossClient | None,
+    query: str,
+    markets: tuple[str, ...] = STOCKS_ALL_MARKETS,
+    max_age_hours: float = 24.0,
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """종목명·심볼 부분일치 검색(대소문자 무시). 심볼 완전일치 → 이름 시작일치 → 부분일치 순."""
+    q = query.strip().lower()
+    if not q:
+        return []
+    stocks = load_all_stocks(client, markets=markets, max_age_hours=max_age_hours,
+                              cache_dir=cache_dir)
+
+    def rank(s: dict[str, Any]) -> int:
+        symbol = str(s.get("symbol", "")).lower()
+        name = str(s.get("name", "")).lower()
+        if symbol == q:
+            return 0
+        if name.startswith(q):
+            return 1
+        return 2
+
+    matches = [
+        s for s in stocks
+        if q in str(s.get("name", "")).lower() or q in str(s.get("symbol", "")).lower()
+    ]
+    matches.sort(key=rank)
+    return matches[:limit]

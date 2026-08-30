@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import random
 import sys
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
@@ -18,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fastapi.testclient import TestClient  # noqa: E402
 
 import app as appmod  # noqa: E402
-from toss import TossClient, market  # noqa: E402
+import watchlist_store  # noqa: E402
+from toss import TossClient, cache, market  # noqa: E402
 from toss.config import Credentials  # noqa: E402
 
 
@@ -135,6 +137,50 @@ def test_backtest_insufficient_candles_maps_to_400():
     print("✅ 캔들 부족(ValueError) → HTTP 400 매핑 OK")
 
 
+def test_backtest_regime_index_reports_coverage():
+    stock_bars = _bars(n=300)
+    index_bars = _bars(n=150, seed=3)  # 지수 데이터가 더 짧아서 전체 기간을 다 못 덮는다.
+    with mock.patch.object(market, "get_all_candles", return_value=stock_bars), \
+         mock.patch.object(market, "get_all_index_candles", return_value=index_bars):
+        client = TestClient(appmod.app)
+        r = client.get("/api/backtest", params={
+            "symbol": "TEST", "strategy": "ma", "count": 300,
+            "regime_index": "KOSPI", "regime_ma_period": 5, "no_benchmark": True,
+        })
+    assert r.status_code == 200
+    cov = r.json()["regime_coverage"]
+    assert cov["index"] == "KOSPI"
+    assert cov["total_days"] == 300
+    assert 0 < cov["covered_days"] < cov["total_days"]
+    assert 0 < cov["coverage_pct"] < 100
+    print(f"✅ /api/backtest regime_index 커버리지 정보 포함 OK (커버리지 {cov['coverage_pct']}%)")
+
+
+def test_backtest_regime_index_unsupported_strategy_rejected():
+    with mock.patch.object(market, "get_all_candles", return_value=_bars(n=1000)):
+        client = TestClient(appmod.app)
+        r = client.get("/api/backtest", params={
+            "symbol": "TEST", "strategy": "portfolio", "count": 1000,
+            "allocations": "combo:0.5,vote:0.5", "regime_index": "KOSPI",
+        })
+    assert r.status_code == 400
+    assert "regime_index" in r.json()["detail"]
+    print("✅ /api/backtest portfolio+regime_index 조합 거부 OK")
+
+
+def test_optimize_empty_grid_returns_empty_ranked_not_error():
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
+        client = TestClient(appmod.app)
+        # 단기 범위가 전부 장기 범위보다 크거나 같아 유효한 조합이 하나도 없음
+        r = client.get("/api/optimize", params={
+            "symbol": "TEST", "count": 300,
+            "short_min": 30, "short_max": 40, "long_min": 10, "long_max": 20, "step": 5,
+        })
+    assert r.status_code == 200
+    assert r.json()["ranked"] == []
+    print("✅ /api/optimize 유효 조합 0건이면 에러 없이 빈 ranked 반환 OK")
+
+
 def test_compare_includes_all_strategies():
     with mock.patch.object(market, "get_all_candles", return_value=_bars()):
         client = TestClient(appmod.app)
@@ -230,12 +276,93 @@ def test_account_endpoints_with_mocked_client():
     print("✅ 계좌/보유종목/매수가능금액/미리보기 (모킹된 TossClient) OK")
 
 
+def test_watchlist_store_add_dedupes_and_remove():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "watchlist.json"
+        items = watchlist_store.add({"symbol": "005930", "name": "삼성전자", "market": "KOSPI"}, path=path)
+        assert len(items) == 1
+        # 같은 symbol 을 다시 추가하면 중복되지 않아야 한다.
+        items = watchlist_store.add({"symbol": "005930", "name": "삼성전자", "market": "KOSPI"}, path=path)
+        assert len(items) == 1
+        items = watchlist_store.add({"symbol": "AAPL", "name": "Apple", "market": "NASDAQ"}, path=path)
+        assert len(items) == 2
+        items = watchlist_store.remove("005930", path=path)
+        assert [i["symbol"] for i in items] == ["AAPL"]
+        assert watchlist_store.load(path=path) == items
+    print("✅ watchlist_store: 추가(중복 방지)·삭제·로드 OK")
+
+
+def test_watchlist_store_load_missing_file_returns_empty():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "nope.json"
+        assert watchlist_store.load(path=path) == []
+    print("✅ watchlist_store.load: 파일 없으면 빈 리스트 OK")
+
+
+def test_stocks_search_endpoint():
+    fake_results = [{"symbol": "005930", "name": "삼성전자", "market": "KOSPI"}]
+    with mock.patch.object(cache, "search_stocks", return_value=fake_results) as fake:
+        client = TestClient(appmod.app)
+        r = client.get("/api/stocks/search", params={"q": "삼성"})
+    assert r.status_code == 200
+    assert r.json() == {"query": "삼성", "results": fake_results}
+    fake.assert_called_once()
+    print("✅ /api/stocks/search OK")
+
+
+def test_stocks_search_blank_query_skips_cache_lookup():
+    with mock.patch.object(cache, "search_stocks",
+                            side_effect=AssertionError("빈 검색어인데 캐시를 불렀어요")):
+        client = TestClient(appmod.app)
+        r = client.get("/api/stocks/search", params={"q": "   "})
+    assert r.status_code == 200
+    assert r.json()["results"] == []
+    print("✅ /api/stocks/search 빈 검색어 처리 OK")
+
+
+def test_watchlist_crud_endpoints():
+    store: list[dict] = []
+
+    def fake_load():
+        return list(store)
+
+    def fake_add(item):
+        if not any(i["symbol"] == item["symbol"] for i in store):
+            store.append(item)
+        return list(store)
+
+    def fake_remove(symbol):
+        store[:] = [i for i in store if i["symbol"] != symbol]
+        return list(store)
+
+    with mock.patch.object(watchlist_store, "load", side_effect=fake_load), \
+         mock.patch.object(watchlist_store, "add", side_effect=fake_add), \
+         mock.patch.object(watchlist_store, "remove", side_effect=fake_remove):
+        client = TestClient(appmod.app)
+        empty = client.get("/api/watchlist")
+        added = client.post("/api/watchlist",
+                             json={"symbol": "005930", "name": "삼성전자", "market": "KOSPI"})
+        listed = client.get("/api/watchlist")
+        removed = client.delete("/api/watchlist/005930")
+
+    assert empty.json() == {"items": []}
+    assert added.status_code == 200
+    assert added.json()["items"][0]["symbol"] == "005930"
+    assert "added_at" in added.json()["items"][0]
+    assert listed.json()["items"][0]["symbol"] == "005930"
+    assert removed.json() == {"items": []}
+    print("✅ /api/watchlist GET/POST/DELETE OK")
+
+
 if __name__ == "__main__":
     test_health()
     test_backtest_ma_with_benchmark()
     test_backtest_portfolio_has_correlations()
     test_backtest_invalid_strategy_rejected()
     test_backtest_insufficient_candles_maps_to_400()
+    test_backtest_regime_index_reports_coverage()
+    test_backtest_regime_index_unsupported_strategy_rejected()
+    test_optimize_empty_grid_returns_empty_ranked_not_error()
     test_compare_includes_all_strategies()
     test_optimize_plain_and_robust()
     test_validate_walk_forward()
@@ -243,4 +370,9 @@ if __name__ == "__main__":
     test_signal_includes_chart_series()
     test_preview_order_invalid_side_rejected()
     test_account_endpoints_with_mocked_client()
+    test_watchlist_store_add_dedupes_and_remove()
+    test_watchlist_store_load_missing_file_returns_empty()
+    test_stocks_search_endpoint()
+    test_stocks_search_blank_query_skips_cache_lookup()
+    test_watchlist_crud_endpoints()
     print("\n모든 웹 백엔드 테스트 통과 🎉")

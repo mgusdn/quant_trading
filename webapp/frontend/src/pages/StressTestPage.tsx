@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { api } from "../api"
+import { Field } from "../components/Field"
 import { PctTick } from "../components/PctTick"
 import { useAsync } from "../useAsync"
 import type { StressTestWindowResult } from "../types"
@@ -43,30 +44,24 @@ export function StressTestPage() {
       <div className="card">
         <div className="card-title">파라미터</div>
         <div className="field-grid">
-          <div className="field">
-            <label>종목 코드</label>
+          <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
             <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
-          </div>
-          <div className="field">
-            <label>수집 캔들 개수</label>
+          </Field>
+          <Field label="수집 캔들 개수" hint="전체 구간을 나눠 쓸 원본 데이터양이에요. 구간 길이×횟수만큼은 있어야 여러 구간이 나와요.">
             <input type="number" value={count} onChange={(e) => setCount(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>구간 길이(거래일)</label>
+          </Field>
+          <Field label="구간 길이(거래일)" hint="한 번의 테스트 구간 길이예요 (기본 252=약 1년치 거래일).">
             <input type="number" value={windowDays} onChange={(e) => setWindowDays(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>이동 간격(거래일)</label>
+          </Field>
+          <Field label="이동 간격(거래일)" hint="다음 구간을 시작할 때 몇 거래일씩 밀어서 겹칠지예요 (기본 126=약 반년). 작을수록 구간 수는 늘지만 서로 많이 겹쳐요.">
             <input type="number" value={stepDays} onChange={(e) => setStepDays(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>수수료 bp</label>
+          </Field>
+          <Field label="수수료 bp" hint="1bp = 0.01%. 매수·매도마다 각각 적용돼요 (예: 5 → 0.05%).">
             <input type="number" value={feeBps} onChange={(e) => setFeeBps(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>슬리피지 bp</label>
+          </Field>
+          <Field label="슬리피지 bp" hint="실제 체결가가 예상가보다 불리하게 벌어지는 정도를 bp로 반영해요.">
             <input type="number" value={slippageBps} onChange={(e) => setSlippageBps(Number(e.target.value))} />
-          </div>
+          </Field>
         </div>
         <div className="btn-row" style={{ marginTop: 16 }}>
           <button className="btn" onClick={handleRun} disabled={loading || !symbol}>

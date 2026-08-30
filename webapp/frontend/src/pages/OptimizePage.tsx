@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { api } from "../api"
+import { Field } from "../components/Field"
 import { MetricsGrid } from "../components/MetricsGrid"
 import { Num, PctTick } from "../components/PctTick"
 import { useAsync } from "../useAsync"
@@ -87,106 +88,82 @@ export function OptimizePage() {
           </div>
         </div>
         <div className="field-grid">
-          <div className="field">
-            <label>종목 코드</label>
+          <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
             <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
-          </div>
-          <div className="field">
-            <label>캔들 개수</label>
+          </Field>
+          <Field label="캔들 개수" hint="탐색에 쓸 과거 봉 개수예요. 롤링 구간 모드는 구간 길이×횟수만큼 넉넉히 있어야 해요.">
             <input type="number" value={count} onChange={(e) => setCount(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>단기 MA 범위</label>
-            <input
-              value={`${shortMin}-${shortMax}`}
-              onChange={(e) => {
-                const [a, b] = e.target.value.split("-").map(Number)
-                if (!Number.isNaN(a)) setShortMin(a)
-                if (!Number.isNaN(b)) setShortMax(b)
-              }}
-              placeholder="3-13"
-            />
-          </div>
-          <div className="field">
-            <label>장기 MA 범위</label>
-            <input
-              value={`${longMin}-${longMax}`}
-              onChange={(e) => {
-                const [a, b] = e.target.value.split("-").map(Number)
-                if (!Number.isNaN(a)) setLongMin(a)
-                if (!Number.isNaN(b)) setLongMax(b)
-              }}
-              placeholder="15-60"
-            />
-          </div>
-          <div className="field">
-            <label>탐색 간격</label>
+          </Field>
+          <Field label="단기 MA 최소" hint="탐색할 단기 이동평균 하한값이에요. 이 범위 안의 정수를 하나씩 다 시도해요.">
+            <input type="number" value={shortMin} onChange={(e) => setShortMin(Number(e.target.value))} />
+          </Field>
+          <Field label="단기 MA 최대" hint="탐색할 단기 이동평균 상한값이에요(최솟값보다 커야 해요).">
+            <input type="number" value={shortMax} onChange={(e) => setShortMax(Number(e.target.value))} />
+          </Field>
+          <Field label="장기 MA 최소" hint="탐색할 장기 이동평균 하한값이에요. 단기 범위보다 커야 유효한 조합이 나와요.">
+            <input type="number" value={longMin} onChange={(e) => setLongMin(Number(e.target.value))} />
+          </Field>
+          <Field label="장기 MA 최대" hint="탐색할 장기 이동평균 상한값이에요(최솟값보다 커야 해요).">
+            <input type="number" value={longMax} onChange={(e) => setLongMax(Number(e.target.value))} />
+          </Field>
+          <Field label="탐색 간격" hint="범위 안에서 몇 칸씩 건너뛰며 조합을 만들지예요. 값을 키우면 탐색은 빨라지지만 촘촘함이 줄어요.">
             <input type="number" value={step} onChange={(e) => setStep(Number(e.target.value))} />
-          </div>
+          </Field>
           {mode !== "walkforward" && (
-            <div className="field">
-              <label>상위 N개</label>
+            <Field label="상위 N개" hint="정렬 기준으로 가장 좋은 조합 몇 개를 표로 보여줄지예요.">
               <input type="number" value={top} onChange={(e) => setTop(Number(e.target.value))} />
-            </div>
+            </Field>
           )}
-          <div className="field">
-            <label>수수료 bp</label>
+          <Field label="수수료 bp" hint="1bp = 0.01%. 매수·매도마다 각각 적용돼요.">
             <input type="number" value={feeBps} onChange={(e) => setFeeBps(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>슬리피지 bp</label>
+          </Field>
+          <Field label="슬리피지 bp" hint="실제 체결가가 예상가보다 불리하게 벌어지는 정도를 bp로 반영해요.">
             <input type="number" value={slippageBps} onChange={(e) => setSlippageBps(Number(e.target.value))} />
-          </div>
+          </Field>
 
           {mode === "plain" && (
-            <div className="field">
-              <label>정렬 기준</label>
+            <Field label="정렬 기준" hint="전체 기간 단일 성과를 어떤 지표로 줄 세워 상위 N개를 뽑을지예요.">
               <select value={metric} onChange={(e) => setMetric(e.target.value)}>
                 <option value="total_return_pct">총수익률</option>
                 <option value="sharpe_ratio">샤프비율</option>
                 <option value="cagr_pct">CAGR</option>
               </select>
-            </div>
+            </Field>
           )}
 
           {mode === "robust" && (
             <>
-              <div className="field">
-                <label>구간 길이(거래일)</label>
+              <Field label="구간 길이(거래일)" hint="한 롤링 구간의 길이예요 (기본 252=약 1년치 거래일).">
                 <input type="number" value={windowDays} onChange={(e) => setWindowDays(Number(e.target.value))} />
-              </div>
-              <div className="field">
-                <label>이동 간격(거래일)</label>
+              </Field>
+              <Field label="이동 간격(거래일)" hint="다음 구간을 몇 거래일씩 밀어서 겹칠지예요 (기본 126=약 반년). 작을수록 구간 수가 늘어요.">
                 <input type="number" value={stepDays} onChange={(e) => setStepDays(Number(e.target.value))} />
-              </div>
-              <div className="field">
-                <label>정렬 기준</label>
+              </Field>
+              <Field label="정렬 기준" hint="여러 롤링 구간 결과를 어떤 지표로 줄 세울지예요. 승률 기준이 과최적화에 가장 덜 취약해요.">
                 <select value={robustMetric} onChange={(e) => setRobustMetric(e.target.value)}>
                   <option value="win_rate_pct">승률</option>
                   <option value="mean_return_pct">평균 수익률</option>
                   <option value="worst_return_pct">최악 구간 수익률</option>
                 </select>
-              </div>
+              </Field>
             </>
           )}
 
           {mode === "walkforward" && (
             <>
-              <div className="field">
-                <label>학습 구간 비율</label>
+              <Field label="학습 구간 비율" hint="전체 기간 중 앞부분을 파라미터 고르는 데 쓸 비율이에요 (예: 0.7=앞 70%로 학습, 뒤 30%로 검증).">
                 <input
                   type="number" step="0.05" min={0.1} max={0.9}
                   value={trainRatio} onChange={(e) => setTrainRatio(Number(e.target.value))}
                 />
-              </div>
-              <div className="field">
-                <label>학습구간 선정 기준</label>
+              </Field>
+              <Field label="학습구간 선정 기준" hint="학습 구간에서 최적 (단기,장기) 조합을 고를 때 쓸 지표예요.">
                 <select value={metric} onChange={(e) => setMetric(e.target.value)}>
                   <option value="total_return_pct">총수익률</option>
                   <option value="sharpe_ratio">샤프비율</option>
                   <option value="cagr_pct">CAGR</option>
                 </select>
-              </div>
+              </Field>
             </>
           )}
         </div>
@@ -205,6 +182,12 @@ export function OptimizePage() {
             <span>{plainCall.data.symbol} 상위 조합 (기준: {plainCall.data.metric})</span>
             <span className="hint">캔들 {plainCall.data.candle_count}개</span>
           </div>
+          {plainCall.data.ranked.length === 0 ? (
+            <div className="error-box">
+              유효한 (단기,장기) 조합이 없어요 — 단기 범위가 장기 범위보다 전부 크거나 같아요.
+              단기 MA 범위를 장기 MA 범위보다 작게 조정해보세요.
+            </div>
+          ) : (
           <div className="table-wrap">
             <table>
               <thead>
@@ -237,6 +220,7 @@ export function OptimizePage() {
               </tbody>
             </table>
           </div>
+          )}
           <hr className="divider" />
           <div className="hint">
             ⚠️ 같은 데이터로 고른 최적 파라미터는 과최적화 위험이 있어요 — 롤링 구간 모드나
@@ -253,6 +237,12 @@ export function OptimizePage() {
             </span>
             <span className="hint">캔들 {robustCall.data.candle_count}개</span>
           </div>
+          {robustCall.data.ranked.length === 0 ? (
+            <div className="error-box">
+              유효한 (단기,장기) 조합이 없어요 — 단기 범위가 장기 범위보다 전부 크거나 같아요.
+              단기 MA 범위를 장기 MA 범위보다 작게 조정해보세요.
+            </div>
+          ) : (
           <div className="table-wrap">
             <table>
               <thead>
@@ -295,6 +285,7 @@ export function OptimizePage() {
               </tbody>
             </table>
           </div>
+          )}
           <hr className="divider" />
           <div className="hint">
             💡 전체 기간 단일 수익률이 아니라 겹치는 롤링 구간에서의 승률/평균 기준이라 일반

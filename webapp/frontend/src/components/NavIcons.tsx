@@ -71,3 +71,31 @@ export function IconAccount({ className }: IconProps) {
     </svg>
   )
 }
+
+export function IconWatchlist({ className }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <path d="M12 3.5l2.6 5.4 5.9.85-4.25 4.2 1 5.9-5.25-2.8-5.25 2.8 1-5.9-4.25-4.2 5.9-.85z" />
+    </svg>
+  )
+}
+
+export function IconMenu({ className }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <line x1="4" y1="7" x2="20" y2="7" />
+      <line x1="4" y1="12" x2="20" y2="12" />
+      <line x1="4" y1="17" x2="20" y2="17" />
+    </svg>
+  )
+}
+
+export function IconGuide({ className }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.6 9.4a2.4 2.4 0 1 1 3.5 2.1c-.9.5-1.3 1-1.3 2" />
+      <circle cx="12" cy="16.4" r="0.15" fill="currentColor" stroke="currentColor" strokeWidth="1.6" />
+    </svg>
+  )
+}

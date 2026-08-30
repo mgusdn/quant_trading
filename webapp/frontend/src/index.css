@@ -105,6 +105,10 @@ button {
   min-height: 100vh;
 }
 
+.nav-toggle {
+  display: none;
+}
+
 @media (max-width: 860px) {
   .app-shell {
     grid-template-columns: 1fr;
@@ -113,6 +117,33 @@ button {
     position: sticky;
     top: 0;
     z-index: 20;
+    gap: 0;
+  }
+  .nav-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: auto;
+    width: 32px;
+    height: 32px;
+    background: none;
+    border: none;
+    color: var(--text-dim);
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+  }
+  .nav-toggle:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .sidebar .nav,
+  .sidebar .sidebar-footer {
+    display: none;
+  }
+  .sidebar.nav-open .nav,
+  .sidebar.nav-open .sidebar-footer {
+    display: flex;
+    margin-top: 20px;
   }
 }
 
@@ -284,9 +315,9 @@ button {
 
 .field-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 12px;
-  align-items: end;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 12px 16px;
+  align-items: start;
 }
 
 .field {
@@ -295,10 +326,45 @@ button {
   gap: 6px;
 }
 
-.field label {
+.field label,
+.field-label-text {
   font-size: 12px;
   color: var(--text-dim);
   font-weight: 600;
+}
+
+.field-label-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+.field-label-toggle:hover .field-label-text {
+  color: var(--text);
+}
+
+.field-caret {
+  font-size: 9px;
+  color: var(--text-faint);
+  transition: transform 0.15s ease;
+  display: inline-block;
+}
+
+.field-caret.open {
+  transform: rotate(90deg);
+}
+
+.field-hint {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  line-height: 1.45;
 }
 
 .field input,

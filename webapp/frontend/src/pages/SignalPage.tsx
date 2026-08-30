@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { api } from "../api"
+import { Field } from "../components/Field"
 import { Num } from "../components/PctTick"
 import { PriceChart } from "../components/PriceChart"
 import { useAsync } from "../useAsync"
@@ -31,18 +32,15 @@ export function SignalPage() {
 
       <div className="card">
         <div className="field-grid">
-          <div className="field">
-            <label>종목 코드</label>
+          <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
             <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
-          </div>
-          <div className="field">
-            <label>단기 MA</label>
+          </Field>
+          <Field label="단기 MA" hint="짧은 이동평균 기간(기본 5). 값이 작을수록 신호는 빨라지지만 가짜 신호도 늘어요.">
             <input type="number" value={short} onChange={(e) => setShort(Number(e.target.value))} />
-          </div>
-          <div className="field">
-            <label>장기 MA</label>
+          </Field>
+          <Field label="장기 MA" hint="긴 이동평균 기간(기본 20). 값이 클수록 추세 판단은 신중해지지만 신호가 늦게 떠요.">
             <input type="number" value={long} onChange={(e) => setLong(Number(e.target.value))} />
-          </div>
+          </Field>
         </div>
         <div className="btn-row" style={{ marginTop: 16 }}>
           <button

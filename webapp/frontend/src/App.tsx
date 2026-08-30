@@ -6,16 +6,23 @@ import { OptimizePage } from "./pages/OptimizePage"
 import { StressTestPage } from "./pages/StressTestPage"
 import { SignalPage } from "./pages/SignalPage"
 import { AccountPage } from "./pages/AccountPage"
+import { WatchlistPage } from "./pages/WatchlistPage"
+import { GuidePage } from "./pages/GuidePage"
 import {
   IconAccount,
   IconBacktest,
   IconCompare,
+  IconGuide,
+  IconMenu,
   IconOptimize,
   IconSignal,
   IconStressTest,
+  IconWatchlist,
 } from "./components/NavIcons"
 
-type Tab = "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
+type Tab =
+  | "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
+  | "watchlist" | "guide"
 
 const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => ReactElement }[] = [
   { id: "backtest", label: "백테스트", Icon: IconBacktest },
@@ -24,14 +31,17 @@ const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => R
   { id: "stresstest", label: "스트레스 테스트", Icon: IconStressTest },
   { id: "signal", label: "신호 확인", Icon: IconSignal },
   { id: "account", label: "계좌 현황", Icon: IconAccount },
+  { id: "watchlist", label: "관심 종목", Icon: IconWatchlist },
+  { id: "guide", label: "사용법", Icon: IconGuide },
 ]
 
 function App() {
   const [tab, setTab] = useState<Tab>("backtest")
+  const [navOpen, setNavOpen] = useState(false)
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      <aside className={`sidebar ${navOpen ? "nav-open" : ""}`}>
         <div className="brand">
           <div className="brand-mark">
             <svg viewBox="0 0 32 32" fill="none">
@@ -49,6 +59,14 @@ function App() {
             <strong>toss_bot</strong>
             <span>STRATEGY CONSOLE</span>
           </div>
+          <button
+            className="nav-toggle"
+            onClick={() => setNavOpen((v) => !v)}
+            aria-label={navOpen ? "메뉴 닫기" : "메뉴 열기"}
+            aria-expanded={navOpen}
+          >
+            <IconMenu />
+          </button>
         </div>
 
         <nav className="nav">
@@ -56,7 +74,10 @@ function App() {
             <button
               key={t.id}
               className={`nav-item ${tab === t.id ? "active" : ""}`}
-              onClick={() => setTab(t.id)}
+              onClick={() => {
+                setTab(t.id)
+                setNavOpen(false)
+              }}
             >
               <span className="nav-glyph">
                 <t.Icon />
@@ -80,6 +101,8 @@ function App() {
         {tab === "stresstest" && <StressTestPage />}
         {tab === "signal" && <SignalPage />}
         {tab === "account" && <AccountPage />}
+        {tab === "watchlist" && <WatchlistPage />}
+        {tab === "guide" && <GuidePage />}
       </main>
     </div>
   )

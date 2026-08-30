@@ -9,16 +9,20 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 # toss_bot/ 을 sys.path 에 추가해 `from toss import ...` 가 실행 위치와 무관하게 되도록
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
 
-from toss import TossClient, account, backtest, market, order  # noqa: E402
+import watchlist_store  # noqa: E402
+from toss import TossClient, account, backtest, cache, market, order  # noqa: E402
 from toss.client import TossApiError  # noqa: E402
 
 app = FastAPI(title="toss_bot 대시보드 API")
@@ -131,22 +135,31 @@ def build_strategy_kwargs(strategy: str, p: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"알 수 없는 전략: {strategy}")
 
 
-def build_runner(strategy: str, p: dict[str, Any], client: TossClient) -> Callable[..., backtest.BacktestResult]:
+def build_runner(
+    strategy: str, p: dict[str, Any], client: TossClient,
+) -> tuple[Callable[..., backtest.BacktestResult], dict[str, bool] | None]:
+    """레짐 필터를 적용한 러너와, 적용했다면 그 필터 맵(날짜→매수허용여부)을 함께 반환한다.
+
+    필터 맵은 커버리지 계산용 — 지수 데이터가 빈약해서 필터가 사실상 대부분의 날에
+    "통과(매수 허용)"로만 작동했는데도 화면에는 아무 표시가 없는 걸 막기 위함이다.
+    """
     runner = backtest.STRATEGY_RUNNERS[strategy]
-    if p.get("regime_index"):
-        if strategy not in REGIME_SUPPORTED_STRATEGIES:
-            raise ValueError(
-                f"'{strategy}' 전략은 regime_index 를 지원하지 않아요 "
-                f"(지원: {', '.join(sorted(REGIME_SUPPORTED_STRATEGIES))})."
-            )
-        index_candles = market.get_all_index_candles(
-            client, p["regime_index"], interval="1d",
-            limit=max(p["count"], p["regime_ma_period"] + 50),
+    if not p.get("regime_index"):
+        return runner, None
+    if strategy not in REGIME_SUPPORTED_STRATEGIES:
+        raise ValueError(
+            f"'{strategy}' 전략은 regime_index 를 지원하지 않아요 "
+            f"(지원: {', '.join(sorted(REGIME_SUPPORTED_STRATEGIES))})."
         )
-        runner = backtest.apply_index_regime_filter(
-            runner, index_candles, ma_period=p["regime_ma_period"],
-        )
-    return runner
+    index_candles = market.get_all_index_candles(
+        client, p["regime_index"], interval="1d",
+        limit=max(p["count"], p["regime_ma_period"] + 50),
+    )
+    filter_map = backtest.build_regime_filter(index_candles, ma_period=p["regime_ma_period"])
+    runner = backtest.apply_index_regime_filter(
+        runner, index_candles, ma_period=p["regime_ma_period"],
+    )
+    return runner, filter_map
 
 
 # ── 시세/캔들 ────────────────────────────────────────────────────────────
@@ -277,7 +290,7 @@ def api_backtest(
         client = get_client()
         eff_count = max(count, STRATEGY_MIN_COUNT.get(strategy, 0))
         candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
-        runner = build_runner(strategy, p, client)
+        runner, regime_filter_map = build_runner(strategy, p, client)
         result = runner(symbol, candles, **build_strategy_kwargs(strategy, p))
 
         out: dict[str, Any] = {
@@ -285,6 +298,16 @@ def api_backtest(
             "candle_count": len(candles),
             "requested_count": eff_count,
         }
+        if regime_filter_map is not None:
+            dates = {str(c.get("timestamp", ""))[:10] for c in candles}
+            covered = sum(1 for d in dates if d in regime_filter_map)
+            total = len(dates)
+            out["regime_coverage"] = {
+                "index": regime_index,
+                "total_days": total,
+                "covered_days": covered,
+                "coverage_pct": round(covered / total * 100, 1) if total else 0.0,
+            }
         if not no_benchmark:
             bench = backtest.run_buy_and_hold(symbol, candles, fee_bps=fee_bps,
                                                slippage_bps=slippage_bps)
@@ -446,6 +469,45 @@ def api_stresstest(
         return out
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
+
+
+# ── 종목 검색 + 관심종목 ───────────────────────────────────────────────
+
+@app.get("/api/stocks/search")
+def api_stocks_search(q: str = "", limit: int = 30) -> dict[str, Any]:
+    query = q.strip()
+    if not query:
+        return {"query": query, "results": []}
+    try:
+        client = get_client()
+        results = cache.search_stocks(
+            client, query, limit=limit, cache_dir=PROJECT_ROOT / "data" / "cache")
+        return {"query": query, "results": results}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+class WatchlistItem(BaseModel):
+    symbol: str
+    name: str
+    market: str
+
+
+@app.get("/api/watchlist")
+def api_watchlist_list() -> dict[str, Any]:
+    return {"items": watchlist_store.load()}
+
+
+@app.post("/api/watchlist")
+def api_watchlist_add(item: WatchlistItem) -> dict[str, Any]:
+    row = item.model_dump()
+    row["added_at"] = datetime.now(timezone.utc).isoformat()
+    return {"items": watchlist_store.add(row)}
+
+
+@app.delete("/api/watchlist/{symbol}")
+def api_watchlist_remove(symbol: str) -> dict[str, Any]:
+    return {"items": watchlist_store.remove(symbol)}
 
 
 if __name__ == "__main__":

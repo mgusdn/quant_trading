@@ -7,8 +7,10 @@ import type {
   OptimizeRobustResponse,
   PreviewOrder,
   SignalResponse,
+  StockSearchResponse,
   StressTestResponse,
   ValidateResponse,
+  WatchlistResponse,
 } from "./types"
 
 export class ApiError extends Error {
@@ -19,13 +21,7 @@ export class ApiError extends Error {
   }
 }
 
-async function getJson<T>(path: string, params: Record<string, unknown> = {}): Promise<T> {
-  const qs = new URLSearchParams()
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v))
-  }
-  const url = qs.toString() ? `${path}?${qs}` : path
-  const res = await fetch(url)
+async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let detail = res.statusText
     try {
@@ -37,6 +33,32 @@ async function getJson<T>(path: string, params: Record<string, unknown> = {}): P
     throw new ApiError(res.status, detail)
   }
   return res.json() as Promise<T>
+}
+
+async function getJson<T>(
+  path: string,
+  params: Record<string, unknown> = {},
+  signal?: AbortSignal,
+): Promise<T> {
+  const qs = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v))
+  }
+  const url = qs.toString() ? `${path}?${qs}` : path
+  return handleResponse<T>(await fetch(url, { signal }))
+}
+
+async function postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  })
+  return handleResponse<T>(res)
+}
+
+async function deleteJson<T>(path: string): Promise<T> {
+  return handleResponse<T>(await fetch(path, { method: "DELETE" }))
 }
 
 export const api = {
@@ -63,4 +85,12 @@ export const api = {
     getJson<ValidateResponse>("/api/validate", params),
   stresstest: (params: Record<string, unknown>) =>
     getJson<StressTestResponse>("/api/stresstest", params),
+
+  searchStocks: (q: string, signal?: AbortSignal) =>
+    getJson<StockSearchResponse>("/api/stocks/search", { q }, signal),
+  watchlist: () => getJson<WatchlistResponse>("/api/watchlist"),
+  addToWatchlist: (item: { symbol: string; name: string; market: string }) =>
+    postJson<WatchlistResponse>("/api/watchlist", item),
+  removeFromWatchlist: (symbol: string) =>
+    deleteJson<WatchlistResponse>(`/api/watchlist/${encodeURIComponent(symbol)}`),
 }

@@ -23,6 +23,37 @@ def get_prices(client: TossClient, symbols: list[str]) -> list[dict[str, Any]]:
     return data.get("result", []) if isinstance(data, dict) else data
 
 
+VALID_STOCK_MARKETS = (
+    "KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX", "KR_ETC", "US_ETC",
+)
+
+
+def get_all_stocks(
+    client: TossClient,
+    market: str,
+    security_type: str | None = "STOCK",
+    common_share: bool | None = True,
+) -> list[dict[str, Any]]:
+    """market 에 등록된 전체 종목 목록. 페이지네이션 없음(필터 결과 전체가 한 번에 옴).
+
+    반환 항목 예: {"symbol": "005930", "name": "삼성전자", "securityType": "STOCK",
+                   "isCommonShare": true, "isinCode": "..."}
+    market 별 최대 수천 건이라 자주 호출하지 말고 로컬에 캐싱해서 쓸 것(토스 권장: 하루 1회).
+    common_share=True(기본값)면 우선주를 제외한 보통주만 온다 — 검색·매매는 거의 항상
+    보통주 기준이라, "삼성전자우" 같은 우선주가 섞여 혼동되는 걸 기본으로 막는다.
+    """
+    if market not in VALID_STOCK_MARKETS:
+        raise ValueError(f"market 은 {VALID_STOCK_MARKETS} 중 하나여야 해요 (입력: {market}).")
+    params: dict[str, Any] = {"market": market}
+    if security_type:
+        params["securityType"] = security_type
+    if common_share is not None:
+        params["commonShare"] = str(common_share).lower()
+    data = client.get("/api/v1/stocks/all", params=params)
+    result = data.get("result") if isinstance(data, dict) else data
+    return result or []
+
+
 def get_candles(
     client: TossClient,
     symbol: str,
