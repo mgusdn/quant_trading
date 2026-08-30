@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -264,3 +265,46 @@ def sanity_guard(results: list[PickResult], horizon: int) -> list[str]:
             warnings.append(f"⚠️ 지수 대비 초과수익이 표본 {len(alphas)}건 전부 (+) — 미래참조 의심")
 
     return warnings
+
+
+def aggregate_by_horizon(
+    results: list[PickResult], horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+) -> dict[int, dict[str, Any]]:
+    """§5 "전체 집계" — 지평선별 표본 수 n, 평균·중앙값(원시/비용반영), 승률(alpha>0 비율).
+
+    n/median은 이상치에 흔들리기 쉬운 평균만 보지 말라는 스펙 지시(§5)를 그대로 따른다.
+    """
+    out: dict[int, dict[str, Any]] = {}
+    for h in horizons:
+        raw = [r.horizon_returns_pct[h] for r in results if r.horizon_returns_pct.get(h) is not None]
+        after_cost = [r.horizon_returns_pct_after_cost[h] for r in results
+                      if r.horizon_returns_pct_after_cost.get(h) is not None]
+        alphas = [r.alpha_pct[h] for r in results if r.alpha_pct.get(h) is not None]
+        out[h] = {
+            "n": len(raw),
+            "mean_pct": (sum(raw) / len(raw)) if raw else None,
+            "median_pct": statistics.median(raw) if raw else None,
+            "mean_after_cost_pct": (sum(after_cost) / len(after_cost)) if after_cost else None,
+            "alpha_n": len(alphas),
+            "win_rate_pct": (sum(1 for a in alphas if a > 0) / len(alphas) * 100) if alphas else None,
+        }
+    return out
+
+
+GROUP_KEYS: dict[str, Any] = {
+    "conviction": lambda r: r.conviction,
+    "market": lambda r: r.market,
+    "stance": lambda r: r.stance,
+    "year": lambda r: r.published_at[:4],
+}
+
+
+def group_picks(results: list[PickResult], group: str) -> dict[str, list[PickResult]]:
+    """`group`(conviction/market/stance/year) 기준으로 픽을 묶는다. 그룹 라벨은 정렬된 순서로 반환."""
+    key_fn = GROUP_KEYS.get(group)
+    if key_fn is None:
+        raise ValueError(f"지원하지 않는 --group 값이에요: {group!r} (허용: {sorted(GROUP_KEYS)})")
+    buckets: dict[str, list[PickResult]] = {}
+    for r in results:
+        buckets.setdefault(key_fn(r), []).append(r)
+    return dict(sorted(buckets.items()))

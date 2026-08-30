@@ -16,7 +16,7 @@
 - [x] **M4. 이벤트 스터디 엔진** — `toss/picks.py`: 보유기간 수익률 / MFE / MAE / MISSING 분류
 - [x] **M5. 지수 벤치마크** — `market.py`에 지수 캔들 수집 추가 + 초과수익(alpha) 결합 (KR=KOSPI, US=QQQ ETF 대용)
 - [x] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
-- [ ] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
+- [x] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
 - [ ] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
 - [ ] **M9. 규칙 전략** — rules 파싱 → `backtest.py`에 `run_rule_strategy`, `--strategy rule:{id}` 연결
 - [ ] **M10. 조합 비교** — `main.py picks-strategy`: 픽 단순보유 × vote/combo × 지수 3열
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M7 (2026-08-30)
+- 무엇을: `main.py picks` 커맨드 추가 — `toss/picks.py`에 `aggregate_by_horizon()`/`group_picks()`를 새로 얹고, evaluate_picks→apply_costs→sanity_guard를 한 파이프라인으로 묶어 표(지평선별 표본/평균/중앙값/비용반영평균/승률) + `--group conviction|market|stance|year` 세부표 + 한국어 요약 문단 + `--json`(reports/picks_{YYYYMMDD}.json) 출력. 캐시 없는 종목은 죽지 않고 MISSING으로 보고.
+- 왜 그렇게: 캔들 재조회 없이 이미 계산된 값만 집계하도록 순수 함수로 분리해 테스트하기 쉽게 함. `cmd_picks`는 client를 받되 내부에서 전부 `cache.load_candles(None, ...)`만 써서 완전 오프라인 실행을 강제(스펙 §4). 실제 8개 요약본·11개 픽으로 돌려보니 **HIGH 확신 픽(n=7) 승률 28.6% vs MID 확신 픽(n=4) 승률 75%** — 확신도가 오히려 역상관인 흥미로운(표본 작지만) 패턴을 발견, sanity guard가 예상대로 "표본 부족" 경고를 정확히 띄움.
+- 다음 반복이 알아야 할 것: M8(라벨링)부터. 지금 리포트엔 커버리지%/사후작성 플래그가 없음 — summaries 파일들의 `summary_written_at`(2026-08-30)이 `published_at`(2026-07월)보다 한 달 넘게 늦어서 전부 `[사후작성]` 라벨이 붙어야 정상. M1 커밋 로그에 이미 "커버리지 100%(8/8)"을 기록해뒀으니 M8은 그 계산 로직만 코드로 만들면 됨.
 
 ### M6 (2026-08-30)
 - 무엇을: `toss/picks.py`에 `apply_costs()`(매수 fee+slippage / 매도 fee+tax+slippage 반영한 `horizon_returns_pct_after_cost`)와 `sanity_guard()`(표본<30, 연환산>100%, 승률>90%, alpha 전부(+) 4가지 경고) 추가. 기본값은 스펙 §3 그대로 `DEFAULT_FEE_BPS=15, DEFAULT_TAX_BPS=15, DEFAULT_SLIPPAGE_BPS=10`.

@@ -20,7 +20,7 @@ from toss.config import Credentials
 from toss.ws import TossStream
 from offline_evaluation import build_cases, evaluate
 from main import (
-    cmd_backtest, cmd_cancel, cmd_compare, cmd_fetch, cmd_optimize, cmd_signal,
+    cmd_backtest, cmd_cancel, cmd_compare, cmd_fetch, cmd_optimize, cmd_picks, cmd_signal,
     cmd_stresstest, cmd_trade, cmd_validate,
 )
 
@@ -1780,6 +1780,105 @@ def test_evaluate_picks_skips_mention_only_and_collects_missing():
     print("✅ evaluate_picks: MENTION_ONLY 제외 + MISSING 종목 집계 OK")
 
 
+def _write_summary_file(directory: Path, filename: str, video_id: str, published_at: str,
+                         symbol: str, market: str, stance: str, conviction: str) -> None:
+    text = f"""---
+video_id: {video_id}
+url: https://youtu.be/{video_id}
+channel: 채널
+title: "제목"
+published_at: {published_at}
+
+mentions:
+  - symbol: "{symbol}"
+    name: 종목
+    market: {market}
+    stance: {stance}
+    conviction: {conviction}
+    quote: "인용"
+
+rules: []
+---
+"""
+    (directory / filename).write_text(text, encoding="utf-8")
+
+
+def _picks_args(**overrides) -> SimpleNamespace:
+    defaults = dict(horizon="5,20", group=None, fee_bps=0.0, tax_bps=0.0, slippage_bps=0.0,
+                     summaries_dir="summaries", cache_dir="data/cache",
+                     json=False, reports_dir="reports")
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_cmd_picks_end_to_end_table_and_summary():
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        _write_summary_file(Path(summaries_dir), "2026-01-01_ch_a.md", "v1",
+                             "2026-01-04T20:00:00+09:00", "005930", "KR", "BULLISH", "HIGH")
+        cache.save_candles("005930", "1d", _daily_series("2026-01-05", n=25), cache_dir=cache_dir)
+        cache.save_candles("KOSPI", "1d",
+                            _daily_series("2026-01-05", n=25, start=2000.0, step=5.0), cache_dir=cache_dir)
+
+        out = _capture_stdout(cmd_picks, make_client(),
+                               _picks_args(summaries_dir=summaries_dir, cache_dir=cache_dir))
+
+    assert "픽 1건" in out and "MISSING 0건" in out
+    assert "전체 합산" in out
+    assert "+5거래일" in out and "+20거래일" in out
+    assert "표본 부족" in out, "표본 1건이면 sanity guard가 경고해야 해요"
+    print("✅ cmd_picks: 실제 파일 기반 end-to-end 표 + 요약문단 + sanity guard 출력 OK")
+
+
+def test_cmd_picks_reports_missing_symbol_without_crashing():
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        _write_summary_file(Path(summaries_dir), "2026-01-01_ch_a.md", "v1",
+                             "2026-01-04T20:00:00+09:00", "NOPE", "US", "BULLISH", "HIGH")
+        # NOPE 종목 캔들 캐시를 아예 만들지 않음 (상폐/캐시 안 됨 시뮬레이션)
+        out = _capture_stdout(cmd_picks, make_client(),
+                               _picks_args(summaries_dir=summaries_dir, cache_dir=cache_dir))
+    assert "픽 0건" in out and "MISSING 1건" in out
+    assert "NOPE" in out and "candles_not_found" in out
+    print("✅ cmd_picks: 캐시 없는 종목은 죽지 않고 MISSING으로 보고 OK")
+
+
+def test_cmd_picks_group_by_conviction():
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir:
+        _write_summary_file(Path(summaries_dir), "2026-01-01_ch_a.md", "v1",
+                             "2026-01-04T20:00:00+09:00", "005930", "KR", "BULLISH", "HIGH")
+        _write_summary_file(Path(summaries_dir), "2026-01-02_ch_b.md", "v2",
+                             "2026-01-04T20:00:00+09:00", "000660", "KR", "BULLISH", "LOW")
+        for sym in ("005930", "000660"):
+            cache.save_candles(sym, "1d", _daily_series("2026-01-05", n=25), cache_dir=cache_dir)
+        cache.save_candles("KOSPI", "1d",
+                            _daily_series("2026-01-05", n=25, start=2000.0, step=5.0), cache_dir=cache_dir)
+
+        out = _capture_stdout(cmd_picks, make_client(),
+                               _picks_args(summaries_dir=summaries_dir, cache_dir=cache_dir, group="conviction"))
+    assert "conviction=HIGH" in out and "conviction=LOW" in out
+    print("✅ cmd_picks: --group conviction 세부 표 출력 OK")
+
+
+def test_cmd_picks_json_writes_report_file():
+    with tempfile.TemporaryDirectory() as summaries_dir, tempfile.TemporaryDirectory() as cache_dir, \
+         tempfile.TemporaryDirectory() as reports_dir:
+        _write_summary_file(Path(summaries_dir), "2026-01-01_ch_a.md", "v1",
+                             "2026-01-04T20:00:00+09:00", "005930", "KR", "BULLISH", "HIGH")
+        cache.save_candles("005930", "1d", _daily_series("2026-01-05", n=25), cache_dir=cache_dir)
+        cache.save_candles("KOSPI", "1d",
+                            _daily_series("2026-01-05", n=25, start=2000.0, step=5.0), cache_dir=cache_dir)
+
+        _capture_stdout(cmd_picks, make_client(), _picks_args(
+            summaries_dir=summaries_dir, cache_dir=cache_dir, json=True, reports_dir=reports_dir,
+        ))
+        out_files = list(Path(reports_dir).glob("picks_*.json"))
+        assert len(out_files) == 1
+        payload = json.loads(out_files[0].read_text(encoding="utf-8"))
+    assert payload["pick_count"] == 1
+    assert payload["picks"][0]["symbol"] == "005930"
+    assert "5" in payload["aggregate"]
+    print("✅ cmd_picks --json: reports/picks_{날짜}.json 저장 OK")
+
+
 def test_cmd_fetch_without_flag_errors_gracefully():
     c = make_client()
     buf = io.StringIO()
@@ -1877,4 +1976,8 @@ if __name__ == "__main__":
     test_sanity_guard_flags_high_win_rate_and_all_positive_alpha()
     test_sanity_guard_flags_annualized_over_100()
     test_sanity_guard_no_warnings_for_healthy_sample()
+    test_cmd_picks_end_to_end_table_and_summary()
+    test_cmd_picks_reports_missing_symbol_without_crashing()
+    test_cmd_picks_group_by_conviction()
+    test_cmd_picks_json_writes_report_file()
     print("\n모든 mock 테스트 통과 🎉")
