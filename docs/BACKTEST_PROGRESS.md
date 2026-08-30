@@ -18,7 +18,7 @@
 - [x] **M6. 비용 모델** — fee / tax / slippage 반영 + sanity guard 경고 출력
 - [x] **M7. 리포트 출력** — `main.py picks` 표 + 한국어 요약 문단 + `--json`
 - [x] **M8. 라벨링** — 커버리지 부족 / 사후작성 / 표본 부족 플래그
-- [ ] **M9. 규칙 전략** — rules 파싱 → `backtest.py`에 `run_rule_strategy`, `--strategy rule:{id}` 연결
+- [x] **M9. 규칙 전략** — rules 파싱 → `backtest.py`에 `run_rule_strategy`, `--strategy rule:{id}` 연결
 - [ ] **M10. 조합 비교** — `main.py picks-strategy`: 픽 단순보유 × vote/combo × 지수 3열
 - [ ] **M11. 마무리** — README 갱신, 전체 테스트 통과, 사용자에게 로컬 실데이터 실행 요청
 
@@ -29,6 +29,11 @@
 ## LOG
 
 <!-- 반복마다 아래 형식으로 3줄씩 추가. 최신 항목을 위에 쌓는다. -->
+
+### M9 (2026-08-30)
+- 무엇을: `toss/backtest.py`에 `run_rule_strategy()` 추가 — `kind: entry_exit` 규칙(ma_filter 추세필터 + RSI 매수/매도 임계값 + max_hold_days 시간청산)만 지원, 다른 kind는 NotImplementedError. `main.py cmd_backtest`에서 `--strategy rule:{id}`를 감지하면 `--strategy` choices 제약을 우회해 요약본에서 해당 id의 rule을 찾아 실행, 없으면 에러 메시지만 출력하고 안전하게 종료.
+- 왜 그렇게: 실제 8개 요약본은 전부 `rules: []`라(영상들이 수치화된 매매 규칙을 준 적이 없음, 이전 대화의 분석 결과) 이 기능은 지금 당장 쓸 데이터가 없지만 스펙이 요구한 기능이라 합성 데이터로 구현·검증. combo 전략과 헷갈리기 쉬운데, combo는 IBS 조건까지 포함하는 다른 전략이라 재사용하지 않고 규칙 그대로 새로 구현했다.
+- 다음 반복이 알아야 할 것: M10(조합 비교)부터. `main.py picks-strategy --strategy vote|combo`를 새로 만들어야 하는데, 캐시가 지금 60개뿐이라 combo(기본 ma_filter=200)는 대부분 종목에서 "데이터 부족"으로 스킵될 것 — 정상 동작이니 당황하지 말 것. vote는 60개로도 동작 확인됨.
 
 ### M8 (2026-08-30)
 - 무엇을: `toss/picks.py`에 `_is_post_hoc()`(published_at 대비 summary_written_at이 3일 넘게 늦으면 True, PickResult.post_hoc 필드로 노출) + `quality_labels()`(커버리지/사후작성/표본부족 3라벨) 추가. `main.py picks`에 `--coverage-pct`를 새로 받아 리포트 맨 위에 라벨을 출력하고 `--json`에도 포함.

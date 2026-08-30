@@ -540,6 +540,91 @@ def test_strategy_registry():
     print("✅ STRATEGY_RUNNERS/STRATEGY_LABELS 레지스트리 OK")
 
 
+def test_run_rule_strategy_entry_exit_by_trend_and_max_hold():
+    bars = _daily_series("2026-01-05", n=15, start=100.0, step=1.0)
+    # rsi_buy=101/rsi_sell=1000 은 RSI 범위(0~100) 밖이라 사실상 "항상 참/항상 거짓" —
+    # 그러면 진입은 추세필터(ma_filter)만으로, 청산은 max_hold_days만으로 결정되게 격리된다.
+    rule = summaries.Rule(id="test-rule", description="설명", kind="entry_exit",
+                           params={"ma_filter": 5, "rsi_period": 2, "rsi_buy": 101,
+                                   "rsi_sell": 1000, "max_hold_days": 3})
+    result = backtest.run_rule_strategy("TEST", bars, rule)
+    assert result.strategy == "rule:test-rule"
+    assert len(result.trades) >= 1
+    first = result.trades[0]
+    assert first.entry_price == 105.0   # open[5], trend(SMA5)[4]=103 최초로 조건 충족되는 시점
+    assert first.exit_price == 108.0    # open[8] (진입 3거래일 뒤 시간청산)
+    assert first.exit_reason == "max_hold_days"
+    print("✅ run_rule_strategy: 추세필터 진입 + max_hold_days 시간청산 OK")
+
+
+def test_run_rule_strategy_unsupported_kind_raises():
+    bars = _daily_series("2026-01-05", n=15)
+    rule = summaries.Rule(id="x", description="d", kind="something_else", params={})
+    try:
+        backtest.run_rule_strategy("TEST", bars, rule)
+        raise AssertionError("지원 안 하는 kind인데 에러가 안 났어요")
+    except NotImplementedError:
+        pass
+    print("✅ run_rule_strategy: kind='entry_exit' 아니면 NotImplementedError OK")
+
+
+def test_run_rule_strategy_missing_params_raises():
+    bars = _daily_series("2026-01-05", n=15)
+    rule = summaries.Rule(id="x", description="d", kind="entry_exit", params={"ma_filter": 5})
+    try:
+        backtest.run_rule_strategy("TEST", bars, rule)
+        raise AssertionError("필수 params 누락인데 에러가 안 났어요")
+    except ValueError as e:
+        assert "rsi_period" in str(e)
+    print("✅ run_rule_strategy: 필수 params 누락 시 ValueError(누락 키 포함) OK")
+
+
+def test_cmd_backtest_rule_strategy_looks_up_and_runs():
+    bars = _daily_series("2026-01-05", n=15)
+    with tempfile.TemporaryDirectory() as summaries_dir:
+        text = """---
+video_id: v1
+url: https://youtu.be/v1
+channel: 채널
+title: "제목"
+published_at: 2026-01-01T00:00:00+09:00
+
+mentions: []
+rules:
+  - id: test-rule
+    description: "설명"
+    kind: entry_exit
+    params:
+      ma_filter: 5
+      rsi_period: 2
+      rsi_buy: 101
+      rsi_sell: 1000
+      max_hold_days: 3
+---
+"""
+        (Path(summaries_dir) / "s.md").write_text(text, encoding="utf-8")
+        c = make_client()
+        with mock.patch("main.market.get_all_candles", return_value=bars):
+            out = _capture_stdout(cmd_backtest, c, _backtest_args(
+                strategy="rule:test-rule", symbol="TEST", summaries_dir=summaries_dir,
+            ))
+    assert "rule:test-rule" in out or "총 수익률" in out
+    assert "바이앤홀드 대비" in out
+    print("✅ cmd_backtest --strategy rule:{id}: 요약본에서 규칙 조회 후 백테스트 실행 OK")
+
+
+def test_cmd_backtest_rule_not_found_errors_gracefully():
+    with tempfile.TemporaryDirectory() as summaries_dir:
+        c = make_client()
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf), mock.patch("main.market.get_all_candles",
+                                                           return_value=_daily_series("2026-01-05", n=15)):
+            cmd_backtest(c, _backtest_args(strategy="rule:no-such-id", symbol="TEST",
+                                            summaries_dir=summaries_dir))
+    assert "no-such-id" in buf.getvalue()
+    print("✅ cmd_backtest --strategy rule:{없는id}: 죽지 않고 에러 메시지만 출력 OK")
+
+
 def _cyclic_bars(n=150):
     """MA(5,20) 등 기본 파라미터로도 실제 크로스 신호가 나오는 사인파 기반 합성 데이터."""
     closes = [100 + 15 * math.sin(i / 10) + i * 0.05 for i in range(n)]
@@ -1972,6 +2057,11 @@ if __name__ == "__main__":
     test_run_volatility_breakout_no_lookahead()
     test_run_trend_meanrev_combo()
     test_strategy_registry()
+    test_run_rule_strategy_entry_exit_by_trend_and_max_hold()
+    test_run_rule_strategy_unsupported_kind_raises()
+    test_run_rule_strategy_missing_params_raises()
+    test_cmd_backtest_rule_strategy_looks_up_and_runs()
+    test_cmd_backtest_rule_not_found_errors_gracefully()
     test_ema_macd()
     test_atr()
     test_donchian_no_lookahead()

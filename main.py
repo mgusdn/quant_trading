@@ -43,6 +43,7 @@
     python main.py picks                          # 픽 이벤트 스터디 리포트 (+5/20/60/120거래일)
     python main.py picks --horizon 20,60,120 --group conviction
     python main.py picks --json                   # reports/picks_{YYYYMMDD}.json 저장
+    python main.py backtest 005930 --strategy rule:rsi2-200ma   # 영상 매매 규칙 단독 백테스트
 """
 from __future__ import annotations
 
@@ -192,6 +193,36 @@ REGIME_SUPPORTED_STRATEGIES = {"ma", "ibs", "combo", "vbo", "vote"}
 
 
 def cmd_backtest(client: TossClient, args) -> None:
+    if args.strategy.startswith("rule:"):
+        rule_id = args.strategy.split(":", 1)[1]
+        parsed = summaries.load_summaries(args.summaries_dir)
+        rule = next((r for s in parsed for r in s.rules if r.id == rule_id), None)
+        if rule is None:
+            print(f"❌ 오류: {args.summaries_dir}/ 에서 rule id={rule_id!r} 를 찾을 수 없어요.",
+                  file=sys.stderr)
+            return
+        print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
+        candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
+        result = backtest.run_rule_strategy(
+            args.symbol, candles, rule,
+            fee_bps=args.fee_bps, slippage_bps=args.slippage_bps, position_pct=args.position_pct,
+        )
+        _print_backtest_result(result, len(candles))
+        if not args.no_benchmark:
+            bench = backtest.run_buy_and_hold(
+                args.symbol, candles, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+            )
+            diff = result.total_return_pct - bench.total_return_pct
+            print(f"\n바이앤홀드 대비: {'+' if diff >= 0 else ''}{diff:.2f}%p "
+                  f"(바이앤홀드 {bench.total_return_pct:+.2f}%)")
+        return
+
+    if args.strategy not in backtest.STRATEGY_RUNNERS:
+        print(f"❌ 오류: 지원하지 않는 --strategy 예요: {args.strategy!r} "
+              f"(선택지: {', '.join(backtest.STRATEGY_RUNNERS)}, 또는 rule:{{요약본의 rule id}})",
+              file=sys.stderr)
+        return
+
     count = max(args.count, STRATEGY_MIN_COUNT.get(args.strategy, 0))
     if count != args.count:
         print(f"'{args.strategy}' 전략은 장기 지표를 써서 수집량을 {args.count} → {count}로 올려요.")
@@ -709,8 +740,10 @@ def main() -> int:
     p_bt = sub.add_parser("backtest", help="전략 백테스트 (ma/ibs/combo/vbo)")
     p_bt.add_argument("symbol", help="종목 코드")
     p_bt.add_argument("--strategy", default="ma",
-                       choices=["ma", "ibs", "combo", "vbo", "vote", "portfolio"],
-                       help="백테스트할 전략 (기본 ma)")
+                       help="백테스트할 전략: ma/ibs/combo/vbo/vote/portfolio, "
+                            "또는 rule:{요약본 rule id} (기본 ma)")
+    p_bt.add_argument("--summaries-dir", default="summaries",
+                       help="--strategy rule:{id} 조회용 요약본 디렉터리 (기본 summaries)")
     p_bt.add_argument("-n", "--count", type=int, default=300, help="수집할 일봉 개수 (기본 300)")
     p_bt.add_argument("--fee-bps", type=float, default=0.0,
                        help="매수/매도 편도 수수료 bp, 1bp=0.01%% (기본 0)")
