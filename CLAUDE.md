@@ -5,7 +5,6 @@
 ## 프로젝트
 
 토스증권 Open API 기반 자동매매 봇 + 백테스트 엔진 (Python, 외부 의존성 최소).
-현재 진행 중인 작업: **유튜브 투자 영상 요약본 기반 백테스트** (`docs/youtube-backtest-spec.md`)
 
 ## 폴더 지도
 
@@ -18,13 +17,8 @@ toss_bot/
 │   ├── config.py  auth.py  client.py
 │   ├── market.py  account.py  order.py
 │   └── backtest.py                  # 지표 + 전략 러너 + BacktestResult
-├── docs/
-│   ├── youtube-backtest-spec.md     # ★ 현재 작업 스펙 (읽기 전용, 수정 금지)
-│   └── BACKTEST_PROGRESS.md         # ★ 진행 상태 (여기에만 기록)
 ├── ensemblestrategyspec.md          # 앙상블 전략 스펙 + backtest.py 공개 API 목록
 ├── tossapiguide.md                  # 엔드포인트·인증·rate limit·에러 코드
-├── summaries/                       # 유튜브 영상 요약본 (사람이 작성, 코드가 파싱)
-│   └── _TEMPLATE.md
 └── data/cache/                      # 캔들 캐시 (git 제외)
 ```
 
@@ -34,7 +28,6 @@ toss_bot/
 |---|---|
 | API 엔드포인트·응답 필드·에러 코드가 필요할 때 | `tossapiguide.md` |
 | `backtest.py`의 기존 함수 시그니처가 필요할 때 | `ensemblestrategyspec.md` §1 |
-| 백테스트 작업을 이어갈 때 | `docs/youtube-backtest-spec.md` → `docs/BACKTEST_PROGRESS.md` |
 
 **추측 금지**: 엔드포인트·파라미터·응답 필드를 기억으로 지어내지 말고 위 문서에서 확인한다.
 문서에 없으면 `https://openapi.tossinvest.com/openapi-docs/latest/openapi.json` 을 확인하거나 BLOCKED에 남긴다.

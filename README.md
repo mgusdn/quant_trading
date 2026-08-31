@@ -1,7 +1,7 @@
-# 토스증권 자동매매 봇 — 1~6단계: 인증 + 시세 + 계좌 + 백테스팅 + 수동 확인 매매 + 실시간 스트림 + 유튜브 픽 백테스트
+# 토스증권 자동매매 봇 — 1~5단계: 인증 + 시세 + 계좌 + 백테스팅 + 수동 확인 매매 + 실시간 스트림
 
 로드맵 1단계(인증·시세), 2단계(계좌·자산), 3단계(백테스팅), 4단계(수동 확인 매매),
-5단계(실시간 체결·호가 스트림), 6단계(유튜브 투자 채널 요약본 기반 백테스트) 구현체입니다.
+5단계(실시간 체결·호가 스트림) 구현체입니다.
 
 ## ⚠️ 4단계부터는 실제 계좌의 실제 돈이 오갑니다
 
@@ -68,13 +68,6 @@ python main.py cancel <orderId> --live   # 실제 주문 취소 (y/n 확인)
 
 python main.py watch 005930 AAPL         # 체결가 실시간 스트림 (Ctrl+C 로 종료)
 python main.py watch 005930 --orderbook  # 호가까지 함께 구독
-
-python main.py fetch --from-summaries              # summaries/ 등장 종목 캔들 캐시 수집 (로컬 전용)
-python main.py fetch --from-summaries --refresh -n 400   # 캐시 무시하고 400개로 다시 수집
-python main.py picks                                # 유튜브 픽 이벤트 스터디 리포트
-python main.py picks --horizon 20,60,120 --group conviction --json
-python main.py picks-strategy --strategy vote        # 픽 단순보유 vs 타이밍전략 vs 지수 (MDD 비교)
-python main.py backtest 005930 --strategy rule:rsi2-200ma   # 영상이 설명한 매매 규칙 단독 백테스트
 ```
 
 `holdings`/`trade`/`buying-power` 등 계좌 관련 명령은 계좌를 지정해야 해요.
@@ -108,20 +101,12 @@ toss_bot/
 │   ├── client.py      # HTTP 클라이언트: 401 재인증, 429 Retry-After 대기, 5xx 백오프
 │   ├── market.py      # 현재가 / 캔들 / 지수 캔들 / 과거 데이터 페이지네이션 수집
 │   ├── account.py     # 계좌 목록 / 보유 종목·손익 조회
-│   ├── backtest.py    # 전략 6종(ma/ibs/combo/vbo/vote/portfolio) + 영상 규칙(rule:{id}) 시뮬레이션
-│   │                  #   + CAGR/샤프/손익비 등 지표 + 그리드서치·walk-forward + 최신 신호 판정
+│   ├── backtest.py    # 전략 6종(ma/ibs/combo/vbo/vote/portfolio) + CAGR/샤프/손익비 등 지표
+│   │                  #   + 그리드서치·walk-forward + 최신 신호 판정
 │   ├── order.py       # 매수가능금액/매도가능수량 조회 + 시장가 주문 생성·조회·취소
 │   ├── ws.py          # 실시간 체결·호가 WebSocket 스트림 (구독 상태 관리 + 자동 재연결)
-│   ├── summaries.py   # 유튜브 요약본(summaries/*.md) frontmatter 파서 (6단계)
-│   ├── cache.py       # 캔들 캐시 계층 data/cache/{symbol}_1d.json — 기본 완전 오프라인 (6단계)
-│   ├── tradingdays.py # published_at → 다음 거래일 진입 시점 매핑, 미래참조 방지 (6단계)
-│   └── picks.py       # 픽 이벤트 스터디: 보유기간 수익률/MFE·MAE/벤치마크(alpha)/비용모델/
-│                       #   sanity guard/라벨링/타이밍전략 비교 (6단계, docs/youtube-backtest-spec.md)
-├── docs/
-│   ├── youtube-backtest-spec.md   # 6단계 작업 지시서 (읽기 전용)
-│   └── BACKTEST_PROGRESS.md       # 6단계 마일스톤 진행 상태 + 로그 + BLOCKED
-├── summaries/         # 유튜브 영상 요약본 (사람이 작성, summaries.py가 파싱) — README.md 참고
-├── data/cache/        # 캔들 캐시 (git 제외, fetch 명령으로 채움)
+│   └── cache.py       # 캔들 캐시 계층 data/cache/{symbol}_1d.json — 기본 완전 오프라인
+├── data/cache/        # 캔들 캐시 (git 제외)
 ├── webapp/            # 웹 대시보드 (FastAPI + React) — 읽기 전용, 실주문 없음. webapp/README.md 참고
 ├── .env.example
 ├── test_mock.py       # 오프라인 테스트 (API 키 없이 실행 가능)
@@ -225,41 +210,6 @@ res = order.create_market_order(client, "005930", "BUY", quantity=1)   # 실제 
   `stresstest` 명령으로 겹치는 롤링 구간마다 승률·최악손실을 확인해 일관성을 점검하세요.
   `run_portfolio` 결과의 `correlations` 필드는 구성 전략 간 실제 상관계수도 보여줘요
   (문서로만 "상관관계 낮은 전략을 섞으라"고 하지 않고 직접 측정).
-
-## 6단계: 유튜브 요약본 기반 백테스트
-
-유튜브 투자 채널이 영상에서 말한 종목 픽·매매 규칙을 토스 일봉으로 "그 말대로 했으면
-어땠는지" 미래참조 없이 검증하는 기능이에요. 전체 설계는 `docs/youtube-backtest-spec.md`,
-진행 상태·의사결정 로그는 `docs/BACKTEST_PROGRESS.md`에 있어요.
-
-### 실행 순서
-
-1. `summaries/{YYYY-MM-DD}_{채널}_{제목}.md` 로 요약본을 작성해요 (`summaries/_TEMPLATE.md` 참고,
-   `stance`/`conviction`은 **영상 발언만** 근거로, 결과를 보고 사후에 바꾸지 마세요).
-2. `python main.py fetch --from-summaries --refresh -n 400` 로 요약본에 등장한 모든 종목 +
-   벤치마크(코스피/QQQ) 캔들을 캐시에 채워요. **⚠️ 지금 저장소의 `data/cache/`에는 개발 중에
-   받아둔 60개짜리 캐시만 있어요 — `picks-strategy`의 vote/combo 비교는 캔들이 더 필요하니
-   실제로 결론을 내리려면 반드시 `--refresh -n 400` 이상으로 직접 다시 받으세요.**
-3. `python main.py picks --horizon 5,20,60,120 --group conviction` 로 픽별 보유기간 수익률·
-   지수 대비 alpha·승률을 확인해요. 리포트 맨 위 커버리지/사후작성/표본부족 라벨과
-   sanity guard 경고를 꼭 읽으세요 — 경고가 있으면 결론을 내리면 안 돼요.
-4. `python main.py picks-strategy --strategy vote` 로 "그냥 픽만 사서 들고 있기"보다 타이밍
-   전략을 얹었을 때 MDD가 줄어드는지 비교해요.
-5. 영상이 구체적인 매매 규칙(RSI·이평선 조건 등)을 말했다면 요약본 `rules:`에 적어두고
-   `python main.py backtest 005930 --strategy rule:{그 id}` 로 단독 검증할 수 있어요.
-
-### 알려진 한계 (BLOCKED, `docs/BACKTEST_PROGRESS.md` 참고)
-
-- **미국 벤치마크는 진짜 지수가 아니라 QQQ ETF 대용이에요** — 토스 Open API의
-  `market-indicators`가 지원하는 심볼이 `KOSPI`/`KOSDAQ`/국채뿐이라 NASDAQ을 못 가져와요.
-- **국내 매도 거래세·토스 실제 수수료율은 아직 미확인**이라 `apply_costs`는 자리표시자
-  기본값(`--fee-bps 15 --tax-bps 15 --slippage-bps 10`)만 써요.
-- **커버리지%는 자동 계산이 안 돼요** — 대상 기간에 채널이 올린 영상 수 대비 요약본 비율을
-  사람이 직접 확인해서 `python main.py picks --coverage-pct 값` 으로 넘겨야 라벨이 정확해요.
-  안 넘기면 "미기록"으로 정직하게 표시돼요(0%나 100%로 임의 추정하지 않음).
-- 지금 이 저장소의 `summaries/` 8개는 표본이 11건(BULLISH/BEARISH 기준)뿐이라 스펙의
-  최소 30건에 못 미쳐요 — `picks` 실행 시 항상 `[표본 부족]` 라벨이 뜨는 게 정상이고,
-  더 많은 기간의 영상을 요약본으로 추가하기 전까지는 통계적 결론을 내리면 안 돼요.
 
 ## 알아두기
 

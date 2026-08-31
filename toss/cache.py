@@ -9,13 +9,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import market
-from .client import TossClient
+from .client import TossApiError, TossClient
 
 DEFAULT_CACHE_DIR = Path("data/cache")
 
@@ -98,6 +99,9 @@ def fetch_symbols(
     refresh=False면 이미 캐시 파일이 있는 종목은 네트워크 없이 건너뛴다.
     실제로 네트워크를 호출하는 종목들 사이에는 rate limit(캔들 20회/초) 여유를 두고
     `sleep_seconds`(기본 60ms) 만큼 대기한다.
+    한 종목이 API에서 404(상장폐지·합병 등으로 더 이상 존재하지 않는 종목)를 반환해도
+    나머지 종목 수집은 계속한다 — 종목 하나 때문에 전체 배치를 죽일 이유가 없다.
+    실패한 종목은 반환값에 없다.
     반환값: {symbol: 캐시된 캔들 개수}.
     """
     result: dict[str, int] = {}
@@ -109,7 +113,12 @@ def fetch_symbols(
             continue
         if fetched_any:
             time.sleep(sleep_seconds)
-        candles = market.get_all_candles(client, symbol, interval=interval, limit=need)
+        try:
+            candles = market.get_all_candles(client, symbol, interval=interval, limit=need)
+        except TossApiError as e:
+            print(f"WARN: {symbol} 수집 실패({e}) — 상장폐지·티커 변경 가능성, 건너뜀", file=sys.stderr)
+            fetched_any = True
+            continue
         save_candles(symbol, interval, candles, cache_dir=cache_dir)
         result[symbol] = len(candles)
         fetched_any = True

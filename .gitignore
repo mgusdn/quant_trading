@@ -21,17 +21,12 @@ venv/
 # Logs
 *.log
 
-# 유튜브 백테스트 — 캔들 캐시·생성 리포트 (재생성 가능, git 제외)
+# 캔들 캐시 (재생성 가능, git 제외)
 data/cache/*
 !data/cache/.gitkeep
-reports/
 
 # 관심종목 — 개인 데이터, git 제외
 data/watchlist.json
-
-# yt-stt 파이프라인이 만든 검토 전 초안 — 사람이 검토 후 '_draft_' 접두사를 떼서
-# 승격하기 전까지는 git add -A 등에 실수로 딸려 들어가지 않게 막는다.
-summaries/_draft_*.md
 
 # 웹 대시보드
 webapp/frontend/node_modules/

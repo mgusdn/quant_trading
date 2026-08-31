@@ -36,28 +36,15 @@
     ── 5단계: 실시간 체결/호가 스트림 (Ctrl+C 로 종료) ──
     python main.py watch 005930 AAPL            # 체결가 실시간 스트림
     python main.py watch 005930 --orderbook     # 호가까지 함께 구독
-
-    ── 6단계: 유튜브 요약본 기반 백테스트 (docs/youtube-backtest-spec.md) ──
-    python main.py fetch --from-summaries        # summaries/ 에 등장한 모든 종목 캔들 캐시 수집
-    python main.py fetch --from-summaries --refresh   # 캐시 무시하고 강제로 다시 수집
-    python main.py picks                          # 픽 이벤트 스터디 리포트 (+5/20/60/120거래일)
-    python main.py picks --horizon 20,60,120 --group conviction
-    python main.py picks --json                   # reports/picks_{YYYYMMDD}.json 저장
-    python main.py backtest 005930 --strategy rule:rsi2-200ma   # 영상 매매 규칙 단독 백테스트
-    python main.py picks-strategy --strategy vote   # 픽 단순보유 vs vote전략 vs 지수보유 (MDD 비교)
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
-import dataclasses
-import json
 import logging
 import sys
-from datetime import date
-from pathlib import Path
 
-from toss import TossClient, market, account, backtest, cache, order, picks, summaries
+from toss import TossClient, market, account, backtest, order
 from toss.ws import TossStream
 
 
@@ -194,33 +181,9 @@ REGIME_SUPPORTED_STRATEGIES = {"ma", "ibs", "combo", "vbo", "vote"}
 
 
 def cmd_backtest(client: TossClient, args) -> None:
-    if args.strategy.startswith("rule:"):
-        rule_id = args.strategy.split(":", 1)[1]
-        parsed = summaries.load_summaries(args.summaries_dir)
-        rule = next((r for s in parsed for r in s.rules if r.id == rule_id), None)
-        if rule is None:
-            print(f"❌ 오류: {args.summaries_dir}/ 에서 rule id={rule_id!r} 를 찾을 수 없어요.",
-                  file=sys.stderr)
-            return
-        print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
-        candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
-        result = backtest.run_rule_strategy(
-            args.symbol, candles, rule,
-            fee_bps=args.fee_bps, slippage_bps=args.slippage_bps, position_pct=args.position_pct,
-        )
-        _print_backtest_result(result, len(candles))
-        if not args.no_benchmark:
-            bench = backtest.run_buy_and_hold(
-                args.symbol, candles, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
-            )
-            diff = result.total_return_pct - bench.total_return_pct
-            print(f"\n바이앤홀드 대비: {'+' if diff >= 0 else ''}{diff:.2f}%p "
-                  f"(바이앤홀드 {bench.total_return_pct:+.2f}%)")
-        return
-
     if args.strategy not in backtest.STRATEGY_RUNNERS:
         print(f"❌ 오류: 지원하지 않는 --strategy 예요: {args.strategy!r} "
-              f"(선택지: {', '.join(backtest.STRATEGY_RUNNERS)}, 또는 rule:{{요약본의 rule id}})",
+              f"(선택지: {', '.join(backtest.STRATEGY_RUNNERS)})",
               file=sys.stderr)
         return
 
@@ -575,212 +538,6 @@ def cmd_watch(client: TossClient, args) -> None:
         print("\n종료할게요.")
 
 
-def cmd_fetch(client: TossClient, args) -> None:
-    if not args.from_summaries:
-        print("❌ 오류: --from-summaries 플래그가 필요해요 (다른 수집 방식은 아직 없어요).",
-              file=sys.stderr)
-        return
-
-    parsed = summaries.load_summaries(args.summaries_dir)
-    if not parsed:
-        print(f"{args.summaries_dir}/ 에 유효한 요약본이 없어요.")
-        return
-
-    symbols: set[str] = set()
-    for s in parsed:
-        for m in s.mentions:
-            symbols.add(m.symbol)
-    ordered = sorted(symbols)
-
-    print(f"요약본 {len(parsed)}개에서 종목 {len(ordered)}개 발견: {', '.join(ordered)}")
-    counts = cache.fetch_symbols(
-        client, ordered, need=args.count, refresh=args.refresh, cache_dir=args.cache_dir,
-    )
-    for symbol in ordered:
-        n = counts[symbol]
-        print(f"  ✅ {symbol}: 캔들 {n}개 → {args.cache_dir}/{symbol}_1d.json")
-
-
-def _load_cached_or_empty(symbol: str, cache_dir: str) -> list[dict]:
-    """리포트용: 캐시가 없거나 부족해도 리포트 전체를 중단시키지 않고 빈 리스트로 처리한다
-    (해당 종목/지수는 자연히 MissingPick 또는 벤치마크 None으로 반영됨)."""
-    try:
-        return cache.load_candles(None, symbol, need=1, cache_dir=cache_dir)
-    except ValueError:
-        return []
-
-
-def _fmt_pct(v: float | None) -> str:
-    return f"{v:+.2f}%" if v is not None else "-"
-
-
-def _print_picks_table(results: list, horizons: tuple[int, ...]) -> None:
-    agg = picks.aggregate_by_horizon(results, horizons)
-    print(f"{'지평선':>10s} {'표본':>5s} {'평균':>9s} {'중앙값':>9s} {'비용반영평균':>12s} {'승률(alpha)':>14s}")
-    print("-" * 66)
-    for h in horizons:
-        a = agg[h]
-        win = f"{a['win_rate_pct']:.1f}%(n={a['alpha_n']})" if a["win_rate_pct"] is not None else "-"
-        print(f"{'+' + str(h) + '거래일':>10s} {a['n']:>5d} {_fmt_pct(a['mean_pct']):>9s} "
-              f"{_fmt_pct(a['median_pct']):>9s} {_fmt_pct(a['mean_after_cost_pct']):>12s} {win:>14s}")
-
-
-def _picks_summary_paragraph(results: list, missing: list, horizons: tuple[int, ...]) -> str:
-    agg = picks.aggregate_by_horizon(results, horizons)
-    parts = [f"이 채널의 픽 {len(results)}건(매수/회피 합산)을 분석했습니다."]
-    for h in horizons:
-        a = agg[h]
-        if a["n"] == 0:
-            continue
-        win_s = f"{a['win_rate_pct']:.0f}%(n={a['alpha_n']})" if a["win_rate_pct"] is not None else "계산 불가"
-        parts.append(f"+{h}거래일 기준 평균 {a['mean_pct']:+.1f}%(표본 {a['n']}건), 지수 대비 승률 {win_s}.")
-    if missing:
-        syms = ", ".join(sorted({m.symbol for m in missing}))
-        parts.append(f"캔들 데이터가 없어 MISSING 처리된 종목 {len(missing)}건: {syms}.")
-    parts.append("표본이 30건 미만이거나 위 sanity guard 경고가 있다면 결론을 내리지 마세요.")
-    return " ".join(parts)
-
-
-def cmd_picks(client: TossClient, args) -> None:
-    parsed = summaries.load_summaries(args.summaries_dir)
-    if not parsed:
-        print(f"{args.summaries_dir}/ 에 유효한 요약본이 없어요.")
-        return
-
-    horizons = tuple(sorted(int(h.strip()) for h in args.horizon.split(",") if h.strip()))
-
-    mention_symbols = sorted({m.symbol for s in parsed for m in s.mentions})
-    candles_by_symbol = {sym: _load_cached_or_empty(sym, args.cache_dir) for sym in mention_symbols}
-    index_candles_by_market = {
-        market_code: _load_cached_or_empty(symbol, args.cache_dir)
-        for market_code, symbol in picks.BENCHMARK_SYMBOL_BY_MARKET.items()
-    }
-
-    results, missing = picks.evaluate_picks(
-        parsed, candles_by_symbol, horizons=horizons, index_candles_by_market=index_candles_by_market,
-    )
-    for r in results:
-        picks.apply_costs(r, fee_bps=args.fee_bps, tax_bps=args.tax_bps,
-                           slippage_bps=args.slippage_bps, horizons=horizons)
-
-    print(f"=== 유튜브 픽 이벤트 스터디 (요약본 {len(parsed)}개, 픽 {len(results)}건, "
-          f"MISSING {len(missing)}건) ===")
-    for label in picks.quality_labels(results, coverage_pct=args.coverage_pct):
-        print(label)
-    print()
-    if missing:
-        by_reason: dict[str, list[str]] = {}
-        for m in missing:
-            by_reason.setdefault(m.reason, []).append(m.symbol)
-        for reason, syms in by_reason.items():
-            print(f"  MISSING({reason}): {', '.join(sorted(set(syms)))}")
-    print()
-
-    # 매수(BULLISH)/회피(BEARISH) 픽은 항상 나눠서 보여준다 (§2: BEARISH는 "별도 집계") —
-    # 합쳐서 승률을 내면 회피 콜이 적중한 경우(alpha<0)까지 "패배"로 셀 위험이 있다.
-    stance_groups = picks.group_picks(results, "stance")
-    for stance_label, group_results in stance_groups.items():
-        title = "매수(BULLISH)" if stance_label == "BULLISH" else "회피(BEARISH)"
-        print(f"--- {title} 픽 (n={len(group_results)}) ---")
-        _print_picks_table(group_results, horizons)
-        if stance_label == "BEARISH":
-            print("  ※ 회피 픽은 alpha(초과수익)가 음수여야 판단이 맞은 것 — "
-                  "위 승률은 이미 그렇게 부호 보정된 값입니다.")
-        print()
-
-    if args.group and args.group != "stance":
-        for label, group_results in picks.group_picks(results, args.group).items():
-            print(f"--- {args.group}={label} (n={len(group_results)}) ---")
-            _print_picks_table(group_results, horizons)
-            print()
-
-    print("--- 전체 합산 (매수+회피 혼합 — 위 stance별 표를 우선 참고하세요) ---")
-    _print_picks_table(results, horizons)
-    print()
-
-    any_warning = False
-    for h in horizons:
-        for w in picks.sanity_guard(results, h):
-            print(f"[+{h}거래일] {w}")
-            any_warning = True
-    if not any_warning:
-        print("✅ sanity guard 경고 없음.")
-    print()
-
-    print(_picks_summary_paragraph(results, missing, horizons))
-
-    if args.json:
-        reports_dir = Path(args.reports_dir)
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        out_path = reports_dir / f"picks_{date.today():%Y%m%d}.json"
-        payload = {
-            "generated_at": date.today().isoformat(),
-            "horizons": list(horizons),
-            "cost_bps": {"fee": args.fee_bps, "tax": args.tax_bps, "slippage": args.slippage_bps},
-            "summary_count": len(parsed),
-            "pick_count": len(results),
-            "coverage_pct": args.coverage_pct,
-            "quality_labels": picks.quality_labels(results, coverage_pct=args.coverage_pct),
-            "missing": [dataclasses.asdict(m) for m in missing],
-            "aggregate": {str(h): v for h, v in picks.aggregate_by_horizon(results, horizons).items()},
-            "picks": [dataclasses.asdict(r) for r in results],
-        }
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        print(f"\n💾 저장: {out_path}")
-
-
-def cmd_picks_strategy(client: TossClient, args) -> None:
-    parsed = summaries.load_summaries(args.summaries_dir)
-    if not parsed:
-        print(f"{args.summaries_dir}/ 에 유효한 요약본이 없어요.")
-        return
-
-    mention_symbols = sorted({m.symbol for s in parsed for m in s.mentions})
-    candles_by_symbol = {sym: _load_cached_or_empty(sym, args.cache_dir) for sym in mention_symbols}
-    index_candles_by_market = {
-        market_code: _load_cached_or_empty(symbol, args.cache_dir)
-        for market_code, symbol in picks.BENCHMARK_SYMBOL_BY_MARKET.items()
-    }
-
-    results, missing = picks.evaluate_picks(
-        parsed, candles_by_symbol, index_candles_by_market=index_candles_by_market,
-    )
-    label = backtest.STRATEGY_LABELS.get(args.strategy, args.strategy)
-    print(f"=== 픽 종목 타이밍전략 비교: 단순보유 vs {label} vs 지수보유 (판정 기준: MDD 감소) ===")
-    print(f"{'종목':8s} {'단순%':>8s} {'단순MDD':>9s} {'전략%':>8s} {'전략MDD':>9s} "
-          f"{'지수%':>8s} {'MDD개선':>8s}")
-    print("-" * 66)
-
-    def f(v: float | None) -> str:
-        return f"{v:+.1f}%" if v is not None else "-"
-
-    evaluated = 0
-    improved = 0
-    for r in results:
-        cmp = picks.compare_strategy_to_hold(
-            r, candles_by_symbol.get(r.symbol, []), index_candles_by_market.get(r.market), args.strategy,
-        )
-        hold, strat, idx = cmp["hold"], cmp["strategy"], cmp["index_hold"]
-        if hold is None or strat is None:
-            print(f"{r.symbol:8s}  데이터 부족 ('{args.strategy}' 전략의 최소 캔들 수 미달)")
-            continue
-        evaluated += 1
-        if cmp["mdd_improved"]:
-            improved += 1
-        print(f"{r.symbol:8s} {f(hold.total_return_pct):>8s} {f(hold.max_drawdown_pct):>9s} "
-              f"{f(strat.total_return_pct):>8s} {f(strat.max_drawdown_pct):>9s} "
-              f"{f(idx.total_return_pct) if idx else '-':>8s} "
-              f"{'YES' if cmp['mdd_improved'] else 'no':>8s}")
-
-    print()
-    if evaluated:
-        print(f"MDD 개선 종목: {improved}/{evaluated}건 ({improved / evaluated * 100:.0f}%) "
-              "— 판정 기준은 수익률이 아니라 MDD 감소입니다.")
-    else:
-        print(f"'{args.strategy}' 전략을 적용할 만큼 캔들이 쌓인 종목이 없어요 "
-              "(최소 캔들 수 미달 — data/cache를 --refresh 로 더 오래 수집해보세요).")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="토스증권 Open API 시세 조회")
     parser.add_argument("-v", "--verbose", action="store_true", help="디버그 로그")
@@ -805,10 +562,7 @@ def main() -> int:
     p_bt = sub.add_parser("backtest", help="전략 백테스트 (ma/ibs/combo/vbo)")
     p_bt.add_argument("symbol", help="종목 코드")
     p_bt.add_argument("--strategy", default="ma",
-                       help="백테스트할 전략: ma/ibs/combo/vbo/vote/portfolio, "
-                            "또는 rule:{요약본 rule id} (기본 ma)")
-    p_bt.add_argument("--summaries-dir", default="summaries",
-                       help="--strategy rule:{id} 조회용 요약본 디렉터리 (기본 summaries)")
+                       help="백테스트할 전략: ma/ibs/combo/vbo/vote/portfolio (기본 ma)")
     p_bt.add_argument("-n", "--count", type=int, default=300, help="수집할 일봉 개수 (기본 300)")
     p_bt.add_argument("--fee-bps", type=float, default=0.0,
                        help="매수/매도 편도 수수료 bp, 1bp=0.01%% (기본 0)")
@@ -948,42 +702,6 @@ def main() -> int:
     p_watch.add_argument("symbols", nargs="+", help="종목 코드 (여러 개 가능)")
     p_watch.add_argument("--orderbook", action="store_true", help="호가도 함께 구독")
 
-    p_fetch = sub.add_parser("fetch", help="요약본에 등장한 종목 캔들을 캐시에 수집 (로컬 전용)")
-    p_fetch.add_argument("--from-summaries", action="store_true",
-                          help="summaries/ 안의 모든 종목을 수집 대상으로 삼음")
-    p_fetch.add_argument("--refresh", action="store_true",
-                          help="캐시 무시하고 강제로 다시 수집")
-    p_fetch.add_argument("-n", "--count", type=int, default=800,
-                          help="종목별 수집할 일봉 개수 (기본 800)")
-    p_fetch.add_argument("--summaries-dir", default="summaries", help="요약본 디렉터리 (기본 summaries)")
-    p_fetch.add_argument("--cache-dir", default="data/cache", help="캔들 캐시 디렉터리 (기본 data/cache)")
-
-    p_picks = sub.add_parser("picks", help="유튜브 픽 이벤트 스터디 리포트 (오프라인, 캐시 기반)")
-    p_picks.add_argument("--horizon", default="5,20,60,120",
-                          help="보유기간(거래일) 콤마구분 (기본 5,20,60,120)")
-    p_picks.add_argument("--group", choices=["conviction", "market", "stance", "year"], default=None,
-                          help="이 기준별 세부 표도 함께 출력 (기본: 전체 합산만)")
-    p_picks.add_argument("--fee-bps", type=float, default=picks.DEFAULT_FEE_BPS,
-                          help=f"편도 수수료 bp (기본 {picks.DEFAULT_FEE_BPS})")
-    p_picks.add_argument("--tax-bps", type=float, default=picks.DEFAULT_TAX_BPS,
-                          help=f"매도세 bp (기본 {picks.DEFAULT_TAX_BPS}, 매도 시에만 적용)")
-    p_picks.add_argument("--slippage-bps", type=float, default=picks.DEFAULT_SLIPPAGE_BPS,
-                          help=f"편도 슬리피지 bp (기본 {picks.DEFAULT_SLIPPAGE_BPS})")
-    p_picks.add_argument("--summaries-dir", default="summaries", help="요약본 디렉터리 (기본 summaries)")
-    p_picks.add_argument("--cache-dir", default="data/cache", help="캔들 캐시 디렉터리 (기본 data/cache)")
-    p_picks.add_argument("--json", action="store_true",
-                          help="reports/picks_{YYYYMMDD}.json 으로도 저장")
-    p_picks.add_argument("--reports-dir", default="reports", help="--json 저장 위치 (기본 reports)")
-    p_picks.add_argument("--coverage-pct", type=float, default=None,
-                          help="대상 기간 채널 영상 수 대비 요약본 비율(%%) — 사람이 직접 확인해 입력 (기본: 미기록)")
-
-    p_ps = sub.add_parser("picks-strategy",
-                           help="픽 종목에 타이밍 전략(vote/combo) 적용 시 MDD 개선 여부 비교")
-    p_ps.add_argument("--strategy", default="vote", choices=["vote", "combo"],
-                       help="적용할 타이밍 전략 (기본 vote)")
-    p_ps.add_argument("--summaries-dir", default="summaries", help="요약본 디렉터리 (기본 summaries)")
-    p_ps.add_argument("--cache-dir", default="data/cache", help="캔들 캐시 디렉터리 (기본 data/cache)")
-
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -999,8 +717,7 @@ def main() -> int:
             "compare": cmd_compare, "stresstest": cmd_stresstest, "signal": cmd_signal,
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
-            "watch": cmd_watch, "fetch": cmd_fetch, "picks": cmd_picks,
-            "picks-strategy": cmd_picks_strategy,
+            "watch": cmd_watch,
         }[args.command](client, args)
         return 0
     except Exception as e:  # noqa: BLE001
