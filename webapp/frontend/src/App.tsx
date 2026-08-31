@@ -1,5 +1,6 @@
-import { useState, type ReactElement } from "react"
+import { useEffect, useState, type ReactElement } from "react"
 import "./App.css"
+import { EasyPage } from "./pages/EasyPage"
 import { BacktestPage } from "./pages/BacktestPage"
 import { ComparePage } from "./pages/ComparePage"
 import { OptimizePage } from "./pages/OptimizePage"
@@ -11,7 +12,9 @@ import { GuidePage } from "./pages/GuidePage"
 import {
   IconAccount,
   IconBacktest,
+  IconClose,
   IconCompare,
+  IconEasy,
   IconGuide,
   IconMenu,
   IconOptimize,
@@ -21,10 +24,11 @@ import {
 } from "./components/NavIcons"
 
 type Tab =
-  | "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
+  | "easy" | "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
   | "watchlist" | "guide"
 
 const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => ReactElement }[] = [
+  { id: "easy", label: "쉬운 모드", Icon: IconEasy },
   { id: "backtest", label: "백테스트", Icon: IconBacktest },
   { id: "compare", label: "전략 비교", Icon: IconCompare },
   { id: "optimize", label: "파라미터 최적화", Icon: IconOptimize },
@@ -36,12 +40,29 @@ const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => R
 ]
 
 function App() {
-  const [tab, setTab] = useState<Tab>("backtest")
+  const [tab, setTab] = useState<Tab>("easy")
   const [navOpen, setNavOpen] = useState(false)
+
+  useEffect(() => {
+    if (!navOpen) return
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setNavOpen(false)
+    }
+    document.addEventListener("keydown", onKeyDown)
+    return () => document.removeEventListener("keydown", onKeyDown)
+  }, [navOpen])
 
   return (
     <div className="app-shell">
-      <aside className={`sidebar ${navOpen ? "nav-open" : ""}`}>
+      <header className="topbar">
+        <button
+          className="nav-toggle"
+          onClick={() => setNavOpen(true)}
+          aria-label="메뉴 열기"
+          aria-expanded={navOpen}
+        >
+          <IconMenu />
+        </button>
         <div className="brand">
           <div className="brand-mark">
             <svg viewBox="0 0 32 32" fill="none">
@@ -59,13 +80,16 @@ function App() {
             <strong>toss_bot</strong>
             <span>STRATEGY CONSOLE</span>
           </div>
-          <button
-            className="nav-toggle"
-            onClick={() => setNavOpen((v) => !v)}
-            aria-label={navOpen ? "메뉴 닫기" : "메뉴 열기"}
-            aria-expanded={navOpen}
-          >
-            <IconMenu />
+        </div>
+      </header>
+
+      {navOpen && <div className="nav-backdrop" onClick={() => setNavOpen(false)} />}
+
+      <aside className={`sidebar ${navOpen ? "nav-open" : ""}`}>
+        <div className="sidebar-head">
+          <span className="sidebar-head-label">메뉴</span>
+          <button className="nav-close" onClick={() => setNavOpen(false)} aria-label="메뉴 닫기">
+            <IconClose />
           </button>
         </div>
 
@@ -95,6 +119,7 @@ function App() {
       </aside>
 
       <main className="main">
+        {tab === "easy" && <EasyPage />}
         {tab === "backtest" && <BacktestPage />}
         {tab === "compare" && <ComparePage />}
         {tab === "optimize" && <OptimizePage />}

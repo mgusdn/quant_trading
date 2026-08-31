@@ -1,8 +1,8 @@
 import { useState } from "react"
-import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
 import { api } from "../api"
 import { Field } from "../components/Field"
-import { PctTick, Num } from "../components/PctTick"
+import { StrategyResultsTable } from "../components/StrategyResultsTable"
+import { StrategyReturnChart } from "../components/StrategyReturnChart"
 import { SymbolPicker } from "../components/SymbolPicker"
 import { useAsync } from "../useAsync"
 import type { BacktestResult } from "../types"
@@ -58,79 +58,10 @@ export function ComparePage() {
             <span>{data?.symbol} 총수익률 비교</span>
             <span className="hint">캔들 {data?.candle_count}개</span>
           </div>
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={chartData} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-              <XAxis
-                dataKey="name"
-                tick={{ fill: "var(--text-dim)", fontSize: 11, fontFamily: "var(--font-mono)" }}
-                axisLine={{ stroke: "var(--border)" }}
-                tickLine={false}
-              />
-              <YAxis
-                tick={{ fill: "var(--text-faint)", fontSize: 10, fontFamily: "var(--font-mono)" }}
-                tickFormatter={(v) => `${v}%`}
-                axisLine={false}
-                tickLine={false}
-                width={44}
-              />
-              <Tooltip
-                formatter={(v, _n, item) => {
-                  const n = Number(v)
-                  const label = (item?.payload as { label?: string } | undefined)?.label ?? "총수익률"
-                  return [`${n >= 0 ? "+" : ""}${n.toFixed(2)}%`, label]
-                }}
-                contentStyle={{
-                  background: "var(--surface-2)",
-                  border: "1px solid var(--border)",
-                  borderRadius: 8,
-                  fontSize: 12,
-                }}
-              />
-              <Bar dataKey="value" radius={[4, 4, 0, 0]} isAnimationActive={false}>
-                {chartData.map((d, i) => (
-                  <Cell key={i} fill={d.value >= 0 ? "var(--rise)" : "var(--fall)"} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
+          <StrategyReturnChart data={chartData} />
 
           <hr className="divider" />
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>전략</th>
-                  <th>총수익률</th>
-                  <th>CAGR</th>
-                  <th>MDD</th>
-                  <th>샤프</th>
-                  <th>거래수</th>
-                  <th>승률</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                    <tr key={r.strategy}>
-                      <td>{r.strategy_label}</td>
-                      <td>
-                        <PctTick value={r.metrics.total_return_pct} />
-                      </td>
-                      <td>
-                        <PctTick value={r.metrics.cagr_pct} />
-                      </td>
-                      <td className="fall">-{r.metrics.max_drawdown_pct.toFixed(2)}%</td>
-                      <td>
-                        <Num value={r.metrics.sharpe_ratio} />
-                      </td>
-                      <td className="mono">{r.metrics.trade_count}</td>
-                      <td className="mono">
-                        {r.metrics.win_rate_pct !== null ? `${r.metrics.win_rate_pct.toFixed(1)}%` : "—"}
-                      </td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-          </div>
+          <StrategyResultsTable rows={rows} />
         </div>
       )}
     </div>
