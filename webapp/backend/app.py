@@ -321,8 +321,7 @@ def api_backtest(
 def api_compare(symbol: str, count: int = 400) -> dict[str, Any]:
     try:
         client = get_client()
-        eff_count = max(count, max(STRATEGY_MIN_COUNT.values()))
-        candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
+        candles = market.get_all_candles(client, symbol, interval="1d", limit=count)
 
         results = []
         bench = backtest.run_buy_and_hold(symbol, candles)
