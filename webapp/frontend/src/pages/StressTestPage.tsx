@@ -2,6 +2,7 @@ import { useState } from "react"
 import { api } from "../api"
 import { Field } from "../components/Field"
 import { PctTick } from "../components/PctTick"
+import { SymbolPicker } from "../components/SymbolPicker"
 import { useAsync } from "../useAsync"
 import type { StressTestWindowResult } from "../types"
 
@@ -45,7 +46,7 @@ export function StressTestPage() {
         <div className="card-title">파라미터</div>
         <div className="field-grid">
           <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
-            <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
+            <SymbolPicker value={symbol} onChange={setSymbol} />
           </Field>
           <Field label="수집 캔들 개수" hint="전체 구간을 나눠 쓸 원본 데이터양이에요. 구간 길이×횟수만큼은 있어야 여러 구간이 나와요.">
             <input type="number" value={count} onChange={(e) => setCount(Number(e.target.value))} />

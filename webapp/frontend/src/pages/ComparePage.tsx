@@ -3,6 +3,7 @@ import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 
 import { api } from "../api"
 import { Field } from "../components/Field"
 import { PctTick, Num } from "../components/PctTick"
+import { SymbolPicker } from "../components/SymbolPicker"
 import { useAsync } from "../useAsync"
 import type { BacktestResult } from "../types"
 
@@ -37,7 +38,7 @@ export function ComparePage() {
       <div className="card">
         <div className="field-grid">
           <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
-            <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
+            <SymbolPicker value={symbol} onChange={setSymbol} />
           </Field>
           <Field label="캔들 개수" hint="이 개수만큼 과거 봉을 가져와요. 200일선을 쓰는 콤보/투표/포트폴리오까지 포함하려면 최소 300개 이상 필요해요.">
             <input type="number" value={count} onChange={(e) => setCount(Number(e.target.value))} />

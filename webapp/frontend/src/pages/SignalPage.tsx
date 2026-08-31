@@ -3,6 +3,7 @@ import { api } from "../api"
 import { Field } from "../components/Field"
 import { Num } from "../components/PctTick"
 import { PriceChart } from "../components/PriceChart"
+import { SymbolPicker } from "../components/SymbolPicker"
 import { useAsync } from "../useAsync"
 
 const SIGNAL_LABEL: Record<string, string> = { BUY: "매수 신호", SELL: "매도 신호", HOLD: "관망" }
@@ -33,7 +34,7 @@ export function SignalPage() {
       <div className="card">
         <div className="field-grid">
           <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
-            <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
+            <SymbolPicker value={symbol} onChange={setSymbol} />
           </Field>
           <Field label="단기 MA" hint="짧은 이동평균 기간(기본 5). 값이 작을수록 신호는 빨라지지만 가짜 신호도 늘어요.">
             <input type="number" value={short} onChange={(e) => setShort(Number(e.target.value))} />

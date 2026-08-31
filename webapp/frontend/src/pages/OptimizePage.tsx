@@ -3,6 +3,7 @@ import { api } from "../api"
 import { Field } from "../components/Field"
 import { MetricsGrid } from "../components/MetricsGrid"
 import { Num, PctTick } from "../components/PctTick"
+import { SymbolPicker } from "../components/SymbolPicker"
 import { useAsync } from "../useAsync"
 
 type Mode = "plain" | "robust" | "walkforward"
@@ -89,7 +90,7 @@ export function OptimizePage() {
         </div>
         <div className="field-grid">
           <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
-            <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
+            <SymbolPicker value={symbol} onChange={setSymbol} />
           </Field>
           <Field label="캔들 개수" hint="탐색에 쓸 과거 봉 개수예요. 롤링 구간 모드는 구간 길이×횟수만큼 넉넉히 있어야 해요.">
             <input type="number" value={count} onChange={(e) => setCount(Number(e.target.value))} />

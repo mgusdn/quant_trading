@@ -3,6 +3,7 @@ import { api } from "../api"
 import { EquityChart } from "../components/EquityChart"
 import { Field } from "../components/Field"
 import { MetricsGrid } from "../components/MetricsGrid"
+import { SymbolPicker } from "../components/SymbolPicker"
 import { TradesTable } from "../components/TradesTable"
 import { useAsync } from "../useAsync"
 import type { Strategy } from "../types"
@@ -78,7 +79,7 @@ export function BacktestPage() {
         <div className="card-title">파라미터</div>
         <div className="field-grid">
           <Field label="종목 코드" hint="6자리 숫자면 국내(예: 005930), 영문 티커면 미국 종목(예: AAPL)이에요.">
-            <input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="005930 / AAPL" />
+            <SymbolPicker value={symbol} onChange={setSymbol} />
           </Field>
           <Field label="전략" hint={STRATEGY_HELP[strategy]}>
             <select value={strategy} onChange={(e) => setStrategy(e.target.value as Strategy)}>
