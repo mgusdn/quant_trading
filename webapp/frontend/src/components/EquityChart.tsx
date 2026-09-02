@@ -1,4 +1,5 @@
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
+import { CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from "./chartStyle"
 
 interface Series {
   name: string
@@ -43,14 +44,8 @@ export function EquityChart({ series }: { series: Series[] }) {
             return [`${v >= 0 ? "+" : ""}${v.toFixed(2)}%`, String(name)]
           }}
           labelFormatter={(i) => `거래일 #${i}`}
-          contentStyle={{
-            background: "var(--surface-2)",
-            border: "1px solid var(--border)",
-            borderRadius: 8,
-            fontSize: 12,
-            fontFamily: "var(--font-mono)",
-          }}
-          labelStyle={{ color: "var(--text-dim)" }}
+          contentStyle={CHART_TOOLTIP_STYLE}
+          labelStyle={CHART_TOOLTIP_LABEL_STYLE}
         />
         {series.map((s) => (
           <Line

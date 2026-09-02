@@ -1,5 +1,6 @@
 import { useEffect } from "react"
 import { api } from "../api"
+import { AccountHistoryChart } from "../components/AccountHistoryChart"
 import { Num, PctTick } from "../components/PctTick"
 import { useAsync } from "../useAsync"
 import type { CurrencyAmount } from "../types"
@@ -31,21 +32,26 @@ function fmtCurrencyAmount(a: CurrencyAmount | undefined): string {
 export function AccountPage() {
   const holdings = useAsync(api.holdings)
   const buyingPower = useAsync(api.buyingPower)
+  const history = useAsync(api.accountHistory)
 
-  useEffect(() => {
+  const refresh = () => {
     holdings.run(undefined)
     buyingPower.run()
+    // 스냅샷 기록은 화면을 막으면 안 되는 부가 동작 — 실패해도 조용히 무시하고,
+    // 성공/실패와 무관하게 최신 히스토리를 다시 불러온다.
+    api.recordAccountSnapshot()
+      .catch(() => {})
+      .finally(() => history.run())
+  }
+
+  useEffect(() => {
+    refresh()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const items = holdings.data?.items ?? []
   const anyLoading = holdings.loading || buyingPower.loading
   const anyError = holdings.error || buyingPower.error
-
-  const refresh = () => {
-    holdings.run(undefined)
-    buyingPower.run()
-  }
 
   return (
     <div className="page-enter">
@@ -87,6 +93,13 @@ export function AccountPage() {
             <PctTick value={toNum(holdings.data?.profitLoss?.rate) !== null ? toNum(holdings.data?.profitLoss?.rate)! * 100 : null} />
           </div>
         </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>손익 추이</span>
+        </div>
+        <AccountHistoryChart items={history.data?.items ?? []} />
       </div>
 
       <div className="card">

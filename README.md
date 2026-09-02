@@ -54,6 +54,7 @@ python main.py backtest 005930 --strategy ma --regime-index KOSPI --regime-ma-pe
                                           # 코스피가 200일선 아래인 날은 신규 매수 차단
 python main.py compare 005930            # ma/ibs/combo/vbo/vote/portfolio 한 번에 비교
 python main.py stresstest 005930         # 1년 구간을 반년씩 밀어가며 전략별 일관성 진단
+python main.py screen --account isa      # ISA/해외계좌 후보군 스크리닝(최적전략+검증 한 번에)
 
 python main.py signal 005930             # 지금 MA 크로스 신호 확인 (주문 없음)
 python main.py buying-power              # 매수가능금액(KRW/USD) 조회
@@ -166,7 +167,7 @@ res = order.create_market_order(client, "005930", "BUY", quantity=1)   # 실제 
 
 ## 백테스팅 전략 설명
 
-`--strategy` 로 4가지 전략을 고를 수 있어요 (`compare 005930` 으로 한 번에 비교 가능).
+`--strategy` 로 6가지 전략을 고를 수 있어요 (`compare 005930` 으로 한 번에 비교 가능).
 
 | 전략 | 성격 | 핵심 규칙 |
 |---|---|---|

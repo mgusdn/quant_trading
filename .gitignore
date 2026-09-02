@@ -28,6 +28,9 @@ data/cache/*
 # 관심종목 — 개인 데이터, git 제외
 data/watchlist.json
 
+# 계좌 손익 히스토리 — 개인 데이터, git 제외
+data/account_history.json
+
 # 웹 대시보드
 webapp/frontend/node_modules/
 webapp/frontend/dist/

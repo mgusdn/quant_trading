@@ -1,21 +1,23 @@
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
+import { CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from "./chartStyle"
 
 interface Props {
   dates: string[]
   closes: number[]
-  shortMa: (number | null)[]
-  longMa: (number | null)[]
-  shortLabel: string
-  longLabel: string
+  shortMa?: (number | null)[]
+  longMa?: (number | null)[]
+  shortLabel?: string
+  longLabel?: string
 }
 
-/** 종가 + 단기/장기 이평선을 겹쳐 그린다 — 신호가 왜 나왔는지 눈으로 보여준다.
- *  최근 120개 봉만 그려서 크로스 지점 근처를 알아보기 쉽게 한다. */
+/** 종가(+있으면 단기/장기 이평선)를 겹쳐 그린다 — 신호가 왜 나왔는지 눈으로 보여준다.
+ *  최근 120개 봉만 그려서 크로스 지점 근처를 알아보기 쉽게 한다. IBS/변동성돌파처럼
+ *  이평선 개념이 없는 전략은 shortMa/longMa 를 생략하면 종가 라인만 그려진다. */
 export function PriceChart({ dates, closes, shortMa, longMa, shortLabel, longLabel }: Props) {
   const n = Math.min(120, dates.length)
   const data = dates.slice(-n).map((d, idx) => {
     const i = dates.length - n + idx
-    return { date: d.slice(5, 10), close: closes[i], short: shortMa[i], long: longMa[i] }
+    return { date: d.slice(5, 10), close: closes[i], short: shortMa?.[i], long: longMa?.[i] }
   })
 
   return (
@@ -38,18 +40,16 @@ export function PriceChart({ dates, closes, shortMa, longMa, shortLabel, longLab
         />
         <Tooltip
           formatter={(value, name) => [Number(value).toLocaleString("ko-KR", { maximumFractionDigits: 2 }), String(name)]}
-          contentStyle={{
-            background: "var(--surface-2)",
-            border: "1px solid var(--border)",
-            borderRadius: 8,
-            fontSize: 12,
-            fontFamily: "var(--font-mono)",
-          }}
-          labelStyle={{ color: "var(--text-dim)" }}
+          contentStyle={CHART_TOOLTIP_STYLE}
+          labelStyle={CHART_TOOLTIP_LABEL_STYLE}
         />
-        <Line type="monotone" dataKey="close" name="종가" stroke="var(--border)" dot={false} strokeWidth={1.5} isAnimationActive={false} />
-        <Line type="monotone" dataKey="short" name={shortLabel} stroke="var(--accent)" dot={false} strokeWidth={2.5} connectNulls isAnimationActive={false} />
-        <Line type="monotone" dataKey="long" name={longLabel} stroke="var(--text)" dot={false} strokeWidth={2} connectNulls isAnimationActive={false} />
+        <Line type="monotone" dataKey="close" name="종가" stroke="var(--text-dim)" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+        {shortMa && (
+          <Line type="monotone" dataKey="short" name={shortLabel} stroke="var(--accent)" dot={false} strokeWidth={2.5} connectNulls isAnimationActive={false} />
+        )}
+        {longMa && (
+          <Line type="monotone" dataKey="long" name={longLabel} stroke="var(--text)" dot={false} strokeWidth={2} connectNulls isAnimationActive={false} />
+        )}
       </LineChart>
     </ResponsiveContainer>
   )

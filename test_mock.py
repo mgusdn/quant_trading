@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
 import dataclasses
 import io
 import json
@@ -15,13 +16,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, cache, order
+from toss import TossClient, market, account, backtest, cache, order, screen
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
 from offline_evaluation import build_cases, evaluate
 from main import (
-    cmd_backtest, cmd_cancel, cmd_compare, cmd_optimize,
+    cmd_backtest, cmd_cancel, cmd_compare, cmd_optimize, cmd_screen,
     cmd_signal, cmd_stresstest, cmd_trade, cmd_validate,
 )
 
@@ -284,6 +285,89 @@ def test_ma_crossover_take_profit_locks_in_gains():
         raise AssertionError("stop_loss_pct=0 은 에러여야 해요")
     except ValueError:
         pass
+
+
+def _peak_pullback_candles():
+    """상승 후 고점 부근에서 살짝만 눌리는(1% 미만) 캔들 — 진입가 기준 손절선(-50%)은
+    전혀 안 건드리지만, 고점 대비 소폭 하락에도 반응하는 좁은 트레일링 스탑은 발동해야 한다."""
+    flat = [100] * 10
+    up = [100 + i for i in range(1, 31)]      # 101..130, 완만한 상승 (골든크로스 유발)
+    plateau = [130] * 6                        # 고점 부근에서 잠시 횡보 (이평선 수렴)
+    decline = [130 - i for i in range(1, 10)]  # 129..122, 고점 대비 최대 -6% 완만한 하락
+    closes = flat + up + plateau + decline
+    start = date(2026, 1, 1)
+    return [
+        {"timestamp": f"{(start + timedelta(days=i)).isoformat()}T00:00:00+09:00",
+         "closePrice": p} for i, p in enumerate(closes)
+    ]
+
+
+def test_ma_crossover_trailing_stop_triggers_before_fixed_stop_loss():
+    candles = _peak_pullback_candles()
+    # 진입가(~102) 기준 -50% 손절선은 이 구간에서 절대 도달하지 않지만,
+    # 고점(130) 대비 -0.5% 트레일링 스탑은 첫 하락일(129, 고점 대비 -0.77%)에 바로 도달한다.
+    protected = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                           stop_loss_pct=50, trailing_stop_pct=0.5)
+    stop_loss_only = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                                stop_loss_pct=50)
+    assert protected.closed_trades, "트레일링 스탑 버전에도 최소 1거래는 체결돼야 해요"
+    first = protected.closed_trades[0]
+    assert first.exit_reason == "trailing_stop", \
+        f"손절선이 닿기 전에 트레일링 스탑으로 청산돼야 하는데 {first.exit_reason}"
+    assert stop_loss_only.closed_trades[0].exit_reason != "trailing_stop", \
+        "트레일링 스탑 미사용 시엔 다른 사유로 청산돼야 해요"
+    print(f"✅ trailing_stop_pct 고점 대비 소폭 하락에도 우선 발동 OK "
+          f"(고정 손절 미사용 사유={stop_loss_only.closed_trades[0].exit_reason})")
+
+
+def test_ma_crossover_trailing_stop_validation():
+    candles = _peak_pullback_candles()
+    try:
+        backtest.run_ma_crossover("TEST", candles, trailing_stop_pct=0)
+        raise AssertionError("trailing_stop_pct=0 은 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, trailing_stop_pct=-1)
+        raise AssertionError("trailing_stop_pct<0 은 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ trailing_stop_pct<=0 검증 OK")
+
+
+def test_periods_per_year_by_interval_affects_annualization():
+    assert backtest.PERIODS_PER_YEAR_BY_INTERVAL == {"1d": 252, "1m": 252 * 390}
+    candles = _trend_candles()
+    daily = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                       periods_per_year=backtest.PERIODS_PER_YEAR_BY_INTERVAL["1d"])
+    minute = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6,
+                                        periods_per_year=backtest.PERIODS_PER_YEAR_BY_INTERVAL["1m"])
+    assert daily.cagr_pct is not None and minute.cagr_pct is not None
+    assert daily.cagr_pct != minute.cagr_pct, \
+        "periods_per_year 이 다르면 같은 곡선이라도 CAGR 연율화 결과가 달라야 해요"
+    assert daily.sharpe_ratio != minute.sharpe_ratio, \
+        "periods_per_year 이 다르면 샤프비율 연율화 결과도 달라야 해요"
+    print(f"✅ periods_per_year(1d vs 1m) 연율화 반영 OK "
+          f"(샤프 {daily.sharpe_ratio:.2f} vs {minute.sharpe_ratio:.2f})")
+
+
+def test_result_to_dict_and_trade_to_dict_are_json_serializable():
+    candles = _trend_candles()
+    result = backtest.run_ma_crossover("TEST", candles, short_window=3, long_window=6)
+    d = backtest.result_to_dict(result)
+    assert set(d) == {"symbol", "strategy", "strategy_label", "short_window", "long_window",
+                       "trades", "correlations", "metrics"}
+    assert d["strategy"] == "ma" and d["strategy_label"] == backtest.STRATEGY_LABELS["ma"]
+    metric_keys = {"total_return_pct", "cagr_pct", "max_drawdown_pct", "sharpe_ratio",
+                   "win_rate_pct", "profit_factor", "avg_win_pct", "avg_loss_pct",
+                   "trade_count", "open_trade_count"}
+    assert set(d["metrics"]) == metric_keys
+    assert d["trades"], "closed 거래가 있는 시나리오라 trades 가 비어있으면 안돼요"
+    trade_keys = {"entry_time", "entry_price", "exit_time", "exit_price",
+                  "exit_reason", "return_pct"}
+    assert set(d["trades"][0]) == trade_keys
+    json.dumps(d, ensure_ascii=False)  # 예외 없이 직렬화돼야 함
+    print("✅ backtest.result_to_dict/trade_to_dict JSON 직렬화 OK")
 
 
 def test_buy_and_hold_benchmark():
@@ -848,6 +932,55 @@ def test_order_quantity_or_amount_validation():
     print("✅ 주문 파라미터 검증(quantity/order_amount 배타, KR 금액주문 거부) OK")
 
 
+def test_order_create_market_order_limit_price():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/orders") and method == "POST":
+            body = kw["json"]
+            assert body["symbol"] == "005930"
+            assert body["side"] == "BUY"
+            assert body["orderType"] == "LIMIT"
+            assert body["price"] == 79000
+            assert body["quantity"] == 1
+            return FakeResp(200, {"result": {"orderId": "ord-limit", "clientOrderId": None}})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)), \
+         mock.patch.dict(
+             os.environ, {LIVE_TRADING_ENV: LIVE_TRADING_CONFIRMATION}, clear=False,
+         ):
+        result = order.create_market_order(
+            c, "005930", "BUY", quantity=1, order_type="LIMIT", price=79000,
+            live_confirmed=True,
+        )
+    assert result["orderId"] == "ord-limit"
+
+    # LIMIT 인데 price 없으면 ValueError
+    try:
+        order.create_market_order(c, "005930", "BUY", quantity=1, order_type="LIMIT")
+        raise AssertionError("LIMIT 인데 price 가 없으면 에러여야 해요")
+    except ValueError:
+        pass
+    # LIMIT 인데 price 가 0 이하여도 ValueError
+    try:
+        order.create_market_order(c, "005930", "BUY", quantity=1, order_type="LIMIT", price=0)
+        raise AssertionError("LIMIT 인데 price<=0 이면 에러여야 해요")
+    except ValueError:
+        pass
+    # MARKET 인데 price 가 있으면 ValueError
+    try:
+        order.create_market_order(c, "005930", "BUY", quantity=1, order_type="MARKET", price=79000)
+        raise AssertionError("MARKET 인데 price 가 있으면 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ 지정가(LIMIT) 주문 생성 body 검증 + LIMIT/MARKET price 검증 OK")
+
+
 def test_order_mutations_blocked_by_default():
     c = make_client()
     with mock.patch.dict(os.environ, {}, clear=True):
@@ -970,9 +1103,9 @@ def _capture_stdout(fn, *args, **kwargs) -> str:
 def _backtest_args(**overrides) -> SimpleNamespace:
     """cmd_backtest 의 argparse 기본값을 그대로 흉내낸 SimpleNamespace (main.py 의 p_bt 정의와 동기화)."""
     defaults = dict(
-        symbol="TEST", strategy="ma", count=300, fee_bps=0.0, slippage_bps=0.0,
-        position_pct=1.0, no_benchmark=False,
-        short=5, long=20, stop_loss=None, take_profit=None,
+        symbol="TEST", strategy="ma", count=300, interval="1d", fee_bps=0.0, slippage_bps=0.0,
+        position_pct=1.0, no_benchmark=False, json=False, csv=None,
+        short=5, long=20, stop_loss=None, take_profit=None, trailing_stop=None,
         ibs_buy=0.2, ibs_sell=0.8,
         ma_filter=200, rsi_period=2, rsi_buy=10.0, rsi_sell=70.0,
         combo_ibs_buy=0.2, max_hold_days=5, combo_stop_loss=-4.0,
@@ -1016,6 +1149,38 @@ def test_cmd_backtest_unsupported_regime_strategy_warns_and_continues():
     print("✅ cmd_backtest portfolio+regime_index 조합 경고 후 정상 진행 OK")
 
 
+def test_cmd_backtest_json_output_is_valid_json():
+    c = make_client()
+    bars = _cyclic_bars(n=600)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_backtest, c, _backtest_args(strategy="ma", json=True))
+    payload = json.loads(out)
+    assert set(payload) == {"result", "candle_count", "benchmark"}
+    assert payload["result"]["strategy"] == "ma"
+    assert payload["benchmark"] is not None
+    print("✅ cmd_backtest --json 출력이 유효한 JSON OK")
+
+
+def test_cmd_backtest_csv_writes_trade_rows():
+    c = make_client()
+    bars = _cyclic_bars(n=600)
+    with tempfile.TemporaryDirectory() as tmp:
+        csv_path = str(Path(tmp) / "trades.csv")
+        with mock.patch("main.market.get_all_candles", return_value=bars):
+            out = _capture_stdout(cmd_backtest, c, _backtest_args(strategy="ma", csv=csv_path))
+            expected = backtest.run_ma_crossover(
+                "TEST", bars, short_window=5, long_window=20,
+                periods_per_year=backtest.PERIODS_PER_YEAR_BY_INTERVAL["1d"],
+            )
+        assert f"{csv_path}" in out and "저장했어요" in out
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == len(expected.trades)
+        assert set(rows[0]) == {"entry_time", "entry_price", "exit_time", "exit_price",
+                                 "exit_reason", "return_pct"}
+    print(f"✅ cmd_backtest --csv 거래 내역 저장 OK ({len(rows)}건)")
+
+
 def test_cmd_compare_lists_all_strategies():
     c = make_client()
     bars = _cyclic_bars(n=1000)
@@ -1025,6 +1190,18 @@ def test_cmd_compare_lists_all_strategies():
         assert label in out, f"compare 출력에 '{label}' 가 없어요"
     assert "바이앤홀드" in out
     print("✅ cmd_compare 전략 라벨 전체 출력 OK")
+
+
+def test_cmd_compare_json_output_is_valid_json():
+    c = make_client()
+    bars = _cyclic_bars(n=1000)
+    with mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_compare, c, SimpleNamespace(symbol="TEST", count=1000, json=True))
+    rows = json.loads(out)
+    assert isinstance(rows, list) and rows
+    assert rows[0]["strategy"] == "buyhold"
+    assert {row["strategy"] for row in rows} >= set(backtest.STRATEGY_RUNNERS) | {"buyhold"}
+    print("✅ cmd_compare --json 출력이 유효한 JSON OK")
 
 
 def test_cmd_optimize_plain_and_robust():
@@ -1071,6 +1248,139 @@ def test_cmd_stresstest_output():
     assert "롤링 구간 스트레스 테스트" in out
     assert "MA 크로스" in out
     print("✅ cmd_stresstest 출력 OK")
+
+
+def test_screen_symbol_picks_best_strategy_and_includes_validate_stress():
+    bars = _noisy_bars(n=1000)
+
+    result = screen.screen_symbol("TEST", bars, name="테스트ETF")
+
+    assert result["symbol"] == "TEST"
+    assert result["name"] == "테스트ETF"
+    assert "error" not in result
+    assert result["best_strategy"] in backtest.STRATEGY_RUNNERS
+    assert result["best_strategy_label"] == backtest.STRATEGY_LABELS[result["best_strategy"]]
+    assert isinstance(result["max_drawdown_pct"], float)
+    assert result["validate_note"], "검증 결과 설명 문구가 있어야 해요"
+    assert result["validate_ok"] in (True, False, None)
+    if result["stress_win_rate_pct"] is not None:
+        assert 0 <= result["stress_win_rate_pct"] <= 100
+    print(f"✅ screen.screen_symbol 최적전략 선정 + 검증/스트레스테스트 결합 OK "
+          f"(최적전략={result['best_strategy']}, validate={result['validate_note']})")
+
+
+def test_screen_symbol_insufficient_candles_returns_error():
+    bars = _cyclic_bars(n=1)  # 6개 전략 전부 워밍업 기간을 못 채우는 극단적으로 짧은 구간
+
+    result = screen.screen_symbol("TEST", bars)
+
+    assert result["symbol"] == "TEST"
+    assert result["best_strategy"] is None
+    assert "error" in result
+    print("✅ screen.screen_symbol 캔들 부족 시 error 로 스킵 OK")
+
+
+def test_screen_universe_sorts_by_sharpe_and_tags_names():
+    candles_by_symbol = {
+        "GOOD": _noisy_bars(n=1000, seed=7),
+        "BAD": _cyclic_bars(n=1),
+    }
+    names = {"GOOD": "우량후보", "BAD": "데이터부족후보"}
+
+    rows = screen.screen_universe(candles_by_symbol, names=names)
+
+    assert [r["symbol"] for r in rows] == ["GOOD", "BAD"], \
+        "샤프비율이 있는(=None 이 아닌) 종목이 앞에 와야 해요"
+    assert rows[0]["name"] == "우량후보"
+    assert rows[1]["name"] == "데이터부족후보"
+    assert "error" in rows[1]
+    print("✅ screen.screen_universe 샤프비율 기준 정렬 + 종목명 태깅 OK")
+
+
+def test_cmd_screen_output():
+    c = make_client()
+    bars = _noisy_bars(n=600)
+    fake_candidates = {"isa": [{"symbol": "T1", "name": "테스트ETF1"}]}
+    with mock.patch.object(screen, "ACCOUNT_CANDIDATES", fake_candidates), \
+         mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_screen, c, SimpleNamespace(
+            account="isa", count=600, train_ratio=0.7,
+            window_days=200, step_days=100, fee_bps=5.0, slippage_bps=5.0,
+        ))
+    assert "ISA" in out
+    assert "T1" in out and "테스트ETF1" in out
+    for header in ("연환산 수익률", "최대 낙폭", "수익률/변동성", "검증", "구간을 변동하며 계산한 승률"):
+        assert header in out, f"'{header}' 컬럼이 출력에 없어요"
+    print("✅ cmd_screen 출력(후보군 스크리닝 리포트) OK")
+
+
+def test_load_watchlist_candidates_missing_file_returns_empty():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        missing_path = Path(tmpdir) / "watchlist.json"
+        result = screen.load_watchlist_candidates(missing_path)
+    assert result == []
+    print("✅ screen.load_watchlist_candidates: 파일 없으면 빈 리스트 OK")
+
+
+def test_load_watchlist_candidates_reads_existing_file():
+    items = [
+        {"symbol": "005930", "name": "삼성전자", "market": "KR", "added_at": "2026-01-01"},
+        {"symbol": "AAPL", "name": "애플", "market": "US", "added_at": "2026-01-02"},
+    ]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "watchlist.json"
+        path.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        result = screen.load_watchlist_candidates(path)
+    assert result == [
+        {"symbol": "005930", "name": "삼성전자"},
+        {"symbol": "AAPL", "name": "애플"},
+    ]
+    print("✅ screen.load_watchlist_candidates: 관심종목 파일 파싱 OK")
+
+
+def _screen_args(**overrides) -> SimpleNamespace:
+    defaults = dict(
+        account="all", watchlist=False, json=False, count=600,
+        train_ratio=0.7, window_days=200, step_days=100, fee_bps=5.0, slippage_bps=5.0,
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_cmd_screen_watchlist_empty_prints_guidance_without_error():
+    c = make_client()
+    with mock.patch.object(screen, "load_watchlist_candidates", return_value=[]), \
+         mock.patch("main.market.get_all_candles",
+                     side_effect=AssertionError("관심종목이 비어있으면 시세 조회를 하면 안 돼요")):
+        out = _capture_stdout(cmd_screen, c, _screen_args(watchlist=True))
+    assert "관심종목이 비어있어요" in out
+    print("✅ cmd_screen --watchlist 관심종목 비어있을 때 에러 없이 안내만 하고 종료 OK")
+
+
+def test_cmd_screen_watchlist_uses_watchlist_candidates():
+    c = make_client()
+    bars = _noisy_bars(n=600)
+    fake_watchlist = [{"symbol": "W1", "name": "관심종목1"}]
+    with mock.patch.object(screen, "load_watchlist_candidates", return_value=fake_watchlist), \
+         mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_screen, c, _screen_args(watchlist=True, account="isa"))
+    assert "W1" in out and "관심종목1" in out
+    print("✅ cmd_screen --watchlist 관심종목 스크리닝(--account 무시) OK")
+
+
+def test_cmd_screen_json_output_is_valid_json():
+    c = make_client()
+    bars = _noisy_bars(n=600)
+    fake_candidates = {"isa": [{"symbol": "T1", "name": "테스트ETF1"}]}
+    with mock.patch.object(screen, "ACCOUNT_CANDIDATES", fake_candidates), \
+         mock.patch("main.market.get_all_candles", return_value=bars):
+        out = _capture_stdout(cmd_screen, c, _screen_args(account="isa", json=True))
+    rows = json.loads(out)
+    assert isinstance(rows, list) and len(rows) == 1
+    assert rows[0]["symbol"] == "T1"
+    assert rows[0]["name"] == "테스트ETF1"
+    assert "실전 적용 전" not in out, "JSON 모드에서는 사람이 읽는 경고문이 섞이면 안 돼요"
+    print("✅ cmd_screen --json 표 대신 순수 JSON 출력 OK")
 
 
 def test_cmd_signal_output():
@@ -1132,6 +1442,67 @@ def test_preview_market_order():
         assert sell["buying_power"] is None  # 매도는 매수가능금액과 무관
     print(f"✅ preview_market_order 미리보기 계산 OK "
           f"(매수 {buy['quantity']}주, 매도 {sell['quantity']}주)")
+
+
+def test_preview_market_order_limit_buy_uses_given_price():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/buying-power"):
+            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+        if url.endswith("/api/v1/prices"):
+            raise AssertionError("LIMIT + BUY 는 시세 조회 API 를 호출하면 안 돼요")
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        buy = order.preview_market_order(
+            c, "005930", "BUY", order_type="LIMIT", price=50000,
+        )
+    assert buy["quantity"] == 2  # TRADE_AMOUNT_KRW(기본 10만원) // 50000
+    assert buy["price"] == 50000
+    assert buy["estimated_cost"] == 100000
+
+    # LIMIT 인데 price 없으면 ValueError
+    try:
+        order.preview_market_order(c, "005930", "BUY", order_type="LIMIT")
+        raise AssertionError("LIMIT 인데 price 가 없으면 에러여야 해요")
+    except ValueError:
+        pass
+    print(f"✅ preview_market_order LIMIT+BUY 시 시세 조회 없이 지정가로 계산 OK "
+          f"(매수 {buy['quantity']}주)")
+
+
+def test_preview_market_order_sell_partial_quantity():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/sellable-quantity"):
+            return FakeResp(200, {"result": {"sellableQuantity": 5}})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)):
+        partial = order.preview_market_order(c, "005930", "SELL", quantity=2)
+        assert partial["quantity"] == 2
+
+        capped = order.preview_market_order(c, "005930", "SELL", quantity=100)
+        assert capped["quantity"] == 5
+        assert "보유수량" in capped["note"] or "제한" in capped["note"]
+
+    # BUY 와 quantity 를 함께 쓰면 ValueError
+    try:
+        order.preview_market_order(c, "005930", "BUY", quantity=1)
+        raise AssertionError("BUY 에 quantity 를 쓰면 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ preview_market_order 부분 매도(quantity 제한) + BUY+quantity 거부 OK")
 
 
 def test_ws_subscribe_unsubscribe_state():
@@ -1439,6 +1810,10 @@ if __name__ == "__main__":
     test_ma_crossover_metrics()
     test_ma_crossover_stop_loss_labels_exit_reason()
     test_ma_crossover_take_profit_locks_in_gains()
+    test_ma_crossover_trailing_stop_triggers_before_fixed_stop_loss()
+    test_ma_crossover_trailing_stop_validation()
+    test_periods_per_year_by_interval_affects_annualization()
+    test_result_to_dict_and_trade_to_dict_are_json_serializable()
     test_buy_and_hold_benchmark()
     test_buy_and_hold_charges_round_trip_costs()
     test_signal_exit_updates_same_bar_equity()
@@ -1465,19 +1840,34 @@ if __name__ == "__main__":
     test_optimize_ma_crossover_robust()
     test_regime_filter_blocks_buy()
     test_order_quantity_or_amount_validation()
+    test_order_create_market_order_limit_price()
     test_order_mutations_blocked_by_default()
     test_order_create_and_buying_power()
     test_order_mutations_are_not_retried()
     test_cancel_requires_live_and_confirmation()
     test_cmd_backtest_ma_and_portfolio_output()
     test_cmd_backtest_unsupported_regime_strategy_warns_and_continues()
+    test_cmd_backtest_json_output_is_valid_json()
+    test_cmd_backtest_csv_writes_trade_rows()
     test_cmd_compare_lists_all_strategies()
+    test_cmd_compare_json_output_is_valid_json()
     test_cmd_optimize_plain_and_robust()
     test_cmd_validate_walk_forward_output()
     test_cmd_stresstest_output()
+    test_screen_symbol_picks_best_strategy_and_includes_validate_stress()
+    test_screen_symbol_insufficient_candles_returns_error()
+    test_screen_universe_sorts_by_sharpe_and_tags_names()
+    test_cmd_screen_output()
+    test_load_watchlist_candidates_missing_file_returns_empty()
+    test_load_watchlist_candidates_reads_existing_file()
+    test_cmd_screen_watchlist_empty_prints_guidance_without_error()
+    test_cmd_screen_watchlist_uses_watchlist_candidates()
+    test_cmd_screen_json_output_is_valid_json()
     test_cmd_signal_output()
     test_cmd_trade_dry_run_does_not_order()
     test_preview_market_order()
+    test_preview_market_order_limit_buy_uses_given_price()
+    test_preview_market_order_sell_partial_quantity()
     test_ws_subscribe_unsubscribe_state()
     test_ws_payload_is_declarative_full_list()
     test_ws_run_requires_at_least_one_subscription()

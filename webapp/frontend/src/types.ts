@@ -1,5 +1,16 @@
 export type Strategy = "ma" | "ibs" | "combo" | "vbo" | "vote" | "portfolio"
 
+/** 전략 페이지 내부의 서브탭. 파라미터는 항상 롤링 구간 검증을 통과한 값으로 자동 실행되고
+ * (숫자를 직접 만지는 화면은 "직접 설정(고급)" 토글 안에만 있음), 예전에 있던 "파라미터
+ * 최적화"/"스트레스 테스트" 탭은 이 자동 실행 안에 흡수돼 별도 탭으로 없다. */
+export type StrategySection = "backtest" | "signal"
+
+/** "쉬운 모드"에서 전략 페이지로 "직접 조정해보기" 이동할 때 넘기는 시작값. */
+export interface StudyHandoff {
+  symbol: string
+  section?: StrategySection
+}
+
 export interface Trade {
   entry_time: string
   entry_price: number
@@ -50,28 +61,20 @@ export interface BacktestResponse {
   regime_coverage?: RegimeCoverage
 }
 
-export interface CompareResponse {
+/** /api/compare 는 없어졌지만(전략별 페이지로 대체), "쉬운 모드"는 여전히 6개 전략을 한 번에
+ * 비교해 추천해야 해서 api.compareAll() 이 /api/backtest 를 전략별로 병렬 호출해 같은 모양으로
+ * 합쳐준다. */
+export interface CompareAllResponse {
   symbol: string
   candle_count: number
   results: (BacktestResult | { strategy: string; strategy_label: string; error: string })[]
 }
 
-export interface OptimizeRanked {
-  short_window: number
-  long_window: number
-  result: BacktestResult
-}
-
-export interface OptimizeResponse {
-  symbol: string
-  candle_count: number
-  metric: string
-  ranked: OptimizeRanked[]
-}
+// 전략마다 롤링 최적화 파라미터명이 다르므로(ma=short_window/long_window, ibs=buy_threshold/...,
+// portfolio=combo_weight/vote_weight 등) 집계 필드 외 나머지는 인덱스 시그니처로 열어두고,
+// 화면에서는 전략별 매핑 함수(strategyMeta.ts)로 백테스트/신호 API 파라미터명으로 변환한다.
 
 export interface OptimizeRobustRanked {
-  short_window: number
-  long_window: number
   windows_evaluated: number
   windows_skipped: number
   mean_return_pct: number
@@ -81,23 +84,17 @@ export interface OptimizeRobustRanked {
   win_rate_pct: number
   worst_mdd_pct: number
   total_trades: number
+  [param: string]: unknown
 }
 
 export interface OptimizeRobustResponse {
   symbol: string
+  strategy: string
   candle_count: number
   metric: string
   window_days: number
   step_days: number
   ranked: OptimizeRobustRanked[]
-}
-
-export interface ValidateResponse {
-  symbol: string
-  short_window: number
-  long_window: number
-  train_result: BacktestResult
-  test_result: BacktestResult | null
 }
 
 export interface StressTestWindowResult {
@@ -128,13 +125,18 @@ export interface StressTestResponse {
 
 export interface SignalResponse {
   symbol: string
-  signal: "BUY" | "SELL" | "HOLD"
-  short: number
-  long: number
+  strategy: string
+  candle_count: number
+  action: "BUY" | "SELL" | "HOLD" | "MIXED"
+  detail: string
+  indicators: Record<string, unknown> | null
+  note: string | null
   dates: string[]
   closes: number[]
-  short_ma: (number | null)[]
-  long_ma: (number | null)[]
+  short_ma?: (number | null)[]
+  long_ma?: (number | null)[]
+  short_label?: string
+  long_label?: string
 }
 
 export interface PreviewOrder {
@@ -197,4 +199,15 @@ export interface WatchlistItem {
 
 export interface WatchlistResponse {
   items: WatchlistItem[]
+}
+
+export interface AccountHistoryItem {
+  timestamp: string
+  market_value_krw: number | null
+  market_value_usd: number | null
+  profit_loss_rate: number | null
+}
+
+export interface AccountHistoryResponse {
+  items: AccountHistoryItem[]
 }

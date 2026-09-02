@@ -1,17 +1,19 @@
 import type {
+  AccountHistoryResponse,
   AccountItem,
   BacktestResponse,
-  CompareResponse,
+  CompareAllResponse,
   HoldingsResponse,
-  OptimizeResponse,
   OptimizeRobustResponse,
   PreviewOrder,
   SignalResponse,
+  Strategy,
   StockSearchResponse,
   StressTestResponse,
-  ValidateResponse,
   WatchlistResponse,
 } from "./types"
+
+const COMPARE_STRATEGIES: Strategy[] = ["ma", "ibs", "combo", "vbo", "vote", "portfolio"]
 
 export class ApiError extends Error {
   status: number
@@ -67,24 +69,51 @@ export const api = {
   accounts: () => getJson<{ accounts: AccountItem[] }>("/api/accounts"),
   holdings: (symbol?: string) => getJson<HoldingsResponse>("/api/holdings", { symbol }),
   buyingPower: () => getJson<{ KRW: number; USD: number }>("/api/buying-power"),
+  accountHistory: () => getJson<AccountHistoryResponse>("/api/account-history"),
+  recordAccountSnapshot: () => postJson<AccountHistoryResponse>("/api/account-history/snapshot", {}),
 
-  signal: (symbol: string, short: number, long: number) =>
-    getJson<SignalResponse>("/api/signal", { symbol, short, long }),
+  signal: (params: Record<string, unknown>) =>
+    getJson<SignalResponse>("/api/signal", params),
   previewOrder: (symbol: string, side: "BUY" | "SELL") =>
     getJson<PreviewOrder>("/api/preview-order", { symbol, side }),
 
   backtest: (params: Record<string, unknown>) =>
     getJson<BacktestResponse>("/api/backtest", params),
-  compare: (symbol: string, count: number) =>
-    getJson<CompareResponse>("/api/compare", { symbol, count }),
-  optimize: (params: Record<string, unknown>) =>
-    getJson<OptimizeResponse>("/api/optimize", params),
+  // 롤링 구간 검증(1년 구간, 반년씩 밀어가며 승률 기준)으로 "지금 이 종목에서 꾸준히 통한"
+  // 파라미터를 찾는다 — 전략 페이지의 자동 프리셋(직접 파라미터를 안 만지는 기본 흐름)이
+  // 이 결과를 그대로 backtest/signal 에 넘겨서 쓴다.
   optimizeRobust: (params: Record<string, unknown>) =>
     getJson<OptimizeRobustResponse>("/api/optimize-robust", params),
-  validate: (params: Record<string, unknown>) =>
-    getJson<ValidateResponse>("/api/validate", params),
   stresstest: (params: Record<string, unknown>) =>
     getJson<StressTestResponse>("/api/stresstest", params),
+
+  // /api/compare 는 없어졌다(전략별 페이지로 대체) — "쉬운 모드"용으로 /api/backtest 를
+  // 6개 전략 병렬 호출해 예전 /api/compare 와 같은 모양으로 합쳐준다.
+  compareAll: async (symbol: string, count: number): Promise<CompareAllResponse> => {
+    type Settled =
+      | { strategy: Strategy; response: BacktestResponse; error?: undefined }
+      | { strategy: Strategy; response?: undefined; error: string }
+
+    const settled: Settled[] = await Promise.all(
+      COMPARE_STRATEGIES.map(async (strategy): Promise<Settled> => {
+        try {
+          const response = await getJson<BacktestResponse>("/api/backtest", { symbol, strategy, count })
+          return { strategy, response }
+        } catch (e) {
+          const message = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e)
+          return { strategy, error: message }
+        }
+      }),
+    )
+    const firstOk = settled.find((s): s is Settled & { response: BacktestResponse } => s.response !== undefined)
+    const results: CompareAllResponse["results"] = []
+    if (firstOk?.response.benchmark) results.push(firstOk.response.benchmark)
+    for (const s of settled) {
+      if (s.response) results.push(s.response.result)
+      else results.push({ strategy: s.strategy, strategy_label: s.strategy, error: s.error ?? "알 수 없는 오류" })
+    }
+    return { symbol, candle_count: firstOk?.response.candle_count ?? 0, results }
+  },
 
   searchStocks: (q: string, signal?: AbortSignal) =>
     getJson<StockSearchResponse>("/api/stocks/search", { q }, signal),

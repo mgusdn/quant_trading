@@ -12,6 +12,10 @@
     python main.py backtest AAPL -s 10 -l 60 -n 500
     python main.py backtest 005930 --fee-bps 5 --slippage-bps 5 --position-pct 0.5
     python main.py backtest 005930 --stop-loss 5 --take-profit 10  # 손절/익절 라인 적용
+    python main.py backtest 005930 --trailing-stop 3  # 고점 대비 3% 하락 시 즉시 청산
+    python main.py backtest AAPL -i 1m -n 5000        # 분봉 백테스트 (연율화 자동 보정)
+    python main.py backtest 005930 --json             # 결과를 표 대신 JSON으로 출력
+    python main.py backtest 005930 --csv trades.csv    # 거래 내역을 CSV로 저장
     python main.py optimize 005930            # MA(short,long) 조합 그리드서치, 상위 10개 출력
     python main.py optimize AAPL --metric sharpe_ratio --top 5
     python main.py validate 005930           # 학습 70%/검증 30%로 나눠 과최적화 여부 점검
@@ -21,6 +25,8 @@
     python main.py compare 005930            # ma/ibs/combo/vbo + 바이앤홀드 성과 한 번에 비교
     python main.py stresstest 005930         # 1년 구간을 반년씩 밀어가며 전략별 일관성 진단
     python main.py stresstest 005930 --window-days 126 --step-days 63
+    python main.py screen --watchlist         # 하드코딩 후보군 대신 관심종목(data/watchlist.json) 스크리닝
+    python main.py screen --json              # 표 대신 JSON으로 출력(스크립트 후처리용)
 
     ── 4단계: 수동 확인 매매 (계좌 지정 필요) ──
     python main.py signal 005930               # 지금 MA 크로스 신호가 있는지만 확인 (주문 없음)
@@ -29,6 +35,8 @@
     python main.py trade 005930 buy            # 매수 미리보기만 (기본은 dry-run, 주문 안 나감)
     python main.py trade 005930 buy --live     # 실제 매수 (y/n 확인 후 시장가 주문)
     python main.py trade 005930 sell --live    # 보유 전량 시장가 매도 (y/n 확인)
+    python main.py trade 005930 buy --limit 79000       # 79,000원 지정가 매수 미리보기
+    python main.py trade 005930 sell --quantity 3 --live  # 보유 중 3주만 부분 매도
     python main.py orders                      # 최근 주문 내역
     python main.py orders <orderId>             # 주문 상세
     python main.py cancel <orderId>              # 주문 취소
@@ -41,10 +49,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
+import json
 import logging
 import sys
 
-from toss import TossClient, market, account, backtest, order
+from toss import TossClient, market, account, backtest, order, screen
 from toss.ws import TossStream
 
 
@@ -133,73 +143,31 @@ def _pct(v) -> str:
         return "-"
 
 
-# 200일선 등 장기 지표를 쓰는 전략은 데이터가 부족하면 무의미해서 수집량을 자동 상향한다.
-STRATEGY_MIN_COUNT = {"combo": 400, "vote": 400, "portfolio": 400}
-
-
-def _parse_allocations(raw: str) -> dict[str, float]:
-    """"combo:0.5,vote:0.5" 형식 문자열을 {"combo":0.5,"vote":0.5} 로 파싱."""
-    allocations: dict[str, float] = {}
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if ":" not in part:
-            raise ValueError(f"'전략:비중' 형식이어야 해요 (예: combo:0.5): '{part}'")
-        key, _, weight = part.partition(":")
-        allocations[key.strip()] = float(weight)
-    return allocations
-
-
-def _strategy_kwargs(strategy: str, args) -> dict:
-    common = dict(fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
-                  position_pct=args.position_pct)
-    if strategy == "portfolio":
-        return {**common, "allocations": _parse_allocations(args.allocations)}
-    if strategy == "ma":
-        return {**common, "short_window": args.short, "long_window": args.long,
-                "stop_loss_pct": args.stop_loss, "take_profit_pct": args.take_profit}
-    if strategy == "ibs":
-        return {**common, "buy_threshold": args.ibs_buy, "sell_threshold": args.ibs_sell}
-    if strategy == "combo":
-        return {**common, "ma_filter": args.ma_filter, "rsi_period": args.rsi_period,
-                "rsi_buy": args.rsi_buy, "rsi_sell": args.rsi_sell,
-                "ibs_buy": args.combo_ibs_buy, "max_hold_days": args.max_hold_days,
-                "stop_loss_pct": args.combo_stop_loss}
-    if strategy == "vbo":
-        return {**common, "k": args.k}
-    if strategy == "vote":
-        return {**common, "min_votes": args.min_votes,
-                "ma_short": args.vote_ma_short, "ma_long": args.vote_ma_long,
-                "macd_fast": args.macd_fast, "macd_slow": args.macd_slow,
-                "macd_signal": args.macd_signal,
-                "donchian_entry": args.donchian_entry, "donchian_exit": args.donchian_exit}
-    raise ValueError(f"알 수 없는 전략: {strategy}")
-
-
-REGIME_SUPPORTED_STRATEGIES = {"ma", "ibs", "combo", "vbo", "vote"}
-
-
 def cmd_backtest(client: TossClient, args) -> None:
+    use_json = getattr(args, "json", False)
     if args.strategy not in backtest.STRATEGY_RUNNERS:
         print(f"❌ 오류: 지원하지 않는 --strategy 예요: {args.strategy!r} "
               f"(선택지: {', '.join(backtest.STRATEGY_RUNNERS)})",
               file=sys.stderr)
         return
 
-    count = max(args.count, STRATEGY_MIN_COUNT.get(args.strategy, 0))
-    if count != args.count:
+    count = max(args.count, backtest.STRATEGY_MIN_COUNT.get(args.strategy, 0))
+    if count != args.count and not use_json:
         print(f"'{args.strategy}' 전략은 장기 지표를 써서 수집량을 {args.count} → {count}로 올려요.")
-    print(f"{args.symbol} 일봉 {count}개 수집 중...")
-    candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
+    interval_label = "일봉" if args.interval == "1d" else "분봉"
+    if not use_json:
+        print(f"{args.symbol} {interval_label} {count}개 수집 중...")
+    candles = market.get_all_candles(client, args.symbol, interval=args.interval, limit=count)
 
     runner = backtest.STRATEGY_RUNNERS[args.strategy]
     if args.regime_index:
-        if args.strategy not in REGIME_SUPPORTED_STRATEGIES:
-            print(f"⚠️  '{args.strategy}' 전략은 --regime-index 를 지원하지 않아요 "
-                  f"(지원: {', '.join(sorted(REGIME_SUPPORTED_STRATEGIES))}). 필터 없이 진행해요.")
+        if args.strategy not in backtest.REGIME_SUPPORTED_STRATEGIES:
+            if not use_json:
+                print(f"⚠️  '{args.strategy}' 전략은 --regime-index 를 지원하지 않아요 "
+                      f"(지원: {', '.join(sorted(backtest.REGIME_SUPPORTED_STRATEGIES))}). 필터 없이 진행해요.")
         else:
-            print(f"지수 {args.regime_index} 캔들 수집 중... (레짐 필터, MA{args.regime_ma_period})")
+            if not use_json:
+                print(f"지수 {args.regime_index} 캔들 수집 중... (레짐 필터, MA{args.regime_ma_period})")
             index_candles = market.get_all_index_candles(
                 client, args.regime_index, interval="1d",
                 limit=max(count, args.regime_ma_period + 50),
@@ -208,24 +176,49 @@ def cmd_backtest(client: TossClient, args) -> None:
                 runner, index_candles, ma_period=args.regime_ma_period,
             )
 
-    result = runner(args.symbol, candles, **_strategy_kwargs(args.strategy, args))
-    _print_backtest_result(result, len(candles))
+    periods_per_year = backtest.PERIODS_PER_YEAR_BY_INTERVAL[args.interval]
+    result = runner(args.symbol, candles, periods_per_year=periods_per_year,
+                     **backtest.strategy_kwargs(args.strategy, vars(args)))
 
+    bench = None
     if not args.no_benchmark:
         bench = backtest.run_buy_and_hold(
             args.symbol, candles, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+            periods_per_year=periods_per_year,
         )
-        diff = result.total_return_pct - bench.total_return_pct
-        print(f"\n바이앤홀드 대비: {'+' if diff >= 0 else ''}{diff:.2f}%p "
-              f"(바이앤홀드 {bench.total_return_pct:+.2f}%)")
 
-    if args.fee_bps == 0 and args.slippage_bps == 0:
-        print("\n⚠️  단순 시뮬레이션이에요 (수수료·세금·슬리피지 미반영, "
-              "--fee-bps/--slippage-bps 로 반영 가능). "
-              "실전 적용 전 반드시 다른 종목/구간으로도 검증하세요.")
+    if use_json:
+        payload = {
+            "result": backtest.result_to_dict(result),
+            "candle_count": len(candles),
+            "benchmark": backtest.result_to_dict(bench) if bench is not None else None,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print("\n⚠️  국내 매도세 등 세금은 여전히 미반영이에요. "
-              "실전 적용 전 반드시 다른 종목/구간으로도 검증하세요.")
+        _print_backtest_result(result, len(candles))
+        if bench is not None:
+            diff = result.total_return_pct - bench.total_return_pct
+            print(f"\n바이앤홀드 대비: {'+' if diff >= 0 else ''}{diff:.2f}%p "
+                  f"(바이앤홀드 {bench.total_return_pct:+.2f}%)")
+
+        if args.fee_bps == 0 and args.slippage_bps == 0:
+            print("\n⚠️  단순 시뮬레이션이에요 (수수료·세금·슬리피지 미반영, "
+                  "--fee-bps/--slippage-bps 로 반영 가능). "
+                  "실전 적용 전 반드시 다른 종목/구간으로도 검증하세요.")
+        else:
+            print("\n⚠️  국내 매도세 등 세금은 여전히 미반영이에요. "
+                  "실전 적용 전 반드시 다른 종목/구간으로도 검증하세요.")
+
+    csv_path = getattr(args, "csv", None)
+    if csv_path:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            fieldnames = ["entry_time", "entry_price", "exit_time", "exit_price",
+                          "exit_reason", "return_pct"]
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for t in result.trades:
+                writer.writerow(backtest.trade_to_dict(t))
+        print(f"✅ 거래 내역을 {csv_path}에 저장했어요 ({len(result.trades)}건)")
 
 
 def _print_backtest_result(result: backtest.BacktestResult, candle_count: int) -> None:
@@ -264,26 +257,43 @@ def _print_backtest_result(result: backtest.BacktestResult, candle_count: int) -
 
 
 def cmd_compare(client: TossClient, args) -> None:
-    count = max(args.count, max(STRATEGY_MIN_COUNT.values()))
-    print(f"{args.symbol} 일봉 {count}개 수집 중... (모든 전략 비교)")
+    use_json = getattr(args, "json", False)
+    count = max(args.count, max(backtest.STRATEGY_MIN_COUNT.values()))
+    if not use_json:
+        print(f"{args.symbol} 일봉 {count}개 수집 중... (모든 전략 비교)")
     candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
 
-    print(f"\n=== {args.symbol} 전략 비교 (캔들 {len(candles)}개) ===")
-    print(f"{'전략':<28} {'수익률':>10} {'MDD':>8} {'거래수':>6} {'승률':>8}")
-    print("-" * 66)
     bench = backtest.run_buy_and_hold(args.symbol, candles)
-    print(f"{'바이앤홀드(기준선)':<28} {bench.total_return_pct:>9.2f}% "
-          f"{bench.max_drawdown_pct:>7.2f}% {'-':>6} {'-':>8}")
+    rows: list[dict] = [{"strategy": "buyhold", "label": "바이앤홀드(기준선)",
+                          "result": backtest.result_to_dict(bench)}]
+
+    if not use_json:
+        print(f"\n=== {args.symbol} 전략 비교 (캔들 {len(candles)}개) ===")
+        print(f"{'전략':<28} {'수익률':>10} {'MDD':>8} {'거래수':>6} {'승률':>8}")
+        print("-" * 66)
+        print(f"{'바이앤홀드(기준선)':<28} {bench.total_return_pct:>9.2f}% "
+              f"{bench.max_drawdown_pct:>7.2f}% {'-':>6} {'-':>8}")
+
     for key, runner in backtest.STRATEGY_RUNNERS.items():
         label = backtest.STRATEGY_LABELS[key]
         try:
             result = runner(args.symbol, candles)
         except ValueError as e:
-            print(f"{label:<28} 스킵 ({e})")
+            if use_json:
+                rows.append({"strategy": key, "label": label, "error": str(e)})
+            else:
+                print(f"{label:<28} 스킵 ({e})")
             continue
-        win_rate = f"{result.win_rate_pct:.1f}%" if result.win_rate_pct is not None else "-"
-        print(f"{label:<28} {result.total_return_pct:>9.2f}% {result.max_drawdown_pct:>7.2f}% "
-              f"{len(result.closed_trades):>6} {win_rate:>8}")
+        if use_json:
+            rows.append({"strategy": key, "label": label, "result": backtest.result_to_dict(result)})
+        else:
+            win_rate = f"{result.win_rate_pct:.1f}%" if result.win_rate_pct is not None else "-"
+            print(f"{label:<28} {result.total_return_pct:>9.2f}% {result.max_drawdown_pct:>7.2f}% "
+                  f"{len(result.closed_trades):>6} {win_rate:>8}")
+
+    if use_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
 
     print("\n⚠️  각 전략 기본 파라미터 기준이에요. 실전 적용 전 --strategy 옵션으로 개별 검증하세요.")
 
@@ -293,10 +303,13 @@ def cmd_optimize(client: TossClient, args) -> None:
         cmd_optimize_robust(client, args)
         return
 
-    print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
+    use_json = getattr(args, "json", False)
+    if not use_json:
+        print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
     candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
-    print(f"MA(short,long) 조합 탐색 중... (short {args.short_min}~{args.short_max}, "
-          f"long {args.long_min}~{args.long_max}, 기준 {args.metric})")
+    if not use_json:
+        print(f"MA(short,long) 조합 탐색 중... (short {args.short_min}~{args.short_max}, "
+              f"long {args.long_min}~{args.long_max}, 기준 {args.metric})")
     ranked = backtest.optimize_ma_crossover(
         args.symbol, candles,
         short_windows=list(range(args.short_min, args.short_max + 1, args.step)),
@@ -305,7 +318,18 @@ def cmd_optimize(client: TossClient, args) -> None:
         fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
     )
     if not ranked:
-        print("유효한 (short, long) 조합이 없어요 (short < long 조건을 만족하는 조합이 없음).")
+        if use_json:
+            print(json.dumps([], ensure_ascii=False, indent=2))
+        else:
+            print("유효한 (short, long) 조합이 없어요 (short < long 조건을 만족하는 조합이 없음).")
+        return
+
+    if use_json:
+        payload = [
+            {"short_window": s, "long_window": l, "result": backtest.result_to_dict(r)}
+            for s, l, r in ranked[: args.top]
+        ]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     print(f"\n=== 상위 {min(args.top, len(ranked))}개 조합 (기준: {args.metric}) ===")
@@ -321,11 +345,14 @@ def cmd_optimize(client: TossClient, args) -> None:
 
 
 def cmd_optimize_robust(client: TossClient, args) -> None:
+    use_json = getattr(args, "json", False)
     count = max(args.count, args.window_days)
-    print(f"{args.symbol} 일봉 {count}개 수집 중...")
+    if not use_json:
+        print(f"{args.symbol} 일봉 {count}개 수집 중...")
     candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
-    print(f"{args.window_days}일 구간을 {args.step_days}일씩 밀어가며 MA(short,long) 조합의 "
-          f"일관성(기준: {args.robust_metric}) 탐색 중...")
+    if not use_json:
+        print(f"{args.window_days}일 구간을 {args.step_days}일씩 밀어가며 MA(short,long) 조합의 "
+              f"일관성(기준: {args.robust_metric}) 탐색 중...")
     ranked = backtest.optimize_ma_crossover_robust(
         args.symbol, candles,
         short_windows=list(range(args.short_min, args.short_max + 1, args.step)),
@@ -335,7 +362,14 @@ def cmd_optimize_robust(client: TossClient, args) -> None:
         fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
     )
     if not ranked:
-        print("유효한 (short, long) 조합이 없어요 (구간 워밍업을 채운 조합이 없을 수 있어요).")
+        if use_json:
+            print(json.dumps([], ensure_ascii=False, indent=2))
+        else:
+            print("유효한 (short, long) 조합이 없어요 (구간 워밍업을 채운 조합이 없을 수 있어요).")
+        return
+
+    if use_json:
+        print(json.dumps(ranked[: args.top], ensure_ascii=False, indent=2))
         return
 
     print(f"\n=== 상위 {min(args.top, len(ranked))}개 조합 — 롤링 구간 일관성 "
@@ -355,10 +389,13 @@ def cmd_optimize_robust(client: TossClient, args) -> None:
 
 
 def cmd_validate(client: TossClient, args) -> None:
-    print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
+    use_json = getattr(args, "json", False)
+    if not use_json:
+        print(f"{args.symbol} 일봉 {args.count}개 수집 중...")
     candles = market.get_all_candles(client, args.symbol, interval="1d", limit=args.count)
-    print(f"학습 {args.train_ratio:.0%} / 검증 {1 - args.train_ratio:.0%} 로 나눠 "
-          f"학습 구간에서 최적 파라미터를 고른 뒤 검증 구간에서 재검증 중...")
+    if not use_json:
+        print(f"학습 {args.train_ratio:.0%} / 검증 {1 - args.train_ratio:.0%} 로 나눠 "
+              f"학습 구간에서 최적 파라미터를 고른 뒤 검증 구간에서 재검증 중...")
     out = backtest.walk_forward_validate(
         args.symbol, candles, train_ratio=args.train_ratio,
         short_windows=list(range(args.short_min, args.short_max + 1, args.step)),
@@ -367,6 +404,16 @@ def cmd_validate(client: TossClient, args) -> None:
         fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
     )
     train, test = out["train_result"], out["test_result"]
+
+    if use_json:
+        payload = {
+            "short_window": out["short_window"], "long_window": out["long_window"],
+            "train_result": backtest.result_to_dict(train),
+            "test_result": backtest.result_to_dict(test) if test else None,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
     print(f"\n선택된 파라미터: MA({out['short_window']},{out['long_window']}) "
           f"(학습 구간 기준 {args.metric} 최고)")
     print(f"{'구간':<8} {'총수익률':>10} {'MDD':>8} {'샤프':>7} {'거래수':>6}")
@@ -386,14 +433,21 @@ def cmd_validate(client: TossClient, args) -> None:
 
 
 def cmd_stresstest(client: TossClient, args) -> None:
-    count = max(args.count, max(STRATEGY_MIN_COUNT.values()), args.window_days)
-    print(f"{args.symbol} 일봉 {count}개 수집 중...")
+    use_json = getattr(args, "json", False)
+    count = max(args.count, max(backtest.STRATEGY_MIN_COUNT.values()), args.window_days)
+    if not use_json:
+        print(f"{args.symbol} 일봉 {count}개 수집 중...")
     candles = market.get_all_candles(client, args.symbol, interval="1d", limit=count)
-    print(f"{args.window_days}일 구간을 {args.step_days}일씩 밀어가며 전략별 일관성 진단 중...")
+    if not use_json:
+        print(f"{args.window_days}일 구간을 {args.step_days}일씩 밀어가며 전략별 일관성 진단 중...")
     out = backtest.evaluate_strategy_windows(
         args.symbol, candles, window_days=args.window_days, step_days=args.step_days,
         fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
     )
+
+    if use_json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
 
     print(f"\n=== {args.symbol} 롤링 구간 스트레스 테스트 (구간 {out['windows_used']}개, "
           f"수수료+슬리피지 편도 {args.fee_bps}bp+{args.slippage_bps}bp) ===")
@@ -412,6 +466,78 @@ def cmd_stresstest(client: TossClient, args) -> None:
 
     print("\n⚠️  같은 종목의 겹치는 과거 구간들이라 서로 완전히 독립적인 검증은 아니에요. "
           "승률이 낮거나 최악구간 손실이 크면 그 전략은 이 종목에서 일관성이 부족하다는 신호예요.")
+
+
+ACCOUNT_LABELS = {"isa": "ISA(국내)", "overseas": "해외계좌"}
+
+
+def cmd_screen(client: TossClient, args) -> None:
+    """ISA/해외계좌용 후보군 또는 사용자 관심종목을 한 번에 스크리닝 — 종목별 최적 전략 +
+    walk-forward 검증 + 롤링 구간 일관성을 표(또는 JSON)로 보여준다. 후보군은 기본적으로
+    toss/screen.py 에 하드코딩돼 있지만(ISA/해외계좌 모두 매수 가능 상품이 애초에 한정적이라
+    소수 후보 비교가 자연스럽다), --watchlist 를 주면 data/watchlist.json 의 관심종목을
+    대신 스크리닝한다(이 경우 --account 는 무시)."""
+    use_json = getattr(args, "json", False)
+    use_watchlist = getattr(args, "watchlist", False)
+
+    if use_watchlist:
+        candidates = screen.load_watchlist_candidates()
+        if not candidates:
+            print("관심종목이 비어있어요. 웹 콘솔의 '관심 종목' 탭이나 API로 먼저 담아주세요.")
+            return
+        groups = [("watchlist", candidates)]
+    elif args.account == "all":
+        groups = list(screen.ACCOUNT_CANDIDATES.items())
+    else:
+        groups = [(args.account, screen.ACCOUNT_CANDIDATES[args.account])]
+
+    all_rows: list[dict] = []
+    for account_key, candidates in groups:
+        label = ACCOUNT_LABELS.get(account_key, "관심종목" if account_key == "watchlist" else account_key)
+        candles_by_symbol: dict[str, list] = {}
+        names: dict[str, str] = {}
+        for c in candidates:
+            symbol = c["symbol"]
+            names[symbol] = c["name"]
+            if not use_json:
+                print(f"{symbol}({c['name']}) 일봉 {args.count}개 수집 중...")
+            candles_by_symbol[symbol] = market.get_all_candles(
+                client, symbol, interval="1d", limit=args.count,
+            )
+
+        rows = screen.screen_universe(
+            candles_by_symbol, names=names,
+            train_ratio=args.train_ratio, window_days=args.window_days,
+            step_days=args.step_days, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+        )
+        if use_json:
+            all_rows.extend(rows)
+        else:
+            _print_screen_table(label, rows)
+
+    if use_json:
+        print(json.dumps(all_rows, ensure_ascii=False, indent=2))
+        return
+
+    print("\n⚠️  각 종목 기본 파라미터 기준 최적 전략이에요. 실전 적용 전 backtest/validate "
+          "명령으로 개별 재검증하세요. ISA 계좌는 국내 상장 종목·ETF만 매수 가능해요.")
+
+
+def _print_screen_table(label: str, rows: list[dict]) -> None:
+    print(f"\n=== {label} 후보 스크리닝 결과 ===")
+    print(f"{'종목':<26} {'최적전략':<12} {'연환산 수익률':>12} {'최대 낙폭':>10} "
+          f"{'수익률/변동성':>12}  {'검증':<20} {'구간을 변동하며 계산한 승률':>16}")
+    print("-" * 118)
+    for r in rows:
+        tag = f"{r['symbol']}({r['name']})" if r.get("name") else r["symbol"]
+        if "error" in r:
+            print(f"{tag:<26} 스킵 ({r['error']})")
+            continue
+        cagr = f"{r['cagr_pct']:+.2f}%" if r["cagr_pct"] is not None else "-"
+        sharpe = f"{r['sharpe_ratio']:.2f}" if r["sharpe_ratio"] is not None else "-"
+        stress = f"{r['stress_win_rate_pct']:.1f}%" if r["stress_win_rate_pct"] is not None else "-"
+        print(f"{tag:<26} {r['best_strategy_label']:<12} {cagr:>12} "
+              f"{r['max_drawdown_pct']:>9.2f}% {sharpe:>12}  {r['validate_note']:<20} {stress:>16}")
 
 
 def cmd_signal(client: TossClient, args) -> None:
@@ -439,8 +565,20 @@ def cmd_sellable(client: TossClient, args) -> None:
 
 def cmd_trade(client: TossClient, args) -> None:
     symbol, side = args.symbol, args.side.upper()
+    limit_price = getattr(args, "limit_price", None)
+    quantity_arg = getattr(args, "quantity", None)
 
-    preview = order.preview_market_order(client, symbol, side)
+    if quantity_arg is not None and side == "BUY":
+        print("❌ --quantity 는 매도(sell)에서만 사용할 수 있어요. "
+              "매수는 예산 기반 자동 계산만 지원해요.")
+        return
+
+    order_type = "LIMIT" if limit_price is not None else "MARKET"
+    preview_kwargs: dict = {"order_type": order_type, "price": limit_price}
+    if side == "SELL" and quantity_arg is not None:
+        preview_kwargs["quantity"] = quantity_arg
+
+    preview = order.preview_market_order(client, symbol, side, **preview_kwargs)
     if side == "SELL" and preview["quantity"] == 0:
         print(f"{symbol} {preview['note']}")
         return
@@ -454,6 +592,8 @@ def cmd_trade(client: TossClient, args) -> None:
         {"quantity": preview["quantity"]} if preview["quantity"] is not None
         else {"order_amount": preview["order_amount"]}
     )
+    order_kwargs["order_type"] = order_type
+    order_kwargs["price"] = limit_price
 
     if not args.live:
         print("\n💡 지금은 dry-run이에요 (실제 주문 안 나감). "
@@ -563,7 +703,9 @@ def main() -> int:
     p_bt.add_argument("symbol", help="종목 코드")
     p_bt.add_argument("--strategy", default="ma",
                        help="백테스트할 전략: ma/ibs/combo/vbo/vote/portfolio (기본 ma)")
-    p_bt.add_argument("-n", "--count", type=int, default=300, help="수집할 일봉 개수 (기본 300)")
+    p_bt.add_argument("-n", "--count", type=int, default=300, help="수집할 캔들 개수 (기본 300)")
+    p_bt.add_argument("-i", "--interval", default="1d", choices=["1d", "1m"],
+                       help="캔들 주기: 1d(일봉)/1m(분봉) (기본 1d)")
     p_bt.add_argument("--fee-bps", type=float, default=0.0,
                        help="매수/매도 편도 수수료 bp, 1bp=0.01%% (기본 0)")
     p_bt.add_argument("--slippage-bps", type=float, default=0.0,
@@ -572,6 +714,9 @@ def main() -> int:
                        help="매수 시 가용 현금 대비 투입 비율, 0~1 (기본 1.0 = 전액매수)")
     p_bt.add_argument("--no-benchmark", action="store_true",
                        help="바이앤홀드 벤치마크 비교를 생략")
+    p_bt.add_argument("--json", action="store_true", help="결과를 표 대신 JSON으로 출력")
+    p_bt.add_argument("--csv", default=None, metavar="PATH",
+                       help="거래 내역을 이 경로에 CSV로 저장(표 출력은 그대로 유지)")
     # ma 전용
     p_bt.add_argument("-s", "--short", type=int, default=5, help="[ma] 단기 이평 기간 (기본 5)")
     p_bt.add_argument("-l", "--long", type=int, default=20, help="[ma] 장기 이평 기간 (기본 20)")
@@ -579,6 +724,8 @@ def main() -> int:
                        help="[ma] 진입가 대비 이 %% 하락 시 즉시 손절 (예: 5). 기본 미사용")
     p_bt.add_argument("--take-profit", type=float, default=None, metavar="PCT",
                        help="[ma] 진입가 대비 이 %% 상승 시 즉시 익절 (예: 10). 기본 미사용")
+    p_bt.add_argument("--trailing-stop", type=float, default=None, metavar="PCT", dest="trailing_stop",
+                       help="[ma] 고점 대비 이 %% 하락 시 즉시 청산(트레일링 스탑). 기본 미사용")
     # ibs 전용
     p_bt.add_argument("--ibs-buy", type=float, default=0.2, help="[ibs] 매수 임계값 (기본 0.2)")
     p_bt.add_argument("--ibs-sell", type=float, default=0.8, help="[ibs] 매도 임계값 (기본 0.8)")
@@ -640,6 +787,7 @@ def main() -> int:
     p_opt.add_argument("--robust-metric", default="win_rate_pct",
                         choices=["win_rate_pct", "mean_return_pct", "worst_return_pct"],
                         help="[--robust] 정렬 기준 (기본 win_rate_pct)")
+    p_opt.add_argument("--json", action="store_true", help="결과를 표 대신 JSON으로 출력")
 
     p_val = sub.add_parser("validate", help="학습/검증 구간 분할로 과최적화 여부 점검 (walk-forward)")
     p_val.add_argument("symbol", help="종목 코드")
@@ -655,11 +803,13 @@ def main() -> int:
                         choices=["total_return_pct", "sharpe_ratio", "cagr_pct"])
     p_val.add_argument("--fee-bps", type=float, default=0.0)
     p_val.add_argument("--slippage-bps", type=float, default=0.0)
+    p_val.add_argument("--json", action="store_true", help="결과를 표 대신 JSON으로 출력")
 
     p_cmp = sub.add_parser("compare", help="전략(ma/ibs/combo/vbo) 성과 한 번에 비교")
     p_cmp.add_argument("symbol", help="종목 코드")
     p_cmp.add_argument("-n", "--count", type=int, default=400,
                         help="수집할 일봉 개수 (기본 400, 장기 지표 전략 감안)")
+    p_cmp.add_argument("--json", action="store_true", help="결과를 표 대신 JSON으로 출력")
 
     p_stress = sub.add_parser("stresstest", help="롤링 구간으로 전략별 일관성 진단")
     p_stress.add_argument("symbol", help="종목 코드")
@@ -672,6 +822,27 @@ def main() -> int:
     p_stress.add_argument("--fee-bps", type=float, default=5.0,
                            help="편도 수수료 bp (기본 5)")
     p_stress.add_argument("--slippage-bps", type=float, default=5.0,
+                           help="편도 슬리피지 bp (기본 5)")
+    p_stress.add_argument("--json", action="store_true", help="결과를 표 대신 JSON으로 출력")
+
+    p_screen = sub.add_parser("screen", help="ISA/해외계좌 후보군 스크리닝 (최적 전략 + 검증 한 번에)")
+    p_screen.add_argument("--account", choices=["isa", "overseas", "all"], default="all",
+                           help="후보군 선택: isa(국내 ETF)/overseas(미국 ETF)/all (기본 all, "
+                                "--watchlist 지정 시 무시됨)")
+    p_screen.add_argument("--watchlist", action="store_true",
+                           help="하드코딩된 후보군 대신 관심종목(data/watchlist.json) 스크리닝 "
+                                "(--account 보다 우선)")
+    p_screen.add_argument("--json", action="store_true", help="표 대신 JSON으로 출력")
+    p_screen.add_argument("-n", "--count", type=int, default=1000,
+                           help="종목당 수집할 일봉 개수 (기본 1000)")
+    p_screen.add_argument("--train-ratio", type=float, default=0.7,
+                           help="walk-forward 학습 구간 비율 (기본 0.7)")
+    p_screen.add_argument("--window-days", type=int, default=252,
+                           help="스트레스테스트 구간 길이(거래일), 기본 252")
+    p_screen.add_argument("--step-days", type=int, default=126,
+                           help="스트레스테스트 이동 간격(거래일), 기본 126")
+    p_screen.add_argument("--fee-bps", type=float, default=5.0, help="편도 수수료 bp (기본 5)")
+    p_screen.add_argument("--slippage-bps", type=float, default=5.0,
                            help="편도 슬리피지 bp (기본 5)")
 
     p_sig = sub.add_parser("signal", help="지금 MA 크로스 신호 확인 (주문 없음)")
@@ -689,6 +860,10 @@ def main() -> int:
     p_trade.add_argument("side", choices=["buy", "sell"], help="buy 또는 sell")
     p_trade.add_argument("--live", action="store_true",
                          help="실제 주문 전송 (없으면 미리보기만 하고 끝남)")
+    p_trade.add_argument("--limit", type=float, default=None, dest="limit_price",
+                         help="지정가 매수/매도 가격 (미지정 시 시장가)")
+    p_trade.add_argument("--quantity", type=float, default=None,
+                         help="매도 시 부분 매도할 수량 (매수에는 사용 불가)")
 
     p_orders = sub.add_parser("orders", help="주문 내역 조회")
     p_orders.add_argument("order_id", nargs="?", default=None, help="특정 주문 상세 (선택)")
@@ -715,6 +890,7 @@ def main() -> int:
             "accounts": cmd_accounts, "holdings": cmd_holdings,
             "backtest": cmd_backtest, "optimize": cmd_optimize, "validate": cmd_validate,
             "compare": cmd_compare, "stresstest": cmd_stresstest, "signal": cmd_signal,
+            "screen": cmd_screen,
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
             "watch": cmd_watch,

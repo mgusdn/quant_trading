@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import account_history_store  # noqa: E402
 import app as appmod  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, cache, market  # noqa: E402
@@ -104,6 +105,30 @@ def test_backtest_ma_with_benchmark():
     print(f"✅ /api/backtest (ma) OK (수익률 {body['result']['metrics']['total_return_pct']:+.2f}%)")
 
 
+def test_backtest_ma_trailing_stop_and_minute_interval():
+    """trailing_stop/interval 쿼리 파라미터가 에러 없이 동작하는지 확인 — 목킹된 캔들이
+    실제 1분 간격 timestamp 가 아니어도 market.get_all_candles 호출에 interval 이 그대로
+    전달되고 periods_per_year 연율화가 적용되기만 하면 충분하다(간격 자체 검증은 범위 밖)."""
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()) as mocked:
+        client = TestClient(appmod.app)
+        r = client.get("/api/backtest", params={
+            "symbol": "TEST", "strategy": "ma", "trailing_stop": 3, "interval": "1m",
+        })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["result"]["strategy"] == "ma"
+    assert mocked.call_args.kwargs.get("interval") == "1m"
+    print(f"✅ /api/backtest trailing_stop+interval=1m OK "
+          f"(수익률 {body['result']['metrics']['total_return_pct']:+.2f}%)")
+
+
+def test_backtest_invalid_interval_rejected():
+    client = TestClient(appmod.app)
+    r = client.get("/api/backtest", params={"symbol": "TEST", "strategy": "ma", "interval": "1h"})
+    assert r.status_code == 422  # FastAPI 쿼리 패턴 검증
+    print("✅ /api/backtest 잘못된 interval 값 거부 OK")
+
+
 def test_backtest_portfolio_has_correlations():
     with mock.patch.object(market, "get_all_candles", return_value=_bars()):
         client = TestClient(appmod.app)
@@ -168,60 +193,21 @@ def test_backtest_regime_index_unsupported_strategy_rejected():
     print("✅ /api/backtest portfolio+regime_index 조합 거부 OK")
 
 
-def test_optimize_empty_grid_returns_empty_ranked_not_error():
+def test_optimize_robust_all_strategies_return_ranked():
+    """/api/optimize-robust 는 전략 페이지의 자동 프리셋(백테스트/신호확인)이 의존하는
+    핵심 엔드포인트라 6개 전략 전부에서 동작해야 한다. /api/optimize(일반)와 /api/validate
+    (walk-forward)는 이걸 쓰는 화면(OptimizeSection)이 없어져서 함께 삭제됐다."""
     with mock.patch.object(market, "get_all_candles", return_value=_bars()):
         client = TestClient(appmod.app)
-        # 단기 범위가 전부 장기 범위보다 크거나 같아 유효한 조합이 하나도 없음
-        r = client.get("/api/optimize", params={
-            "symbol": "TEST", "count": 300,
-            "short_min": 30, "short_max": 40, "long_min": 10, "long_max": 20, "step": 5,
-        })
-    assert r.status_code == 200
-    assert r.json()["ranked"] == []
-    print("✅ /api/optimize 유효 조합 0건이면 에러 없이 빈 ranked 반환 OK")
-
-
-def test_compare_includes_all_strategies():
-    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
-        client = TestClient(appmod.app)
-        r = client.get("/api/compare", params={"symbol": "TEST", "count": 1000})
-    assert r.status_code == 200
-    strategies = {row.get("strategy") for row in r.json()["results"]}
-    assert strategies == {"buyhold", "ma", "ibs", "combo", "vbo", "vote", "portfolio"}
-    print("✅ /api/compare 전략 7종(바이앤홀드 포함) 전체 응답 OK")
-
-
-def test_optimize_plain_and_robust():
-    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
-        client = TestClient(appmod.app)
-        plain = client.get("/api/optimize", params={
-            "symbol": "TEST", "count": 300, "short_min": 3, "short_max": 8,
-            "long_min": 15, "long_max": 30, "step": 5, "top": 3,
-        })
-        robust = client.get("/api/optimize-robust", params={
-            "symbol": "TEST", "count": 1000, "short_min": 3, "short_max": 8,
-            "long_min": 15, "long_max": 30, "step": 5, "top": 3,
-            "window_days": 252, "step_days": 126,
-        })
-    assert plain.status_code == 200 and robust.status_code == 200
-    assert len(plain.json()["ranked"]) > 0
-    assert len(robust.json()["ranked"]) > 0
-    assert "win_rate_pct" in robust.json()["ranked"][0]
-    print("✅ /api/optimize + /api/optimize-robust 둘 다 결과 반환 OK")
-
-
-def test_validate_walk_forward():
-    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
-        client = TestClient(appmod.app)
-        r = client.get("/api/validate", params={
-            "symbol": "TEST", "count": 600, "train_ratio": 0.7,
-            "short_min": 3, "short_max": 8, "long_min": 15, "long_max": 30, "step": 5,
-        })
-    assert r.status_code == 200
-    body = r.json()
-    assert "train_result" in body
-    assert body["train_result"]["metrics"]["total_return_pct"] is not None
-    print("✅ /api/validate walk-forward OK")
+        for strategy in ("ma", "ibs", "vbo", "combo", "vote", "portfolio"):
+            r = client.get("/api/optimize-robust", params={
+                "symbol": "TEST", "strategy": strategy, "count": 1000, "top": 3,
+                "window_days": 252, "step_days": 126,
+            })
+            assert r.status_code == 200, (strategy, r.text)
+            assert len(r.json()["ranked"]) > 0, strategy
+            assert "win_rate_pct" in r.json()["ranked"][0]
+    print("✅ /api/optimize-robust 6개 전략 전부 ranked 반환 OK")
 
 
 def test_stresstest_rolling_windows():
@@ -235,18 +221,42 @@ def test_stresstest_rolling_windows():
     assert body["windows_used"] >= 2
     assert "ma" in body["results"]
     assert body["results"]["ma"]["strategy_label"] == "MA 크로스"
-    print(f"✅ /api/stresstest OK (구간 {body['windows_used']}개)")
+    print(f"✅ /api/stresstest(전체) OK (구간 {body['windows_used']}개)")
 
 
-def test_signal_includes_chart_series():
-    with mock.patch.object(market, "get_all_candles", return_value=_bars(n=120)):
+def test_stresstest_single_strategy_filter():
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
         client = TestClient(appmod.app)
-        r = client.get("/api/signal", params={"symbol": "TEST", "short": 5, "long": 20})
+        r = client.get("/api/stresstest", params={
+            "symbol": "TEST", "strategy": "ibs", "count": 1000, "window_days": 252, "step_days": 126,
+        })
     assert r.status_code == 200
     body = r.json()
-    assert body["signal"] in ("BUY", "SELL", "HOLD")
+    assert set(body["results"].keys()) == {"ibs"}
+    print("✅ /api/stresstest strategy 필터 시 해당 전략만 반환 OK")
+
+
+def test_signal_all_strategies():
+    with mock.patch.object(market, "get_all_candles", return_value=_bars(n=1000)):
+        client = TestClient(appmod.app)
+        for strategy in ("ma", "ibs", "vbo", "combo", "vote", "portfolio"):
+            r = client.get("/api/signal", params={"symbol": "TEST", "strategy": strategy})
+            assert r.status_code == 200, (strategy, r.text)
+            body = r.json()
+            assert body["action"] in ("BUY", "SELL", "HOLD", "MIXED"), strategy
+            assert len(body["dates"]) == len(body["closes"])
+    print("✅ /api/signal 6개 전략 전부 action 반환 OK")
+
+
+def test_signal_ma_includes_chart_series():
+    with mock.patch.object(market, "get_all_candles", return_value=_bars(n=120)):
+        client = TestClient(appmod.app)
+        r = client.get("/api/signal", params={"symbol": "TEST", "strategy": "ma", "short": 5, "long": 20})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["action"] in ("BUY", "SELL", "HOLD")
     assert len(body["dates"]) == len(body["closes"]) == len(body["short_ma"]) == len(body["long_ma"])
-    print(f"✅ /api/signal 차트 시계열(종가/이평선) 포함 OK (신호={body['signal']})")
+    print(f"✅ /api/signal(ma) 차트 시계열(종가/이평선) 포함 OK (신호={body['action']})")
 
 
 def test_preview_order_invalid_side_rejected():
@@ -297,6 +307,63 @@ def test_watchlist_store_load_missing_file_returns_empty():
         path = Path(tmpdir) / "nope.json"
         assert watchlist_store.load(path=path) == []
     print("✅ watchlist_store.load: 파일 없으면 빈 리스트 OK")
+
+
+def test_account_history_store_load_missing_file_returns_empty():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "nope.json"
+        assert account_history_store.load(path=path) == []
+    print("✅ account_history_store.load: 파일 없으면 빈 리스트 OK")
+
+
+def test_account_history_store_append_accumulates_and_trims():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "account_history.json"
+        items = account_history_store.append({"timestamp": "t1"}, path=path)
+        assert len(items) == 1
+        items = account_history_store.append({"timestamp": "t2"}, path=path)
+        assert [i["timestamp"] for i in items] == ["t1", "t2"]
+        assert account_history_store.load(path=path) == items
+
+        # max_entries 를 넘으면 오래된 것부터 버려야 한다.
+        items = account_history_store.append({"timestamp": "t3"}, path=path, max_entries=2)
+        assert [i["timestamp"] for i in items] == ["t2", "t3"]
+        assert account_history_store.load(path=path) == items
+    print("✅ account_history_store: 누적 저장 + max_entries 초과 시 오래된 것부터 삭제 OK")
+
+
+def test_account_history_snapshot_endpoint_accumulates():
+    """DEFAULT_PATH 는 함수 기본인자로 이미 바인딩돼 있어 모듈 속성만 바꿔선 안 먹힌다
+    (watchlist 엔드포인트 테스트와 같은 이유로) — account_history_store.load/append 자체를
+    인메모리 리스트로 모킹한다."""
+    store: list[dict] = []
+
+    def fake_load():
+        return list(store)
+
+    def fake_append(snapshot):
+        store.append(snapshot)
+        return list(store)
+
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(account_history_store, "load", side_effect=fake_load), \
+         mock.patch.object(account_history_store, "append", side_effect=fake_append):
+        client = TestClient(appmod.app)
+        first = client.post("/api/account-history/snapshot")
+        second = client.post("/api/account-history/snapshot")
+        listed = client.get("/api/account-history")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert len(second.json()["items"]) == 2
+    assert len(listed.json()["items"]) == 2
+    snap = listed.json()["items"][0]
+    assert snap["market_value_usd"] == 1000.0
+    assert snap["market_value_krw"] == 0.0
+    assert snap["profit_loss_rate"] == 0.05
+    assert "timestamp" in snap
+    print("✅ /api/account-history/snapshot 누적 + /api/account-history 조회 OK")
 
 
 def test_stocks_search_endpoint():
@@ -357,21 +424,25 @@ def test_watchlist_crud_endpoints():
 if __name__ == "__main__":
     test_health()
     test_backtest_ma_with_benchmark()
+    test_backtest_ma_trailing_stop_and_minute_interval()
+    test_backtest_invalid_interval_rejected()
     test_backtest_portfolio_has_correlations()
     test_backtest_invalid_strategy_rejected()
     test_backtest_insufficient_candles_maps_to_400()
     test_backtest_regime_index_reports_coverage()
     test_backtest_regime_index_unsupported_strategy_rejected()
-    test_optimize_empty_grid_returns_empty_ranked_not_error()
-    test_compare_includes_all_strategies()
-    test_optimize_plain_and_robust()
-    test_validate_walk_forward()
+    test_optimize_robust_all_strategies_return_ranked()
     test_stresstest_rolling_windows()
-    test_signal_includes_chart_series()
+    test_stresstest_single_strategy_filter()
+    test_signal_all_strategies()
+    test_signal_ma_includes_chart_series()
     test_preview_order_invalid_side_rejected()
     test_account_endpoints_with_mocked_client()
     test_watchlist_store_add_dedupes_and_remove()
     test_watchlist_store_load_missing_file_returns_empty()
+    test_account_history_store_load_missing_file_returns_empty()
+    test_account_history_store_append_accumulates_and_trims()
+    test_account_history_snapshot_endpoint_accumulates()
     test_stocks_search_endpoint()
     test_stocks_search_blank_query_skips_cache_lookup()
     test_watchlist_crud_endpoints()

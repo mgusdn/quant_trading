@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
+import account_history_store  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, account, backtest, cache, market, order  # noqa: E402
 from toss.client import TossApiError  # noqa: E402
@@ -70,7 +71,7 @@ def serialize_result(r: backtest.BacktestResult) -> dict[str, Any]:
     return {
         "symbol": r.symbol,
         "strategy": r.strategy,
-        "strategy_label": backtest.STRATEGY_LABELS.get(r.strategy, r.strategy),
+        "strategy_label": STRATEGY_LABELS_ALL.get(r.strategy, r.strategy),
         "short_window": r.short_window,
         "long_window": r.long_window,
         "start_capital": r.start_capital,
@@ -92,47 +93,9 @@ def serialize_result(r: backtest.BacktestResult) -> dict[str, Any]:
     }
 
 
-STRATEGY_MIN_COUNT = {"combo": 400, "vote": 400, "portfolio": 400}
-REGIME_SUPPORTED_STRATEGIES = {"ma", "ibs", "combo", "vbo", "vote"}
-
-
-def parse_allocations(raw: str) -> dict[str, float]:
-    allocations: dict[str, float] = {}
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if ":" not in part:
-            raise ValueError(f"'전략:비중' 형식이어야 해요 (예: combo:0.5): '{part}'")
-        key, _, weight = part.partition(":")
-        allocations[key.strip()] = float(weight)
-    return allocations
-
-
-def build_strategy_kwargs(strategy: str, p: dict[str, Any]) -> dict[str, Any]:
-    common = dict(fee_bps=p["fee_bps"], slippage_bps=p["slippage_bps"],
-                  position_pct=p["position_pct"])
-    if strategy == "portfolio":
-        return {**common, "allocations": parse_allocations(p["allocations"])}
-    if strategy == "ma":
-        return {**common, "short_window": p["short"], "long_window": p["long"],
-                "stop_loss_pct": p["stop_loss"], "take_profit_pct": p["take_profit"]}
-    if strategy == "ibs":
-        return {**common, "buy_threshold": p["ibs_buy"], "sell_threshold": p["ibs_sell"]}
-    if strategy == "combo":
-        return {**common, "ma_filter": p["ma_filter"], "rsi_period": p["rsi_period"],
-                "rsi_buy": p["rsi_buy"], "rsi_sell": p["rsi_sell"],
-                "ibs_buy": p["combo_ibs_buy"], "max_hold_days": p["max_hold_days"],
-                "stop_loss_pct": p["combo_stop_loss"]}
-    if strategy == "vbo":
-        return {**common, "k": p["k"]}
-    if strategy == "vote":
-        return {**common, "min_votes": p["min_votes"],
-                "ma_short": p["vote_ma_short"], "ma_long": p["vote_ma_long"],
-                "macd_fast": p["macd_fast"], "macd_slow": p["macd_slow"],
-                "macd_signal": p["macd_signal"],
-                "donchian_entry": p["donchian_entry"], "donchian_exit": p["donchian_exit"]}
-    raise ValueError(f"알 수 없는 전략: {strategy}")
+# backtest.STRATEGY_LABELS 는 STRATEGY_RUNNERS(실거래 전략)만 담아야 test_mock.py 레지스트리
+# 검증(set(LABELS) == set(RUNNERS))이 통과하니, 벤치마크(buyhold) 라벨은 여기서만 따로 얹는다.
+STRATEGY_LABELS_ALL = {**backtest.STRATEGY_LABELS, "buyhold": "바이앤홀드"}
 
 
 def build_runner(
@@ -146,10 +109,10 @@ def build_runner(
     runner = backtest.STRATEGY_RUNNERS[strategy]
     if not p.get("regime_index"):
         return runner, None
-    if strategy not in REGIME_SUPPORTED_STRATEGIES:
+    if strategy not in backtest.REGIME_SUPPORTED_STRATEGIES:
         raise ValueError(
             f"'{strategy}' 전략은 regime_index 를 지원하지 않아요 "
-            f"(지원: {', '.join(sorted(REGIME_SUPPORTED_STRATEGIES))})."
+            f"(지원: {', '.join(sorted(backtest.REGIME_SUPPORTED_STRATEGIES))})."
         )
     index_candles = market.get_all_index_candles(
         client, p["regime_index"], interval="1d",
@@ -212,25 +175,78 @@ def api_buying_power() -> dict[str, Any]:
 # ── 신호 + 미리보기(실주문 없음) ───────────────────────────────────────────
 
 @app.get("/api/signal")
-def api_signal(symbol: str, short: int = 5, long: int = 20) -> dict[str, Any]:
+def api_signal(
+    symbol: str,
+    strategy: str = Query("ma", pattern="^(ma|ibs|combo|vbo|vote|portfolio)$"),
+    count: int = 300,
+    short: int = 5,
+    long: int = 20,
+    ibs_buy: float = 0.2,
+    ibs_sell: float = 0.8,
+    k: float = 0.5,
+    ma_filter: int = 200,
+    rsi_period: int = 2,
+    rsi_buy: float = 10.0,
+    rsi_sell: float = 70.0,
+    combo_ibs_buy: float = 0.2,
+    min_votes: int = 2,
+    vote_ma_short: int = 5,
+    vote_ma_long: int = 20,
+    macd_fast: int = 12,
+    macd_slow: int = 26,
+    macd_signal: int = 9,
+    donchian_entry: int = 20,
+    donchian_exit: int = 10,
+    allocations: str = "combo:0.5,vote:0.5",
+) -> dict[str, Any]:
+    """전략별 "지금 시점" 신호(BUY/SELL/HOLD, portfolio 는 MIXED). 주문은 나가지 않는다."""
     try:
         client = get_client()
-        candles = market.get_all_candles(client, symbol, interval="1d",
-                                          limit=max(long * 3, 100))
-        sig = backtest.latest_signal(candles, short, long)
+        eff_count = max(count, backtest.STRATEGY_MIN_COUNT.get(strategy, 0), long * 3, 100)
+        candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
 
-        # 차트용: 왜 이 신호가 나왔는지 눈으로 보여주려고 종가+두 이평선을 같이 내려준다.
+        kwargs: dict[str, Any] = {}
+        if strategy == "ma":
+            kwargs = {"short_window": short, "long_window": long}
+        elif strategy == "ibs":
+            kwargs = {"buy_threshold": ibs_buy, "sell_threshold": ibs_sell}
+        elif strategy == "vbo":
+            kwargs = {"k": k}
+        elif strategy == "combo":
+            kwargs = {"ma_filter": ma_filter, "rsi_period": rsi_period, "rsi_buy": rsi_buy,
+                      "rsi_sell": rsi_sell, "ibs_buy": combo_ibs_buy}
+        elif strategy == "vote":
+            kwargs = {"min_votes": min_votes, "ma_short": vote_ma_short, "ma_long": vote_ma_long,
+                      "macd_fast": macd_fast, "macd_slow": macd_slow, "macd_signal": macd_signal,
+                      "donchian_entry": donchian_entry, "donchian_exit": donchian_exit}
+        elif strategy == "portfolio":
+            kwargs = {"allocations": backtest.parse_allocations(allocations)}
+
+        sig = backtest.latest_signal_for(strategy, candles, **kwargs)
+
+        # 차트용: 왜 이 신호가 나왔는지 눈으로 보여주려고 종가(+가능하면 이평선)를 같이 내려준다.
         by_ts: dict[str, float] = {}
         for c in candles:
             by_ts[str(c.get("timestamp", ""))] = float(c["closePrice"])
         dates = sorted(by_ts)
         closes = [by_ts[d] for d in dates]
-        short_ma = backtest.sma(closes, short)
-        long_ma = backtest.sma(closes, long)
+
+        chart: dict[str, Any] = {}
+        if strategy == "ma":
+            chart = {"short_ma": backtest.sma(closes, short), "long_ma": backtest.sma(closes, long),
+                     "short_label": f"MA{short}", "long_label": f"MA{long}"}
+        elif strategy == "vote":
+            chart = {"short_ma": backtest.sma(closes, vote_ma_short),
+                     "long_ma": backtest.sma(closes, vote_ma_long),
+                     "short_label": f"MA{vote_ma_short}", "long_label": f"MA{vote_ma_long}"}
+        elif strategy == "combo":
+            chart = {"long_ma": backtest.sma(closes, ma_filter), "long_label": f"SMA{ma_filter}"}
 
         return {
-            "symbol": symbol, "signal": sig, "short": short, "long": long,
-            "dates": dates, "closes": closes, "short_ma": short_ma, "long_ma": long_ma,
+            "symbol": symbol, "strategy": strategy, "candle_count": len(candles),
+            "action": sig["action"], "detail": sig["detail"],
+            "indicators": sig.get("indicators"), "note": sig.get("note"),
+            "dates": dates, "closes": closes, **chart,
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -255,6 +271,7 @@ def api_backtest(
     symbol: str,
     strategy: str = Query("ma", pattern="^(ma|ibs|combo|vbo|vote|portfolio)$"),
     count: int = 300,
+    interval: str = Query("1d", pattern="^(1d|1m)$"),
     fee_bps: float = 0.0,
     slippage_bps: float = 0.0,
     position_pct: float = 1.0,
@@ -263,6 +280,7 @@ def api_backtest(
     long: int = 20,
     stop_loss: Optional[float] = None,
     take_profit: Optional[float] = None,
+    trailing_stop: Optional[float] = None,
     ibs_buy: float = 0.2,
     ibs_sell: float = 0.8,
     ma_filter: int = 200,
@@ -288,10 +306,12 @@ def api_backtest(
     p = dict(locals())
     try:
         client = get_client()
-        eff_count = max(count, STRATEGY_MIN_COUNT.get(strategy, 0))
-        candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
+        eff_count = max(count, backtest.STRATEGY_MIN_COUNT.get(strategy, 0))
+        candles = market.get_all_candles(client, symbol, interval=interval, limit=eff_count)
         runner, regime_filter_map = build_runner(strategy, p, client)
-        result = runner(symbol, candles, **build_strategy_kwargs(strategy, p))
+        periods_per_year = backtest.PERIODS_PER_YEAR_BY_INTERVAL[interval]
+        result = runner(symbol, candles, periods_per_year=periods_per_year,
+                         **backtest.strategy_kwargs(strategy, p))
 
         out: dict[str, Any] = {
             "result": serialize_result(result),
@@ -310,64 +330,10 @@ def api_backtest(
             }
         if not no_benchmark:
             bench = backtest.run_buy_and_hold(symbol, candles, fee_bps=fee_bps,
-                                               slippage_bps=slippage_bps)
+                                               slippage_bps=slippage_bps,
+                                               periods_per_year=periods_per_year)
             out["benchmark"] = serialize_result(bench)
         return out
-    except Exception as e:  # noqa: BLE001
-        raise api_error(e) from e
-
-
-@app.get("/api/compare")
-def api_compare(symbol: str, count: int = 400) -> dict[str, Any]:
-    try:
-        client = get_client()
-        candles = market.get_all_candles(client, symbol, interval="1d", limit=count)
-
-        results = []
-        bench = backtest.run_buy_and_hold(symbol, candles)
-        results.append(serialize_result(bench))
-        for key, runner in backtest.STRATEGY_RUNNERS.items():
-            try:
-                results.append(serialize_result(runner(symbol, candles)))
-            except ValueError as e:
-                results.append({"strategy": key,
-                                 "strategy_label": backtest.STRATEGY_LABELS[key],
-                                 "error": str(e)})
-        return {"symbol": symbol, "candle_count": len(candles), "results": results}
-    except Exception as e:  # noqa: BLE001
-        raise api_error(e) from e
-
-
-@app.get("/api/optimize")
-def api_optimize(
-    symbol: str,
-    count: int = 300,
-    short_min: int = 3,
-    short_max: int = 13,
-    long_min: int = 15,
-    long_max: int = 60,
-    step: int = 2,
-    metric: str = Query("total_return_pct",
-                         pattern="^(total_return_pct|sharpe_ratio|cagr_pct)$"),
-    top: int = 10,
-    fee_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-) -> dict[str, Any]:
-    try:
-        client = get_client()
-        candles = market.get_all_candles(client, symbol, interval="1d", limit=count)
-        ranked = backtest.optimize_ma_crossover(
-            symbol, candles,
-            short_windows=list(range(short_min, short_max + 1, step)),
-            long_windows=list(range(long_min, long_max + 1, step)),
-            metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
-        )
-        top_ranked = [
-            {"short_window": s, "long_window": l, "result": serialize_result(r)}
-            for s, l, r in ranked[:top]
-        ]
-        return {"symbol": symbol, "candle_count": len(candles), "metric": metric,
-                "ranked": top_ranked}
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -375,12 +341,8 @@ def api_optimize(
 @app.get("/api/optimize-robust")
 def api_optimize_robust(
     symbol: str,
+    strategy: str = Query("ma", pattern="^(ma|ibs|combo|vbo|vote|portfolio)$"),
     count: int = 1000,
-    short_min: int = 3,
-    short_max: int = 13,
-    long_min: int = 15,
-    long_max: int = 60,
-    step: int = 2,
     window_days: int = 252,
     step_days: int = 126,
     metric: str = Query("win_rate_pct",
@@ -392,53 +354,21 @@ def api_optimize_robust(
     """optimize 와 달리 전체 기간 단일 수익률이 아니라 롤링 구간 승률/평균으로 순위를 매긴다."""
     try:
         client = get_client()
-        eff_count = max(count, window_days)
+        eff_count = max(count, backtest.STRATEGY_MIN_COUNT.get(strategy, 0), window_days)
         candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
-        ranked = backtest.optimize_ma_crossover_robust(
-            symbol, candles,
-            short_windows=list(range(short_min, short_max + 1, step)),
-            long_windows=list(range(long_min, long_max + 1, step)),
-            window_days=window_days, step_days=step_days,
-            metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
-        )
-        return {"symbol": symbol, "candle_count": len(candles), "metric": metric,
-                "window_days": window_days, "step_days": step_days,
+        if strategy == "portfolio":
+            ranked = backtest.optimize_portfolio_allocations_robust(
+                symbol, candles, window_days=window_days, step_days=step_days,
+                metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
+            )
+        else:
+            ranked = backtest.optimize_strategy_robust(
+                symbol, candles, strategy, window_days=window_days, step_days=step_days,
+                metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
+            )
+        return {"symbol": symbol, "strategy": strategy, "candle_count": len(candles),
+                "metric": metric, "window_days": window_days, "step_days": step_days,
                 "ranked": ranked[:top]}
-    except Exception as e:  # noqa: BLE001
-        raise api_error(e) from e
-
-
-@app.get("/api/validate")
-def api_validate(
-    symbol: str,
-    count: int = 300,
-    train_ratio: float = 0.7,
-    short_min: int = 3,
-    short_max: int = 13,
-    long_min: int = 15,
-    long_max: int = 60,
-    step: int = 2,
-    metric: str = Query("total_return_pct",
-                         pattern="^(total_return_pct|sharpe_ratio|cagr_pct)$"),
-    fee_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-) -> dict[str, Any]:
-    try:
-        client = get_client()
-        candles = market.get_all_candles(client, symbol, interval="1d", limit=count)
-        out = backtest.walk_forward_validate(
-            symbol, candles, train_ratio=train_ratio,
-            short_windows=list(range(short_min, short_max + 1, step)),
-            long_windows=list(range(long_min, long_max + 1, step)),
-            metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
-        )
-        return {
-            "symbol": symbol,
-            "short_window": out["short_window"],
-            "long_window": out["long_window"],
-            "train_result": serialize_result(out["train_result"]),
-            "test_result": serialize_result(out["test_result"]) if out["test_result"] else None,
-        }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -446,19 +376,22 @@ def api_validate(
 @app.get("/api/stresstest")
 def api_stresstest(
     symbol: str,
+    strategy: Optional[str] = Query(None, pattern="^(ma|ibs|combo|vbo|vote|portfolio)$"),
     count: int = 1000,
     window_days: int = 252,
     step_days: int = 126,
     fee_bps: float = 5.0,
     slippage_bps: float = 5.0,
 ) -> dict[str, Any]:
+    """strategy 를 지정하면 그 전략 하나만, 생략하면 6개 전략 전부를 롤링 구간으로 진단한다."""
     try:
         client = get_client()
-        eff_count = max(count, max(STRATEGY_MIN_COUNT.values()), window_days)
+        eff_count = max(count, max(backtest.STRATEGY_MIN_COUNT.values()), window_days)
         candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
+        strategies = {strategy: backtest.STRATEGY_RUNNERS[strategy]} if strategy else None
         out = backtest.evaluate_strategy_windows(
             symbol, candles, window_days=window_days, step_days=step_days,
-            fee_bps=fee_bps, slippage_bps=slippage_bps,
+            fee_bps=fee_bps, slippage_bps=slippage_bps, strategies=strategies,
         )
         out["candle_count"] = len(candles)
         out["results"] = {
@@ -507,6 +440,39 @@ def api_watchlist_add(item: WatchlistItem) -> dict[str, Any]:
 @app.delete("/api/watchlist/{symbol}")
 def api_watchlist_remove(symbol: str) -> dict[str, Any]:
     return {"items": watchlist_store.remove(symbol)}
+
+
+# ── 계좌 히스토리(손익 추이) ────────────────────────────────────────────
+
+def _to_num(v: Any) -> float | None:
+    """토스 API는 금액/비율을 문자열로 내려준다 — None/빈문자열/변환불가는 None."""
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+@app.post("/api/account-history/snapshot")
+def api_account_history_snapshot() -> dict[str, Any]:
+    """클라이언트가 보낸 숫자를 믿지 않고, 서버가 직접 계좌를 조회해 스냅샷을 만든다."""
+    try:
+        holdings = account.get_holdings(get_client())
+        snapshot = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "market_value_krw": _to_num(holdings.get("marketValue", {}).get("amount", {}).get("krw")),
+            "market_value_usd": _to_num(holdings.get("marketValue", {}).get("amount", {}).get("usd")),
+            "profit_loss_rate": _to_num(holdings.get("profitLoss", {}).get("rate")),
+        }
+        return {"items": account_history_store.append(snapshot)}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.get("/api/account-history")
+def api_account_history_list() -> dict[str, Any]:
+    return {"items": account_history_store.load()}
 
 
 if __name__ == "__main__":

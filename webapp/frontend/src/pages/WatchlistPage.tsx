@@ -1,20 +1,11 @@
 import { useEffect, useState } from "react"
 import { api } from "../api"
+import { MARKET_LABEL, errMsg, useStockSearch } from "../useStockSearch"
 import type { StockSearchItem, WatchlistItem } from "../types"
-
-const MARKET_LABEL: Record<string, string> = {
-  KOSPI: "코스피", KOSDAQ: "코스닥", NYSE: "뉴욕", NASDAQ: "나스닥", AMEX: "아멕스",
-}
-
-function errMsg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
 export function WatchlistPage() {
   const [query, setQuery] = useState("")
-  const [results, setResults] = useState<StockSearchItem[]>([])
-  const [searching, setSearching] = useState(false)
-  const [searchError, setSearchError] = useState<string | null>(null)
+  const { results, searching, searchError } = useStockSearch(query)
 
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([])
   const [watchlistLoading, setWatchlistLoading] = useState(true)
@@ -28,38 +19,6 @@ export function WatchlistPage() {
       .catch((e) => setWatchlistError(errMsg(e)))
       .finally(() => setWatchlistLoading(false))
   }, [])
-
-  // 검색어 입력 300ms 디바운스 — 타이핑마다 매번 검색 API를 부르지 않도록.
-  // 느린 요청이 나중에 도착해 최신 검색어 결과를 덮어쓰지 않도록 AbortController로 취소한다.
-  useEffect(() => {
-    const q = query.trim()
-    if (!q) {
-      setResults([])
-      setSearchError(null)
-      setSearching(false)
-      return
-    }
-    setSearching(true)
-    const controller = new AbortController()
-    const timer = setTimeout(() => {
-      api.searchStocks(q, controller.signal)
-        .then((r) => {
-          setResults(r.results)
-          setSearchError(null)
-        })
-        .catch((e) => {
-          if (e instanceof DOMException && e.name === "AbortError") return
-          setSearchError(errMsg(e))
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setSearching(false)
-        })
-    }, 300)
-    return () => {
-      clearTimeout(timer)
-      controller.abort()
-    }
-  }, [query])
 
   const watchedSymbols = new Set(watchlist.map((w) => w.symbol))
 

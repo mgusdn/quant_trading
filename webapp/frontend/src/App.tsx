@@ -1,11 +1,7 @@
 import { useEffect, useState, type ReactElement } from "react"
 import "./App.css"
 import { EasyPage } from "./pages/EasyPage"
-import { BacktestPage } from "./pages/BacktestPage"
-import { ComparePage } from "./pages/ComparePage"
-import { OptimizePage } from "./pages/OptimizePage"
-import { StressTestPage } from "./pages/StressTestPage"
-import { SignalPage } from "./pages/SignalPage"
+import { StrategyPage } from "./pages/StrategyPage"
 import { AccountPage } from "./pages/AccountPage"
 import { WatchlistPage } from "./pages/WatchlistPage"
 import { GuidePage } from "./pages/GuidePage"
@@ -13,27 +9,22 @@ import {
   IconAccount,
   IconBacktest,
   IconClose,
-  IconCompare,
   IconEasy,
   IconGuide,
   IconMenu,
-  IconOptimize,
-  IconSignal,
-  IconStressTest,
   IconWatchlist,
 } from "./components/NavIcons"
+import { STRATEGY_LABEL, STRATEGY_ORDER } from "./strategyMeta"
+import type { Strategy, StudyHandoff } from "./types"
 
-type Tab =
-  | "easy" | "backtest" | "compare" | "optimize" | "stresstest" | "signal" | "account"
-  | "watchlist" | "guide"
+type Tab = "easy" | Strategy | "account" | "watchlist" | "guide"
+
+// "쉬운 모드"의 "직접 조정해보기"가 이동할 수 있는 탭 — 전략 페이지로 심볼(+서브탭)을 미리 채워서 보낸다.
+export type StudyTarget = Strategy
 
 const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => ReactElement }[] = [
   { id: "easy", label: "쉬운 모드", Icon: IconEasy },
-  { id: "backtest", label: "백테스트", Icon: IconBacktest },
-  { id: "compare", label: "전략 비교", Icon: IconCompare },
-  { id: "optimize", label: "파라미터 최적화", Icon: IconOptimize },
-  { id: "stresstest", label: "스트레스 테스트", Icon: IconStressTest },
-  { id: "signal", label: "신호 확인", Icon: IconSignal },
+  ...STRATEGY_ORDER.map((s) => ({ id: s as Tab, label: STRATEGY_LABEL[s], Icon: IconBacktest })),
   { id: "account", label: "계좌 현황", Icon: IconAccount },
   { id: "watchlist", label: "관심 종목", Icon: IconWatchlist },
   { id: "guide", label: "사용법", Icon: IconGuide },
@@ -42,6 +33,13 @@ const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => R
 function App() {
   const [tab, setTab] = useState<Tab>("easy")
   const [navOpen, setNavOpen] = useState(false)
+  const [handoff, setHandoff] = useState<StudyHandoff | null>(null)
+
+  const openStudy = (target: StudyTarget, next: StudyHandoff) => {
+    setHandoff(next)
+    setTab(target)
+  }
+  const clearHandoff = () => setHandoff(null)
 
   useEffect(() => {
     if (!navOpen) return
@@ -119,12 +117,15 @@ function App() {
       </aside>
 
       <main className="main">
-        {tab === "easy" && <EasyPage />}
-        {tab === "backtest" && <BacktestPage />}
-        {tab === "compare" && <ComparePage />}
-        {tab === "optimize" && <OptimizePage />}
-        {tab === "stresstest" && <StressTestPage />}
-        {tab === "signal" && <SignalPage />}
+        {tab === "easy" && <EasyPage onStudy={openStudy} />}
+        {STRATEGY_ORDER.includes(tab as Strategy) && (
+          <StrategyPage
+            key={tab}
+            strategy={tab as Strategy}
+            initial={handoff ?? undefined}
+            onConsumed={clearHandoff}
+          />
+        )}
         {tab === "account" && <AccountPage />}
         {tab === "watchlist" && <WatchlistPage />}
         {tab === "guide" && <GuidePage />}

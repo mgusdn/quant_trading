@@ -12,12 +12,13 @@
 toss_bot/
 ├── CLAUDE.md                        # 이 파일
 ├── main.py                          # CLI 진입점 (argparse 서브커맨드)
+├── offline_evaluation.py            # 합성 데이터 다중 국면 회귀 벤치마크 (네트워크 불필요)
 ├── test_mock.py                     # 합성 데이터 테스트 (네트워크 불필요)
 ├── toss/
 │   ├── config.py  auth.py  client.py
-│   ├── market.py  account.py  order.py
-│   └── backtest.py                  # 지표 + 전략 러너 + BacktestResult
-├── ensemblestrategyspec.md          # 앙상블 전략 스펙 + backtest.py 공개 API 목록
+│   ├── market.py  account.py  order.py  cache.py  screen.py  ws.py
+│   └── backtest.py                  # 지표 + 전략 러너 6종 + BacktestResult + 레지스트리
+├── webapp/                          # 로컬 전용 웹 콘솔 (FastAPI + React) — webapp/README.md 참고
 ├── tossapiguide.md                  # 엔드포인트·인증·rate limit·에러 코드
 └── data/cache/                      # 캔들 캐시 (git 제외)
 ```
@@ -27,7 +28,7 @@ toss_bot/
 | 상황 | 먼저 읽을 문서 |
 |---|---|
 | API 엔드포인트·응답 필드·에러 코드가 필요할 때 | `tossapiguide.md` |
-| `backtest.py`의 기존 함수 시그니처가 필요할 때 | `ensemblestrategyspec.md` §1 |
+| `backtest.py`의 기존 함수 시그니처·전략 레지스트리가 필요할 때 | `toss/backtest.py`의 `STRATEGY_RUNNERS`/`STRATEGY_LABELS`부터 확인 |
 
 **추측 금지**: 엔드포인트·파라미터·응답 필드를 기억으로 지어내지 말고 위 문서에서 확인한다.
 문서에 없으면 `https://openapi.tossinvest.com/openapi-docs/latest/openapi.json` 을 확인하거나 BLOCKED에 남긴다.

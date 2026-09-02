@@ -450,6 +450,7 @@ def run_ma_crossover(
     periods_per_year: int = 252,
     stop_loss_pct: float | None = None,
     take_profit_pct: float | None = None,
+    trailing_stop_pct: float | None = None,
     index_filter: dict[str, bool] | None = None,
 ) -> BacktestResult:
     """골든/데드크로스 전략을 캔들 목록에 대해 시뮬레이션한다.
@@ -467,6 +468,8 @@ def run_ma_crossover(
                    즉시 손절 (예: 5 → -5% 도달 시 매도). None 이면 미사용.
     take_profit_pct: 진입가 대비 이 비율(%)만큼 종가가 상승하면 즉시 익절. None 이면 미사용.
                    주의: 종가 기준 판정이라 일중 고가/저가에서의 실제 체결과는 다를 수 있어요.
+    trailing_stop_pct: 진입 이후 고점(종가 기준) 대비 이 비율(%)만큼 하락하면 즉시 청산
+                   (트레일링 스탑). None 이면 미사용.
     index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵. 지수가 약세인 날의
                    신규 매수만 차단하고 보유 중 청산은 그대로 허용한다. None 이면 미사용.
     """
@@ -480,6 +483,8 @@ def run_ma_crossover(
         raise ValueError("stop_loss_pct 는 0보다 커야 해요.")
     if take_profit_pct is not None and take_profit_pct <= 0:
         raise ValueError("take_profit_pct 는 0보다 커야 해요.")
+    if trailing_stop_pct is not None and trailing_stop_pct <= 0:
+        raise ValueError("trailing_stop_pct 는 0보다 커야 해요.")
     _require_candles(candles, long_window)
 
     bars = _dedupe_bars(candles)
@@ -499,6 +504,7 @@ def run_ma_crossover(
     cash = result.start_capital  # 미투입 현금
     shares = 0.0  # 보유 수량 비율
     position: Trade | None = None
+    peak_price = 0.0  # 진입 이후 종가 기준 고점 (트레일링 스탑 계산용)
 
     for i in range(1, len(closes)):
         price = closes[i]
@@ -527,7 +533,9 @@ def run_ma_crossover(
                 shares = invest / buy_price
                 cash -= invest
                 position = Trade(entry_time=times[i], entry_price=buy_price)
+                peak_price = position.entry_price
         else:
+            peak_price = max(peak_price, signal_price)
             loss_trigger = (
                 stop_loss_pct is not None
                 and signal_price <= position.entry_price * (1 - stop_loss_pct / 100)
@@ -536,14 +544,21 @@ def run_ma_crossover(
                 take_profit_pct is not None
                 and signal_price >= position.entry_price * (1 + take_profit_pct / 100)
             )
-            if loss_trigger or profit_trigger or dead_cross:
+            trailing_trigger = (
+                trailing_stop_pct is not None
+                and signal_price <= peak_price * (1 - trailing_stop_pct / 100)
+            )
+            if loss_trigger or profit_trigger or trailing_trigger or dead_cross:
                 sell_price = execution_price * (1 - cost_rate)
                 cash += shares * sell_price
                 shares = 0.0
                 position.exit_time = times[i]
                 position.exit_price = sell_price
                 position.exit_reason = (
-                    "stop_loss" if loss_trigger else "take_profit" if profit_trigger else "cross"
+                    "stop_loss" if loss_trigger
+                    else "take_profit" if profit_trigger
+                    else "trailing_stop" if trailing_trigger
+                    else "cross"
                 )
                 result.trades.append(position)
                 position = None
@@ -1174,6 +1189,7 @@ def run_portfolio(
     fee_bps: float = 0.0,
     slippage_bps: float = 0.0,
     position_pct: float = 1.0,
+    periods_per_year: int = 252,
 ) -> BacktestResult:
     """자본 분할 포트폴리오: 성격이 다른 전략들에 자본을 나눠 동시 운용한다.
 
@@ -1184,6 +1200,7 @@ def run_portfolio(
 
     allocations: {전략키: 비중}, 합이 1.0이어야 함(오차 허용 1e-6). 기본값은
     추세추종(vote)과 평균회귀(combo)를 절반씩 섞은 조합 — 상관관계가 낮아 앙상블 효과가 크다.
+    periods_per_year: CAGR·샤프비율 연율화에 쓰는 연간 캔들 수 (다른 러너들과 동일한 의미).
     """
     if allocations is None:
         allocations = {"combo": 0.5, "vote": 0.5}
@@ -1224,6 +1241,7 @@ def run_portfolio(
     result = BacktestResult(
         symbol=symbol, short_window=0, long_window=0, strategy="portfolio",
         fee_bps=fee_bps, slippage_bps=slippage_bps, position_pct=position_pct,
+        periods_per_year=periods_per_year,
     )
     for i in range(min_len):
         result.equity_curve.append(sum(w * normalized[key][i] for key, w in allocations.items()))
@@ -1295,11 +1313,71 @@ STRATEGY_RUNNERS: dict[str, Callable[..., BacktestResult]] = {
 STRATEGY_LABELS: dict[str, str] = {
     "ma": "MA 크로스",
     "ibs": "IBS 평균회귀",
-    "combo": "추세필터+RSI(2)+IBS 콤보",
-    "vbo": "변동성 돌파(래리 윌리엄스)",
-    "vote": "투표 앙상블(MA+MACD+돈치안)",
-    "portfolio": "포트폴리오(combo+vote 반반)",
+    "combo": "추세추종 콤보",
+    "vbo": "변동성 돌파",
+    "vote": "투표 앙상블",
+    "portfolio": "포트폴리오",
 }
+
+# 국내 정규장(09:00~15:30, 6.5시간=390분) 기준 근사치 — 다른 시장/시간대는 다를 수 있어 참고값.
+PERIODS_PER_YEAR_BY_INTERVAL: dict[str, int] = {"1d": 252, "1m": 252 * 390}
+
+# 200일선 등 장기 지표를 쓰는 전략은 데이터가 부족하면 무의미해서 수집량을 자동 상향한다.
+# main.py(CLI)와 webapp/backend/app.py(웹 API) 양쪽이 같은 기준을 써야 해서 여기 하나로 모았다.
+STRATEGY_MIN_COUNT: dict[str, int] = {"combo": 400, "vote": 400, "portfolio": 400}
+
+REGIME_SUPPORTED_STRATEGIES = {"ma", "ibs", "combo", "vbo", "vote"}
+
+
+def parse_allocations(raw: str) -> dict[str, float]:
+    """"combo:0.5,vote:0.5" 형식 문자열을 {"combo":0.5,"vote":0.5} 로 파싱.
+
+    main.py(CLI)와 webapp/backend/app.py(웹 API) 양쪽에서 --allocations/allocations
+    파라미터를 같은 규칙으로 파싱해야 해서 여기 하나로 모았다.
+    """
+    allocations: dict[str, float] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"'전략:비중' 형식이어야 해요 (예: combo:0.5): '{part}'")
+        key, _, weight = part.partition(":")
+        allocations[key.strip()] = float(weight)
+    return allocations
+
+
+def strategy_kwargs(strategy: str, p: dict[str, Any]) -> dict[str, Any]:
+    """사용자 입력 파라미터(dict) 를 전략별 run_* 함수의 키워드 인자로 변환한다.
+
+    main.py 는 argparse Namespace 를 `vars(args)` 로, webapp/backend/app.py 는 쿼리 파라미터를
+    dict 로 넘긴다 — 두 쪽 모두 같은 키 이름(short/long/stop_loss/ibs_buy/... 등)을 쓰므로
+    변환 로직을 여기 하나로 모았다.
+    """
+    common = dict(fee_bps=p["fee_bps"], slippage_bps=p["slippage_bps"],
+                  position_pct=p["position_pct"])
+    if strategy == "portfolio":
+        return {**common, "allocations": parse_allocations(p["allocations"])}
+    if strategy == "ma":
+        return {**common, "short_window": p["short"], "long_window": p["long"],
+                "stop_loss_pct": p["stop_loss"], "take_profit_pct": p["take_profit"],
+                "trailing_stop_pct": p["trailing_stop"]}
+    if strategy == "ibs":
+        return {**common, "buy_threshold": p["ibs_buy"], "sell_threshold": p["ibs_sell"]}
+    if strategy == "combo":
+        return {**common, "ma_filter": p["ma_filter"], "rsi_period": p["rsi_period"],
+                "rsi_buy": p["rsi_buy"], "rsi_sell": p["rsi_sell"],
+                "ibs_buy": p["combo_ibs_buy"], "max_hold_days": p["max_hold_days"],
+                "stop_loss_pct": p["combo_stop_loss"]}
+    if strategy == "vbo":
+        return {**common, "k": p["k"]}
+    if strategy == "vote":
+        return {**common, "min_votes": p["min_votes"],
+                "ma_short": p["vote_ma_short"], "ma_long": p["vote_ma_long"],
+                "macd_fast": p["macd_fast"], "macd_slow": p["macd_slow"],
+                "macd_signal": p["macd_signal"],
+                "donchian_entry": p["donchian_entry"], "donchian_exit": p["donchian_exit"]}
+    raise ValueError(f"알 수 없는 전략: {strategy}")
 
 
 def evaluate_strategy_windows(
@@ -1350,4 +1428,437 @@ def evaluate_strategy_windows(
         "fee_bps": fee_bps,
         "slippage_bps": slippage_bps,
         "results": results,
+    }
+
+
+# ── 전략별 파라미터 최적화 + 신호 확인 (MA 전용 함수들의 일반화 버전) ──────────
+#
+# optimize_ma_crossover 류는 main.py CLI(backtest/optimize/validate 명령)가 그대로 쓰므로
+# 건드리지 않고, 웹 콘솔이 "전략별 페이지"에서 6개 전략 전부에 파라미터 최적화·신호확인을
+# 붙일 수 있도록 여기 아래에 일반화된 버전을 추가한다.
+
+STRATEGY_PARAM_GRIDS: dict[str, dict[str, list[Any]]] = {
+    "ma": {"short_window": [3, 5, 7, 9, 11, 13], "long_window": [15, 20, 25, 30, 40, 50, 60]},
+    "ibs": {"buy_threshold": [0.1, 0.15, 0.2, 0.25, 0.3],
+            "sell_threshold": [0.7, 0.75, 0.8, 0.85, 0.9]},
+    "vbo": {"k": [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]},
+    "combo": {"rsi_buy": [5, 10, 15, 20], "rsi_sell": [60, 70, 75, 80]},
+    "vote": {"min_votes": [1, 2, 3]},
+}
+
+
+def optimize_strategy(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    strategy: str,
+    param_grid: dict[str, list[Any]] | None = None,
+    metric: str = "total_return_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> list[dict[str, Any]]:
+    """optimize_ma_crossover 의 일반화 버전 — ma 뿐 아니라 임의 전략의 파라미터를 격자탐색한다.
+
+    param_grid: {파라미터명: [후보값...]}. 기본값은 STRATEGY_PARAM_GRIDS[strategy].
+    portfolio 는 배분 비중이 스칼라 파라미터가 아니라 여기서 지원하지 않는다
+    (optimize_portfolio_allocations 사용).
+
+    반환: [{**파라미터, "result": BacktestResult}, ...] metric 기준 내림차순.
+
+    ⚠️ 같은 데이터로 고른 최적값은 과최적화 위험이 있어요. optimize_strategy_robust 나
+       다른 종목으로 반드시 교차 검증하세요.
+    """
+    if strategy == "portfolio":
+        raise ValueError("portfolio 전략은 optimize_portfolio_allocations 를 쓰세요.")
+    if strategy not in STRATEGY_RUNNERS:
+        raise ValueError(f"알 수 없는 전략: {strategy} (사용 가능: {sorted(STRATEGY_RUNNERS)})")
+    runner = STRATEGY_RUNNERS[strategy]
+    grid = param_grid or STRATEGY_PARAM_GRIDS.get(strategy)
+    if not grid:
+        raise ValueError(f"'{strategy}' 전략은 탐색할 파라미터 격자가 정의돼 있지 않아요.")
+
+    keys = list(grid.keys())
+    results: list[dict[str, Any]] = []
+    for combo in itertools.product(*grid.values()):
+        params = dict(zip(keys, combo))
+        try:
+            r = runner(symbol, candles, fee_bps=fee_bps, slippage_bps=slippage_bps, **params)
+        except ValueError:
+            continue
+        results.append({**params, "result": r})
+
+    def sort_key(item: dict[str, Any]) -> float:
+        value = getattr(item["result"], metric)
+        return value if value is not None else float("-inf")
+
+    results.sort(key=sort_key, reverse=True)
+    return results
+
+
+def optimize_strategy_robust(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    strategy: str,
+    param_grid: dict[str, list[Any]] | None = None,
+    window_days: int = 252,
+    step_days: int = 126,
+    metric: str = "win_rate_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> list[dict[str, Any]]:
+    """optimize_ma_crossover_robust 의 일반화 버전. optimize_strategy 와 같은 격자를
+    겹치는 롤링 구간(window_days)에서의 일관성(기본 metric=win_rate_pct)으로 순위 매긴다.
+    """
+    if strategy == "portfolio":
+        raise ValueError("portfolio 전략은 optimize_portfolio_allocations_robust 를 쓰세요.")
+    if strategy not in STRATEGY_RUNNERS:
+        raise ValueError(f"알 수 없는 전략: {strategy} (사용 가능: {sorted(STRATEGY_RUNNERS)})")
+    if window_days < 2:
+        raise ValueError("window_days 는 2 이상이어야 해요.")
+    if step_days < 1:
+        raise ValueError("step_days 는 1 이상이어야 해요.")
+    runner = STRATEGY_RUNNERS[strategy]
+    grid = param_grid or STRATEGY_PARAM_GRIDS.get(strategy)
+    if not grid:
+        raise ValueError(f"'{strategy}' 전략은 탐색할 파라미터 격자가 정의돼 있지 않아요.")
+
+    bars = _dedupe_bars(candles)
+    windows = _rolling_windows(bars, window_days, step_days)
+    if not windows:
+        raise ValueError(
+            f"캔들이 부족해요 (window_days={window_days}개 필요, 중복 제거 후 {len(bars)}개)."
+        )
+
+    keys = list(grid.keys())
+    ranked: list[dict[str, Any]] = []
+    for combo in itertools.product(*grid.values()):
+        params = dict(zip(keys, combo))
+        agg = _window_aggregate(
+            runner, symbol, windows, fee_bps=fee_bps, slippage_bps=slippage_bps, **params,
+        )
+        if agg is not None:
+            ranked.append({**params, **agg})
+
+    ranked.sort(key=lambda item: (item[metric], item["mean_return_pct"]), reverse=True)
+    return ranked
+
+
+def walk_forward_validate_strategy(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    strategy: str,
+    param_grid: dict[str, list[Any]] | None = None,
+    train_ratio: float = 0.7,
+    metric: str = "total_return_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    """walk_forward_validate 의 일반화 버전. 학습 구간에서 optimize_strategy 로 고른
+    파라미터를 처음 보는 검증 구간에 그대로 적용해 재검증한다.
+
+    반환: {"params", "train_result", "test_result"}. test_result 는 검증 구간 캔들 부족 시 None.
+    """
+    if strategy == "portfolio":
+        raise ValueError("portfolio 전략은 walk_forward_validate_portfolio 를 쓰세요.")
+    train_candles, test_candles = split_train_test(candles, train_ratio)
+    ranked = optimize_strategy(
+        symbol, train_candles, strategy, param_grid=param_grid, metric=metric,
+        fee_bps=fee_bps, slippage_bps=slippage_bps,
+    )
+    if not ranked:
+        raise ValueError("학습 구간에서 유효한 파라미터 조합을 찾지 못했어요.")
+    best = ranked[0]
+    params = {k: v for k, v in best.items() if k != "result"}
+    runner = STRATEGY_RUNNERS[strategy]
+    try:
+        test_result = runner(symbol, test_candles, fee_bps=fee_bps, slippage_bps=slippage_bps, **params)
+    except ValueError:
+        test_result = None
+
+    return {"params": params, "train_result": best["result"], "test_result": test_result}
+
+
+def optimize_portfolio_allocations(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    combo_weights: list[float] | None = None,
+    metric: str = "total_return_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> list[dict[str, Any]]:
+    """포트폴리오는 스칼라 파라미터가 아니라 배분 비중이 탐색 대상이라 optimize_strategy 로
+    다룰 수 없어 따로 만들었다. combo 비중을 훑고 vote 비중 = 1 - combo 비중으로 짝짓는다
+    (run_portfolio 기본 구성과 동일하게 combo/vote 2종 배분만 다룸).
+
+    반환: [{"combo_weight", "vote_weight", "result": BacktestResult}, ...] metric 기준 내림차순.
+    """
+    combo_weights = combo_weights or [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+    results: list[dict[str, Any]] = []
+    for w in combo_weights:
+        allocations = {"combo": round(w, 4), "vote": round(1 - w, 4)}
+        try:
+            r = run_portfolio(symbol, candles, allocations=allocations,
+                               fee_bps=fee_bps, slippage_bps=slippage_bps)
+        except ValueError:
+            continue
+        results.append({"combo_weight": allocations["combo"], "vote_weight": allocations["vote"],
+                         "result": r})
+
+    def sort_key(item: dict[str, Any]) -> float:
+        value = getattr(item["result"], metric)
+        return value if value is not None else float("-inf")
+
+    results.sort(key=sort_key, reverse=True)
+    return results
+
+
+def optimize_portfolio_allocations_robust(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    combo_weights: list[float] | None = None,
+    window_days: int = 252,
+    step_days: int = 126,
+    metric: str = "win_rate_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> list[dict[str, Any]]:
+    """optimize_portfolio_allocations 와 같은 배분 격자를 겹치는 롤링 구간 일관성으로 순위 매긴다."""
+    if window_days < 2:
+        raise ValueError("window_days 는 2 이상이어야 해요.")
+    if step_days < 1:
+        raise ValueError("step_days 는 1 이상이어야 해요.")
+    combo_weights = combo_weights or [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+
+    bars = _dedupe_bars(candles)
+    windows = _rolling_windows(bars, window_days, step_days)
+    if not windows:
+        raise ValueError(
+            f"캔들이 부족해요 (window_days={window_days}개 필요, 중복 제거 후 {len(bars)}개)."
+        )
+
+    ranked: list[dict[str, Any]] = []
+    for w in combo_weights:
+        allocations = {"combo": round(w, 4), "vote": round(1 - w, 4)}
+        agg = _window_aggregate(
+            run_portfolio, symbol, windows, allocations=allocations,
+            fee_bps=fee_bps, slippage_bps=slippage_bps,
+        )
+        if agg is not None:
+            ranked.append({"combo_weight": allocations["combo"], "vote_weight": allocations["vote"],
+                            **agg})
+
+    ranked.sort(key=lambda item: (item[metric], item["mean_return_pct"]), reverse=True)
+    return ranked
+
+
+def walk_forward_validate_portfolio(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    combo_weights: list[float] | None = None,
+    train_ratio: float = 0.7,
+    metric: str = "total_return_pct",
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    """walk_forward_validate_strategy 의 portfolio 전용 버전."""
+    train_candles, test_candles = split_train_test(candles, train_ratio)
+    ranked = optimize_portfolio_allocations(
+        symbol, train_candles, combo_weights=combo_weights, metric=metric,
+        fee_bps=fee_bps, slippage_bps=slippage_bps,
+    )
+    if not ranked:
+        raise ValueError("학습 구간에서 유효한 배분 조합을 찾지 못했어요.")
+    best = ranked[0]
+    allocations = {"combo": best["combo_weight"], "vote": best["vote_weight"]}
+    try:
+        test_result = run_portfolio(symbol, test_candles, allocations=allocations,
+                                     fee_bps=fee_bps, slippage_bps=slippage_bps)
+    except ValueError:
+        test_result = None
+
+    return {
+        "params": {"combo_weight": best["combo_weight"], "vote_weight": best["vote_weight"]},
+        "train_result": best["result"], "test_result": test_result,
+    }
+
+
+def latest_signal_for(
+    strategy: str,
+    candles: list[dict[str, Any]],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """latest_signal() 의 일반화 버전 — 6개 전략 모두의 "지금 시점" 신호를 계산한다.
+
+    포지션 보유 여부는 모르는 채로 호출되므로, "지금 신규 진입 조건을 만족하는지"와
+    "보유 중이라면 청산 조건을 만족하는지"를 함께 판단해 action 하나로 합친다
+    (둘 다 아니면 HOLD). 실제 매매 여부는 사람이 최종 확인해야 한다 — 조회 전용.
+
+    strategy 별 kwargs 는 각 run_* 함수와 같은 파라미터명을 쓴다(예: ibs 는 buy_threshold /
+    sell_threshold). 반환: {"action": "BUY"|"SELL"|"HOLD"|"MIXED", "detail": str,
+    "indicators": {...}, "note": str(선택, 캐릭터 한계 설명)}
+    """
+    if strategy == "ma":
+        short_window = kwargs.get("short_window", 5)
+        long_window = kwargs.get("long_window", 20)
+        action = latest_signal(candles, short_window, long_window)
+        closes, _times = _ordered_closes_times(candles)
+        short_val = sma(closes, short_window)[-1]
+        long_val = sma(closes, long_window)[-1]
+        detail = (
+            f"MA{short_window}={short_val:.2f}, MA{long_window}={long_val:.2f}"
+            if short_val is not None and long_val is not None else "데이터 부족"
+        )
+        return {"action": action, "detail": detail,
+                "indicators": {"short_ma": short_val, "long_ma": long_val}}
+
+    if strategy == "ibs":
+        buy_threshold = kwargs.get("buy_threshold", 0.2)
+        sell_threshold = kwargs.get("sell_threshold", 0.8)
+        bars = _dedupe_bars(candles)
+        if not bars:
+            raise ValueError("캔들이 최소 1개 필요해요.")
+        ibs = ibs_value(bars[-1])
+        if ibs is None:
+            return {"action": "HOLD", "detail": "고가==저가라 IBS 계산 불가", "indicators": {"ibs": None}}
+        if ibs < buy_threshold:
+            action = "BUY"
+        elif ibs > sell_threshold:
+            action = "SELL"
+        else:
+            action = "HOLD"
+        return {"action": action,
+                "detail": f"IBS={ibs:.3f} (매수<{buy_threshold}, 매도>{sell_threshold})",
+                "indicators": {"ibs": ibs}}
+
+    if strategy == "vbo":
+        k = kwargs.get("k", 0.5)
+        bars = _dedupe_bars(candles)
+        if len(bars) < 2:
+            raise ValueError(f"캔들이 최소 2개 필요해요 (현재 {len(bars)}개).")
+        today, prev = bars[-1], bars[-2]
+        open_i, high_i = float(today["openPrice"]), float(today["highPrice"])
+        target = open_i + k * (float(prev["highPrice"]) - float(prev["lowPrice"]))
+        action = "BUY" if target > 0 and high_i >= target else "HOLD"
+        return {"action": action,
+                "detail": f"오늘 목표가={target:.2f} (오늘 고가 {high_i:.2f})",
+                "indicators": {"target": target, "high": high_i},
+                "note": "당일 이미 지난 봉 기준 판정이에요 — 내일 목표가는 내일 시가가 나와야 계산돼요."}
+
+    if strategy == "combo":
+        ma_filter = kwargs.get("ma_filter", 200)
+        rsi_period = kwargs.get("rsi_period", 2)
+        rsi_buy = kwargs.get("rsi_buy", 10.0)
+        rsi_sell = kwargs.get("rsi_sell", 70.0)
+        ibs_buy = kwargs.get("ibs_buy", 0.2)
+        _require_candles(candles, ma_filter)
+        bars = _dedupe_bars(candles)
+        closes = [float(b["closePrice"]) for b in bars]
+        trend = sma(closes, ma_filter)[-1]
+        r = rsi(closes, rsi_period)[-1]
+        ibs = ibs_value(bars[-1])
+        price = closes[-1]
+        if trend is None or r is None or ibs is None:
+            return {"action": "HOLD", "detail": "데이터 부족", "indicators": {}}
+        if price > trend and r < rsi_buy and ibs < ibs_buy:
+            action = "BUY"
+        elif r > rsi_sell:
+            action = "SELL"
+        else:
+            action = "HOLD"
+        return {"action": action,
+                "detail": (f"종가={price:.2f}, SMA{ma_filter}={trend:.2f}, "
+                           f"RSI{rsi_period}={r:.1f}, IBS={ibs:.3f}"),
+                "indicators": {"price": price, "trend_ma": trend, "rsi": r, "ibs": ibs},
+                "note": "보유 중 최대 보유일/손절 청산은 반영 안 돼요 — 포지션을 직접 추적해야 정확해요."}
+
+    if strategy == "vote":
+        min_votes = kwargs.get("min_votes", 2)
+        ma_short = kwargs.get("ma_short", 5)
+        ma_long = kwargs.get("ma_long", 20)
+        macd_fast = kwargs.get("macd_fast", 12)
+        macd_slow = kwargs.get("macd_slow", 26)
+        macd_signal = kwargs.get("macd_signal", 9)
+        donchian_entry = kwargs.get("donchian_entry", 20)
+        donchian_exit = kwargs.get("donchian_exit", 10)
+        required = max(ma_long, macd_slow + macd_signal, donchian_entry) + 5
+        bars = _dedupe_bars(candles)
+        if len(bars) < required:
+            raise ValueError(f"캔들이 최소 {required}개 필요해요 (중복 제거 후 {len(bars)}개).")
+        closes = [float(b["closePrice"]) for b in bars]
+        short_ma, long_ma = sma(closes, ma_short), sma(closes, ma_long)
+        macd_line, signal_line, _hist = macd(closes, macd_fast, macd_slow, macd_signal)
+        entry_upper, _ = donchian(bars, donchian_entry)
+        _, exit_lower = donchian(bars, donchian_exit)
+
+        # 돈치안 상태는 이벤트가 아니라 누적 상태라 처음부터 다시 훑어야 마지막 값이 맞다
+        # (run_voting_ensemble 의 donchian_state 추적과 동일한 로직).
+        donchian_state = 0
+        for i in range(len(closes)):
+            up, lo = entry_upper[i], exit_lower[i]
+            if up is not None and closes[i] > up:
+                donchian_state = 1
+            elif lo is not None and closes[i] < lo:
+                donchian_state = -1
+
+        i = len(closes) - 1
+
+        def _vote(fast_val: float | None, slow_val: float | None) -> int:
+            if fast_val is None or slow_val is None:
+                return 0
+            if fast_val > slow_val:
+                return 1
+            if fast_val < slow_val:
+                return -1
+            return 0
+
+        ma_vote = _vote(short_ma[i], long_ma[i])
+        macd_vote = _vote(macd_line[i], signal_line[i])
+        donchian_vote = donchian_state if (entry_upper[i] is not None or exit_lower[i] is not None) else 0
+        bull = sum(1 for v in (ma_vote, macd_vote, donchian_vote) if v == 1)
+        bear = sum(1 for v in (ma_vote, macd_vote, donchian_vote) if v == -1)
+        action = "BUY" if bull >= min_votes else "SELL" if bear >= min_votes else "HOLD"
+        return {"action": action,
+                "detail": (f"강세표 {bull}/{min_votes}, 약세표 {bear}/{min_votes} "
+                           f"(MA={ma_vote:+d}, MACD={macd_vote:+d}, 돈치안={donchian_vote:+d})"),
+                "indicators": {"ma_vote": ma_vote, "macd_vote": macd_vote, "donchian_vote": donchian_vote}}
+
+    if strategy == "portfolio":
+        allocations = kwargs.get("allocations") or {"combo": 0.5, "vote": 0.5}
+        sub = {key: latest_signal_for(key, candles) for key in allocations}
+        detail = ", ".join(f"{STRATEGY_LABELS.get(k, k)}={v['action']}" for k, v in sub.items())
+        return {"action": "MIXED", "detail": detail, "indicators": sub,
+                "note": "포트폴리오는 배분된 전략마다 신호가 달라 단일 BUY/SELL로 합치지 않아요."}
+
+    raise ValueError(f"알 수 없는 전략: {strategy}")
+
+
+# ── CLI(main.py) 전용 직렬화 헬퍼 ────────────────────────────────────────
+#
+# webapp/backend/app.py 에는 equity_curve 등 웹 화면 전용 필드까지 담는
+# serialize_result/serialize_trade 가 이미 있다. CLI(--json/--csv)는 그보다 가벼운
+# dict 만 있으면 되고, 두 쪽의 요구사항이 달라(웹은 벤치마크 라벨까지 다루는 반면 CLI는
+# STRATEGY_RUNNERS 범위만 다룸) 굳이 합치지 않고 여기 별도 헬퍼로 둔다.
+
+def trade_to_dict(t: Trade) -> dict[str, Any]:
+    """Trade 를 JSON 직렬화 가능한 dict 로 변환 (CLI --json/--csv 출력용)."""
+    return {"entry_time": t.entry_time, "entry_price": t.entry_price,
+            "exit_time": t.exit_time, "exit_price": t.exit_price,
+            "exit_reason": t.exit_reason, "return_pct": t.return_pct}
+
+
+def result_to_dict(r: BacktestResult) -> dict[str, Any]:
+    """BacktestResult 를 JSON 직렬화 가능한 dict 로 변환 (CLI --json 출력용)."""
+    return {
+        "symbol": r.symbol, "strategy": r.strategy,
+        "strategy_label": STRATEGY_LABELS.get(r.strategy, r.strategy),
+        "short_window": r.short_window, "long_window": r.long_window,
+        "trades": [trade_to_dict(t) for t in r.trades],
+        "correlations": r.correlations,
+        "metrics": {
+            "total_return_pct": r.total_return_pct, "cagr_pct": r.cagr_pct,
+            "max_drawdown_pct": r.max_drawdown_pct, "sharpe_ratio": r.sharpe_ratio,
+            "win_rate_pct": r.win_rate_pct, "profit_factor": r.profit_factor,
+            "avg_win_pct": r.avg_win_pct, "avg_loss_pct": r.avg_loss_pct,
+            "trade_count": len(r.closed_trades),
+            "open_trade_count": len(r.trades) - len(r.closed_trades),
+        },
     }

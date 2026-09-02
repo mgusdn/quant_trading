@@ -40,39 +40,61 @@ def get_commissions(client: TossClient) -> dict[str, Any]:
     return data.get("result", {}) if isinstance(data, dict) else (data or {})
 
 
-def preview_market_order(client: TossClient, symbol: str, side: Side) -> dict[str, Any]:
+def preview_market_order(
+    client: TossClient,
+    symbol: str,
+    side: Side,
+    order_type: Literal["MARKET", "LIMIT"] = "MARKET",
+    price: float | None = None,
+    quantity: float | None = None,
+) -> dict[str, Any]:
     """실제 주문 없이, `create_market_order` 를 호출한다면 어떤 파라미터가 나갈지 미리 계산한다.
 
     main.py 의 `trade` 명령(dry-run)과 완전히 같은 계산을 쓴다 — 웹 등 다른 진입점에서도
     이 함수로 미리보기만 하고, 실제 주문은 CLI(`trade ... --live`)로만 하도록 강제하는 게 안전하다.
 
+    order_type="LIMIT" 이면 BUY 시 시세 조회 대신 `price`(지정가)로 수량/예상금액을 계산한다.
+    quantity 는 SELL 전용 부분 매도 옵션이다 — 매도가능수량보다 많으면 매도가능수량으로 제한한다.
+    BUY 는 여전히 예산 기반 자동 계산만 지원하므로 BUY + quantity 조합은 ValueError.
+
     반환 예시(BUY, 국내):
       {"symbol": "005930", "side": "BUY", "quantity": 3, "order_amount": None,
        "buying_power": 500000.0, "buying_power_currency": "KRW",
        "estimated_cost": 237000.0, "price": 79000.0, "note": "..."}
-    반환 예시(SELL): quantity 에 매도가능수량, buying_power 관련 필드는 None.
+    반환 예시(SELL): quantity 에 매도가능수량(또는 제한된 부분 매도 수량), buying_power 관련 필드는 None.
     """
+    if order_type == "LIMIT" and (price is None or price <= 0):
+        raise ValueError("지정가(LIMIT) 주문은 0보다 큰 price 가 필요해요.")
+    if order_type == "MARKET" and price is not None:
+        raise ValueError("시장가(MARKET) 주문에는 price 를 지정할 수 없어요.")
+    if quantity is not None and side == "BUY":
+        raise ValueError("BUY 는 예산 기반 자동 계산만 지원해요. quantity 를 함께 쓸 수 없어요.")
+
     is_kr = is_kr_symbol(symbol)
+    order_label = "지정가" if order_type == "LIMIT" else "시장가"
 
     if side == "BUY":
         currency = "KRW" if is_kr else "USD"
         cash = get_buying_power(client, currency)
         budget = min(cash, TRADE_AMOUNT_KRW if is_kr else TRADE_AMOUNT_USD)
-        rows = market.get_prices(client, [symbol])
-        price = float(rows[0]["lastPrice"]) if rows and rows[0].get("lastPrice") else None
+        if order_type == "LIMIT":
+            ref_price = float(price)
+        else:
+            rows = market.get_prices(client, [symbol])
+            ref_price = float(rows[0]["lastPrice"]) if rows and rows[0].get("lastPrice") else None
 
         if is_kr:
-            if not price:
+            if not ref_price:
                 raise RuntimeError("현재가를 가져오지 못해 수량을 계산할 수 없어요.")
-            qty = int(budget // price)
+            qty = int(budget // ref_price)
             if qty < 1:
                 raise RuntimeError(
-                    f"매수가능금액({cash:,.0f}원)이 1주 가격({price:,.0f}원)보다 적어요.")
+                    f"매수가능금액({cash:,.0f}원)이 1주 가격({ref_price:,.0f}원)보다 적어요.")
             return {
                 "symbol": symbol, "side": side, "quantity": qty, "order_amount": None,
                 "buying_power": cash, "buying_power_currency": currency,
-                "estimated_cost": qty * price, "price": price,
-                "note": f"시장가 매수 {qty}주 (대략 {qty * price:,.0f}원)",
+                "estimated_cost": qty * ref_price, "price": ref_price,
+                "note": f"{order_label} 매수 {qty}주 (대략 {qty * ref_price:,.0f}원)",
             }
         if budget <= 0:
             raise RuntimeError(f"매수가능금액이 없어요 (${cash:,.2f}).")
@@ -80,24 +102,36 @@ def preview_market_order(client: TossClient, symbol: str, side: Side) -> dict[st
         return {
             "symbol": symbol, "side": side, "quantity": None, "order_amount": order_amount,
             "buying_power": cash, "buying_power_currency": currency,
-            "estimated_cost": order_amount, "price": price,
-            "note": f"시장가 매수 약 ${order_amount:,.2f}어치",
+            "estimated_cost": order_amount, "price": ref_price,
+            "note": f"{order_label} 매수 약 ${order_amount:,.2f}어치",
         }
 
-    # SELL: 보유 전량
-    qty = get_sellable_quantity(client, symbol)
-    if qty <= 0:
+    # SELL: 매도가능수량 조회 후 전량 또는 부분 매도
+    sellable = get_sellable_quantity(client, symbol)
+    if sellable <= 0:
         return {
             "symbol": symbol, "side": side, "quantity": 0, "order_amount": None,
             "buying_power": None, "buying_power_currency": None,
-            "estimated_cost": None, "price": None,
+            "estimated_cost": None, "price": price,
             "note": "매도가능수량이 없어요 (보유하고 있지 않거나 이미 전량 매도).",
         }
+
+    if quantity is not None:
+        qty = min(quantity, sellable)
+        if quantity > sellable:
+            note = (f"{order_label} 매도 {qty:,g}주 "
+                    f"(요청 {quantity:,g}주 → 보유수량({sellable:,g}주)으로 제한했어요)")
+        else:
+            note = f"{order_label} 매도 {qty:,g}주 (부분 매도)"
+    else:
+        qty = sellable
+        note = f"{order_label} 매도 {qty:,g}주 (보유 전량)"
+
     return {
         "symbol": symbol, "side": side, "quantity": qty, "order_amount": None,
         "buying_power": None, "buying_power_currency": None,
-        "estimated_cost": None, "price": None,
-        "note": f"시장가 매도 {qty:,g}주 (보유 전량)",
+        "estimated_cost": None, "price": price,
+        "note": note,
     }
 
 
@@ -109,11 +143,15 @@ def create_market_order(
     order_amount: float | None = None,
     client_order_id: str | None = None,
     live_confirmed: bool = False,
+    order_type: Literal["MARKET", "LIMIT"] = "MARKET",
+    price: float | None = None,
 ) -> dict[str, Any]:
-    """시장가 주문 생성. quantity 또는 order_amount 중 정확히 하나만 지정하세요.
+    """시장가/지정가 주문 생성. quantity 또는 order_amount 중 정확히 하나만 지정하세요.
 
     - 국내(KR) 종목: quantity(정수, 주 단위)만 지원돼요. order_amount 는 미국 시장 전용이에요.
     - 미국(US) 종목: quantity 또는 order_amount(달러 금액) 둘 다 가능해요.
+    - order_type="LIMIT" 이면 price(지정가)가 필수예요. order_type="MARKET" 이면 price 를
+      지정할 수 없어요(현재가로 즉시 체결되므로).
 
     반환: {"orderId": "...", "clientOrderId": "..." 또는 None}
 
@@ -124,12 +162,18 @@ def create_market_order(
         raise ValueError("quantity 또는 order_amount 중 정확히 하나만 지정하세요.")
     if order_amount is not None and is_kr_symbol(symbol):
         raise ValueError("국내 종목은 금액(order_amount) 주문을 지원하지 않아요. quantity를 쓰세요.")
+    if order_type == "LIMIT" and (price is None or price <= 0):
+        raise ValueError("지정가(LIMIT) 주문은 0보다 큰 price 가 필요해요.")
+    if order_type == "MARKET" and price is not None:
+        raise ValueError("시장가(MARKET) 주문에는 price 를 지정할 수 없어요.")
 
     body: dict[str, Any] = {
         "symbol": symbol,
         "side": side,
-        "orderType": "MARKET",
+        "orderType": order_type,
     }
+    if order_type == "LIMIT":
+        body["price"] = price
     if quantity is not None:
         body["quantity"] = quantity
     else:
