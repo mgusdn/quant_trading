@@ -415,6 +415,45 @@
   margin-top: 12px;
 }
 
+.goal-funding-headline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.goal-funding-headline > strong {
+  font-size: 17px;
+}
+
+.goal-funding-headline > span {
+  color: var(--text-dim);
+}
+
+.goal-funding-grid {
+  display: grid;
+  gap: 9px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 14px;
+}
+
+.goal-funding-grid > div {
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  padding: 11px 12px;
+}
+
+.goal-funding-grid span {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.goal-funding-grid strong {
+  font-size: 16px;
+}
+
 .capital-guard-metrics > div {
   background: rgba(255, 255, 255, 0.68);
   border-radius: var(--radius-sm);
@@ -946,6 +985,10 @@
   }
 
   .capital-guard-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .goal-funding-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 

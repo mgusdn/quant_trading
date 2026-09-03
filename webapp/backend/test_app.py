@@ -905,6 +905,7 @@ def _portfolio_profile(**overrides):
         "max_loss_tolerance": "over_25",
         "loss_reaction": "hold",
         "experience_level": "none",
+        "target_amount_krw": 100000000,
         "monthly_contribution_krw": 300000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10000000,
@@ -1081,11 +1082,15 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_loss_budget)
     assert rejected.status_code == 422
+    invalid_target = _portfolio_profile(target_amount_krw=-1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_target)
+    assert rejected.status_code == 422
     print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·음수 금액 거부 OK")
 
 
 def test_portfolio_plan_without_account_returns_target_and_no_orders():
-    profile = _portfolio_profile()
+    profile = _portfolio_profile(horizon_years=20)
     regime = {
         "regime": "risk_on", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 위험선호", "policy_note": "테스트 정책", "evidence": [],
@@ -1107,6 +1112,11 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
+    assert body["goal_funding"]["status"] == "return_required"
+    assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
+    assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
+    assert "예상" in body["goal_funding"]["method_note"]
+    assert "위험등급" in body["goal_funding"]["method_note"]
     stress = {row["id"]: row for row in body["stress_test"]["scenarios"]}
     assert body["stress_test"]["investable_assets_krw"] == 10000000
     assert stress["diversification_failure"]["portfolio_return_pct"] == -26.85
@@ -1126,6 +1136,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
 def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     profile = _portfolio_profile()
     profile.pop("max_loss_budget_krw")
+    profile.pop("target_amount_krw")
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -1142,6 +1153,7 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     assert guard["loss_budget_krw"] == 0
     assert response.json()["contribution_plan"]["status"] == "blocked"
     assert sum(response.json()["contribution_plan"]["allocations_krw"].values()) == 0
+    assert response.json()["goal_funding"]["status"] == "setup_needed"
     print("✅ /api/portfolio-plan: 기존 프로필의 원화 손실예산 누락 호환 OK")
 
 

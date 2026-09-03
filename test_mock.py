@@ -331,6 +331,7 @@ def _portfolio_profile(**overrides):
         "max_loss_tolerance": "over_25",
         "loss_reaction": "hold",
         "experience_level": "none",
+        "target_amount_krw": 100_000_000,
         "monthly_contribution_krw": 300_000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10_000_000,
@@ -503,6 +504,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert portfolio.operating_policy_fingerprint(
         {**profile, "max_loss_budget_krw": 2_500_000}, "moderate",
     ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "target_amount_krw": 120_000_000}, "moderate",
+    ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
 
     adherence = portfolio.summarize_adherence([
@@ -547,6 +551,63 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert baseline["baseline_recorded_at"] == "2026-09-04"
     assert "최소 한 분기" in baseline["message"]
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
+
+
+def test_portfolio_goal_funding_quantifies_required_return_without_recommending_it():
+    profile = _portfolio_profile(horizon_years=20)
+    result = portfolio.build_goal_funding_plan(profile)
+
+    assert result["status"] == "return_required"
+    assert result["target_amount_krw"] == 100_000_000
+    assert result["zero_return_amount_krw"] == 82_000_000
+    assert result["zero_return_gap_krw"] == 18_000_000
+    assert result["required_monthly_at_zero_return_krw"] == 375_000
+    assert result["additional_monthly_at_zero_return_krw"] == 75_000
+    assert 0 < result["required_annual_return_pct"] < 10
+    monthly_rate = (1 + result["required_annual_return_pct"] / 100) ** (1 / 12) - 1
+    growth = (1 + monthly_rate) ** result["horizon_months"]
+    reconstructed = (
+        result["starting_amount_krw"] * growth
+        + result["monthly_contribution_krw"] * (growth - 1) / monthly_rate
+    )
+    assert abs(reconstructed - result["target_amount_krw"]) < 100
+    assert "예상" in result["method_note"]
+    assert "위험등급" in result["method_note"]
+
+    no_return = portfolio.build_goal_funding_plan({
+        **profile, "target_amount_krw": 80_000_000,
+    })
+    assert no_return["status"] == "no_return_needed"
+    assert no_return["required_annual_return_pct"] == 0
+    assert "더 높은 위험등급" in no_return["action"]
+
+    setup = portfolio.build_goal_funding_plan({**profile, "target_amount_krw": 0})
+    assert setup["status"] == "setup_needed"
+    no_funding = portfolio.build_goal_funding_plan({
+        **profile, "investable_assets_krw": 0, "monthly_contribution_krw": 0,
+    })
+    assert no_funding["status"] == "funding_source_needed"
+    outside = portfolio.build_goal_funding_plan({
+        **profile, "target_amount_krw": 10 ** 30, "investable_assets_krw": 1,
+        "monthly_contribution_krw": 0, "horizon_years": 1,
+    })
+    assert outside["status"] == "outside_model"
+
+    try:
+        portfolio.build_goal_funding_plan({**profile, "target_amount_krw": -1})
+        raise AssertionError("negative target must be rejected")
+    except ValueError as error:
+        assert "0 이상" in str(error)
+
+    unchanged_assessment = portfolio.assess_profile(profile)
+    changed_target_assessment = portfolio.assess_profile({
+        **profile, "target_amount_krw": 1_000_000_000,
+    })
+    assert (
+        changed_target_assessment["recommended_risk_level"]
+        == unchanged_assessment["recommended_risk_level"]
+    )
+    print("✅ portfolio.build_goal_funding_plan: 0% 경로 우선 + 필요수익률 경계 OK")
 
 
 def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
@@ -3029,6 +3090,7 @@ if __name__ == "__main__":
     test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
     test_portfolio_contribution_policy_and_adherence_history()
+    test_portfolio_goal_funding_quantifies_required_return_without_recommending_it()
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()

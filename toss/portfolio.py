@@ -525,6 +525,9 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
         },
         "personal_rules": {
             "primary_goal": str(profile.get("primary_goal") or "").strip(),
+            "target_amount_krw": int(round(
+                float(profile.get("target_amount_krw") or 0),
+            )),
             "horizon_years": int(profile.get("horizon_years") or 0),
             "near_term_funds_separated": bool(profile.get("near_term_funds_separated")),
             "emergency_fund_months": round(
@@ -554,6 +557,106 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return f"v{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
+def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
+    """목표금액에 필요한 적립과 수익률을 예측 없이 수학적으로 역산한다."""
+    target = int(round(float(profile.get("target_amount_krw") or 0)))
+    principal = int(round(float(profile.get("investable_assets_krw") or 0)))
+    monthly = int(round(float(profile.get("monthly_contribution_krw") or 0)))
+    years = int(profile.get("horizon_years") or 0)
+    if target < 0 or principal < 0 or monthly < 0:
+        raise ValueError("목표금액·투자 가능 자산·월 적립금은 0 이상이어야 해요.")
+    if years <= 0:
+        raise ValueError("투자기간은 1년 이상이어야 해요.")
+
+    months = years * 12
+    zero_return_amount = principal + monthly * months
+    zero_return_gap = max(target - zero_return_amount, 0)
+    required_monthly_at_zero = (
+        max(math.ceil((target - principal) / months), 0) if target > 0 else 0
+    )
+    additional_monthly_at_zero = max(required_monthly_at_zero - monthly, 0)
+    common = {
+        "target_amount_krw": target,
+        "horizon_years": years,
+        "horizon_months": months,
+        "starting_amount_krw": principal,
+        "monthly_contribution_krw": monthly,
+        "zero_return_amount_krw": zero_return_amount,
+        "zero_return_gap_krw": zero_return_gap,
+        "required_monthly_at_zero_return_krw": required_monthly_at_zero,
+        "additional_monthly_at_zero_return_krw": additional_monthly_at_zero,
+        "method_note": (
+            "월말에 같은 금액을 적립한다고 가정한 단순 복리 역산이에요. 물가를 반영해 정한 목표 시점의 "
+            "명목 원화를 입력해야 하며, 세금·보수·거래비용은 포함하지 않아 실제 필요 수익률은 더 높을 수 "
+            "있어요. 필요한 수익률은 예상·추천·달성확률·보장이 아니며 위험등급을 올리는 근거가 아니에요."
+        ),
+    }
+    if target == 0:
+        return {
+            **common,
+            "status": "setup_needed",
+            "required_annual_return_pct": None,
+            "headline": "목표 시점의 금액을 먼저 정하세요",
+            "action": "물가를 고려한 미래 명목금액을 입력하면 적립금과 수익 의존도를 계산해요.",
+        }
+    if target <= zero_return_amount:
+        return {
+            **common,
+            "status": "no_return_needed",
+            "required_annual_return_pct": 0.0,
+            "headline": "현재 적립 계획은 수익률 0% 가정에서도 목표금액에 도달해요",
+            "action": (
+                "목표 때문에 더 높은 위험등급을 선택할 필요가 없어요. 실제 시장가치는 변동하므로 "
+                "손실 가드와 분기 점검은 그대로 유지하세요."
+            ),
+        }
+    if principal == 0 and monthly == 0:
+        return {
+            **common,
+            "status": "funding_source_needed",
+            "required_annual_return_pct": None,
+            "headline": "목표를 계산할 투자 원금이나 월 적립금이 없어요",
+            "action": "수익률을 가정하기 전에 지속 가능한 월 적립금부터 정하세요.",
+        }
+
+    def future_value(monthly_rate: float) -> float:
+        try:
+            growth = (1 + monthly_rate) ** months
+            return principal * growth + monthly * (growth - 1) / monthly_rate
+        except OverflowError:
+            return math.inf
+
+    low = 0.0
+    high = 0.01
+    while future_value(high) < target and high < 1.0:
+        high = min(high * 2, 1.0)
+    if future_value(high) < target:
+        return {
+            **common,
+            "status": "outside_model",
+            "required_annual_return_pct": None,
+            "headline": "현재 기간과 적립금으로는 필요한 수익률이 계산 범위를 벗어나요",
+            "action": "위험을 높이기보다 목표금액·기간·월 적립금을 먼저 다시 정하세요.",
+        }
+    for _ in range(100):
+        midpoint = (low + high) / 2
+        if future_value(midpoint) >= target:
+            high = midpoint
+        else:
+            low = midpoint
+    required_annual_return = ((1 + high) ** 12 - 1) * 100
+    return {
+        **common,
+        "status": "return_required",
+        "required_annual_return_pct": round(required_annual_return, 6),
+        "headline": "현재 적립 계획만으로는 목표가 불확실한 시장수익에 의존해요",
+        "action": (
+            f"수익률을 좇기 전에 월 적립금을 최소 {additional_monthly_at_zero:,}원 늘리거나 "
+            "기간·목표금액을 조정하는 선택부터 비교하세요."
+        ),
+    }
 
 
 def summarize_adherence(

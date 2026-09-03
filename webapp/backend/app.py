@@ -705,6 +705,7 @@ class PortfolioProfileRequest(BaseModel):
     max_loss_tolerance: Literal["up_to_10", "up_to_25", "over_25"]
     loss_reaction: Literal["sell_all", "sell_some", "hold", "buy_more"]
     experience_level: Literal["none", "under_3y", "over_3y"]
+    target_amount_krw: float = Field(default=0, ge=0)
     monthly_contribution_krw: float = Field(default=0, ge=0)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     investable_assets_krw: float = Field(default=0, ge=0)
@@ -1019,6 +1020,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             "operating_policy": portfolio.build_operating_policy(
                 saved, assessment["confirmed_risk_level"],
             ),
+            "goal_funding": portfolio.build_goal_funding_plan(saved),
             "contribution_plan": contribution_plan,
             "stress_test": stress_test,
             "historical_evidence": historical_evidence,

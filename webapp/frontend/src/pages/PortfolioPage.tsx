@@ -36,6 +36,13 @@ const HISTORY_GUARD_LABEL = {
   within_observed_history: "관측 기준 안",
   over_observed_limits: "관측 기준 초과",
 }
+const GOAL_FUNDING_LABEL = {
+  setup_needed: "목표금액 필요",
+  no_return_needed: "적립 경로 안",
+  funding_source_needed: "적립금 필요",
+  return_required: "시장수익 의존",
+  outside_model: "계획 재설정",
+}
 
 const DEFAULT_PROFILE: PortfolioProfile = {
   schema_version: 1,
@@ -49,6 +56,7 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   max_loss_tolerance: "up_to_10",
   loss_reaction: "sell_some",
   experience_level: "none",
+  target_amount_krw: 0,
   monthly_contribution_krw: 0,
   monthly_contribution_day: 25,
   investable_assets_krw: 0,
@@ -172,6 +180,13 @@ function ProfileForm({
             <option value={15}>10–19년</option>
             <option value={20}>20년 이상</option>
           </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-target-amount">목표 시점의 명목금액</label>
+          <input id="portfolio-target-amount" type="number" min={0} step={1000000}
+            value={value.target_amount_krw}
+            onChange={(e) => set("target_amount_krw", Number(e.target.value))} />
+          <small className="hint">물가를 고려해 직접 정한 미래 원화금액 · 0원이면 나중에 설정</small>
         </div>
         <div className="field">
           <label htmlFor="portfolio-emergency">비상금 보유 기간</label>
@@ -557,6 +572,32 @@ export function PortfolioPage() {
                 <span className="surface-note-dot" /><span>{reason}</span>
               </div>
             ))}
+          </div>
+
+          <div className={`card goal-funding-card ${plan.goal_funding.status}`}>
+            <div className="card-title">
+              <span>목표자금 진단</span>
+              <span className={`badge ${plan.goal_funding.status === "no_return_needed" ? "accent" : plan.goal_funding.status === "setup_needed" ? "neutral" : "warning"}`}>
+                {GOAL_FUNDING_LABEL[plan.goal_funding.status]}
+              </span>
+            </div>
+            <div className="goal-funding-headline">
+              <strong>{plan.goal_funding.headline}</strong>
+              <span>{plan.goal_funding.action}</span>
+            </div>
+            {plan.goal_funding.target_amount_krw > 0 && (
+              <div className="goal-funding-grid">
+                <div><span>목표 시점 명목금액</span><strong>{formatWon(plan.goal_funding.target_amount_krw)}</strong></div>
+                <div><span>수익률 0% 경로</span><strong>{formatWon(plan.goal_funding.zero_return_amount_krw)}</strong></div>
+                <div><span>0% 가정 부족액</span><strong>{formatWon(plan.goal_funding.zero_return_gap_krw)}</strong></div>
+                <div><span>0% 가정 필요 월 적립</span><strong>{formatWon(plan.goal_funding.required_monthly_at_zero_return_krw)}</strong></div>
+                <div><span>수학적 필요 연수익률</span><strong>{formatReturnPct(plan.goal_funding.required_annual_return_pct)}</strong></div>
+                <div><span>현재 계획 기간</span><strong>{plan.goal_funding.horizon_years}년</strong></div>
+              </div>
+            )}
+            <div className="surface-note warning-note" style={{ marginTop: 12 }}>
+              <span className="surface-note-dot" /><span>{plan.goal_funding.method_note}</span>
+            </div>
           </div>
 
           <div className="card rulebook-card">

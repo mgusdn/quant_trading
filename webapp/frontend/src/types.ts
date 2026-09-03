@@ -297,6 +297,7 @@ export interface PortfolioProfile {
   max_loss_tolerance: "up_to_10" | "up_to_25" | "over_25"
   loss_reaction: "sell_all" | "sell_some" | "hold" | "buy_more"
   experience_level: "none" | "under_3y" | "over_3y"
+  target_amount_krw: number
   monthly_contribution_krw: number
   monthly_contribution_day: number
   investable_assets_krw: number
@@ -474,6 +475,23 @@ export interface PortfolioLargeAllocationReadiness {
   guarantee_boundary: string
 }
 
+export interface PortfolioGoalFunding {
+  status: "setup_needed" | "no_return_needed" | "funding_source_needed" | "return_required" | "outside_model"
+  target_amount_krw: number
+  horizon_years: number
+  horizon_months: number
+  starting_amount_krw: number
+  monthly_contribution_krw: number
+  zero_return_amount_krw: number
+  zero_return_gap_krw: number
+  required_monthly_at_zero_return_krw: number
+  additional_monthly_at_zero_return_krw: number
+  required_annual_return_pct: number | null
+  headline: string
+  action: string
+  method_note: string
+}
+
 export interface PortfolioStressScenario {
   id: string
   name: string
@@ -588,6 +606,7 @@ export interface PortfolioPlanResponse {
   adherence: PortfolioAdherence
   large_allocation_readiness: PortfolioLargeAllocationReadiness
   operating_policy: PortfolioOperatingPolicy
+  goal_funding: PortfolioGoalFunding
   contribution_plan: PortfolioContributionPlan
   stress_test: PortfolioStressTest
   historical_evidence: PortfolioHistoricalEvidence
