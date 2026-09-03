@@ -517,6 +517,9 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     loss_label = {
         "up_to_10": "10% 이내", "up_to_25": "25% 이내", "over_25": "25% 초과",
     }.get(str(profile.get("max_loss_tolerance")), "설문에서 정한 범위")
+    loss_budget = int(round(float(profile.get("max_loss_budget_krw", 0))))
+    if loss_budget > 0:
+        loss_label = f"{loss_label} · 원화 손실예산 {loss_budget:,}원"
     return {
         "title": "내가 믿을 것은 수익률이 아니라 이 운용 규칙이에요",
         "investable_asset_boundary": (
@@ -581,13 +584,27 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     }
 
 
-def build_stress_test(investable_assets_krw: float, target_weights: dict[str, float]) -> dict[str, Any]:
+def build_stress_test(
+    investable_assets_krw: float,
+    target_weights: dict[str, float],
+    *,
+    max_loss_budget_krw: float = 0,
+    declared_loss_tolerance: str | None = None,
+    can_invest: bool = True,
+) -> dict[str, Any]:
     """예측 확률 없이 고정 충격을 적용해 포트폴리오 손실을 원화로 체감하게 한다."""
     if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
         raise ValueError("target_weights 는 주식·채권·금·현금 합이 100이어야 해요.")
     principal = int(round(float(investable_assets_krw)))
+    loss_budget = int(round(float(max_loss_budget_krw)))
     if principal < 0:
         raise ValueError("investable_assets_krw 는 0 이상이어야 해요.")
+    if loss_budget < 0:
+        raise ValueError("max_loss_budget_krw 는 0 이상이어야 해요.")
+    tolerance_ceilings = {"up_to_10": 10.0, "up_to_25": 25.0, "over_25": None}
+    if declared_loss_tolerance not in (None, *tolerance_ceilings):
+        raise ValueError("declared_loss_tolerance 값이 올바르지 않아요.")
+    tolerance_ceiling = tolerance_ceilings.get(declared_loss_tolerance)
 
     definitions = [
         {
@@ -623,6 +640,67 @@ def build_stress_test(investable_assets_krw: float, target_weights: dict[str, fl
             "remaining_amount_krw": principal - loss_amount if loss_amount is not None else None,
         })
     worst = min(scenarios, key=lambda row: row["portfolio_return_pct"])
+    worst_loss_pct = abs(min(float(worst["portfolio_return_pct"]), 0.0))
+    worst_loss_amount = worst["loss_amount_krw"]
+    reference_principal = (
+        int(loss_budget / (worst_loss_pct / 100))
+        if loss_budget > 0 and worst_loss_pct > 0 else None
+    )
+    tolerance_exceeded = tolerance_ceiling is not None and worst_loss_pct > tolerance_ceiling
+    budget_exceeded = (
+        principal > 0 and loss_budget > 0
+        and worst_loss_amount is not None and worst_loss_amount > loss_budget
+    )
+    if not can_invest:
+        guard_status = "blocked"
+        full_amount_within_budget = False
+        full_amount_within_tolerance = False
+        guard_message = "투자 준비 항목을 먼저 해결하기 전에는 투자 가능 자산 전체 투입을 검토하지 않아요."
+    elif tolerance_exceeded:
+        guard_status = "over_limits"
+        full_amount_within_budget = None if principal <= 0 or loss_budget <= 0 else not budget_exceeded
+        full_amount_within_tolerance = False
+        tolerance_message = (
+            f"강한 고정 충격 {worst_loss_pct:.1f}%가 설문에서 정한 {tolerance_ceiling:.0f}% 범위를 넘어요."
+        )
+        if budget_exceeded:
+            shortfall = int(worst_loss_amount or 0) - loss_budget
+            guard_message = (
+                f"{tolerance_message} 원화 평가손실도 예산보다 {shortfall:,}원 커서 전체 금액 투입을 보류해요. "
+                "더 낮은 위험 구성의 가능 여부와 투자 가능 자산 범위 축소를 먼저 검토하세요."
+            )
+        else:
+            guard_message = (
+                f"{tolerance_message} 원금을 줄여도 투자된 포트폴리오의 손실률은 같으므로, "
+                "더 낮은 위험 구성이 없다면 큰 비중 투자 전제를 보류하세요."
+            )
+    elif principal <= 0 or loss_budget <= 0:
+        guard_status = "needs_inputs"
+        full_amount_within_budget = None
+        full_amount_within_tolerance = True if tolerance_ceiling is not None else None
+        if principal <= 0 and loss_budget <= 0:
+            guard_message = "투자 가능 자산과 계획을 깨지 않고 견딜 원화 손실예산을 입력하세요."
+        elif principal <= 0:
+            guard_message = "비상금과 3년 내 사용할 돈을 뺀 투자 가능 자산을 입력하세요."
+        else:
+            guard_message = "가장 강한 고정 충격에서도 계획을 깨지 않고 견딜 원화 손실예산을 입력하세요."
+    elif not budget_exceeded:
+        guard_status = "within_limits"
+        full_amount_within_budget = True
+        full_amount_within_tolerance = True if tolerance_ceiling is not None else None
+        guard_message = (
+            f"고정 충격 평가손실 {worst_loss_amount:,}원이 손실예산 {loss_budget:,}원 안에 있어요. "
+            "실제 최대손실 보장이나 전체 금액 투입 권고는 아니에요."
+        )
+    else:
+        guard_status = "over_limits"
+        full_amount_within_budget = False
+        full_amount_within_tolerance = True if tolerance_ceiling is not None else None
+        shortfall = int(worst_loss_amount or 0) - loss_budget
+        guard_message = (
+            f"고정 충격 평가손실이 손실예산보다 {shortfall:,}원 커요. 전체 금액 투입은 보류하고 "
+            "위험등급 하향 또는 투자 원금 축소를 먼저 검토하세요."
+        )
     if principal:
         decision_prompt = (
             f"가장 강한 고정 충격에서는 약 {worst['loss_amount_krw']:,}원의 평가손실이 생겨요. "
@@ -637,10 +715,26 @@ def build_stress_test(investable_assets_krw: float, target_weights: dict[str, fl
         "investable_assets_krw": principal,
         "scenarios": scenarios,
         "worst_scenario_id": worst["id"],
+        "capital_guard": {
+            "status": guard_status,
+            "loss_budget_krw": loss_budget,
+            "worst_loss_pct": worst_loss_pct,
+            "worst_loss_amount_krw": worst_loss_amount,
+            "declared_tolerance_ceiling_pct": tolerance_ceiling,
+            "full_amount_within_declared_tolerance": full_amount_within_tolerance,
+            "full_amount_within_fixed_shock_budget": full_amount_within_budget,
+            "fixed_shock_reference_principal_krw": reference_principal,
+            "principal_over_reference_krw": (
+                max(principal - reference_principal, 0)
+                if reference_principal is not None else None
+            ),
+            "message": guard_message,
+        },
         "decision_prompt": decision_prompt,
         "method_note": (
             "세 시나리오는 미래 예측·발생확률·최대손실 보장이 아닌 고정 충격 검사예요. "
-            "실제 손실은 더 클 수 있고 배당·세금·수수료·환율은 포함하지 않아요."
+            "실제 손실은 더 클 수 있고 배당·세금·수수료·환율은 포함하지 않아요. "
+            "손실예산으로 역산한 원금도 추천금액이나 안전한도가 아니에요."
         ),
     }
 

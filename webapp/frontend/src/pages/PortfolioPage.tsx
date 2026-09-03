@@ -36,6 +36,7 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   monthly_contribution_krw: 0,
   monthly_contribution_day: 25,
   investable_assets_krw: 0,
+  max_loss_budget_krw: 0,
   confirmed_risk_level: null,
   classification_overrides: {},
 }
@@ -197,6 +198,13 @@ function ProfileForm({
             value={value.investable_assets_krw}
             onChange={(e) => set("investable_assets_krw", Number(e.target.value))} />
           <small className="hint">비상금과 3년 내 사용할 돈을 제외한 금액</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-loss-budget">견딜 수 있는 원화 평가손실</label>
+          <input id="portfolio-loss-budget" type="number" min={0} step={100000}
+            value={value.max_loss_budget_krw}
+            onChange={(e) => set("max_loss_budget_krw", Number(e.target.value))} />
+          <small className="hint">이 손실이 나도 생활자금을 쓰거나 계획을 깨지 않을 금액</small>
         </div>
         <div className="field">
           <label htmlFor="portfolio-contribution-day">매월 적립일</label>
@@ -483,6 +491,30 @@ export function PortfolioPage() {
             <div className="card-title">
               <span>이 비중을 끝까지 지킬 수 있는지 확인</span>
               <span className="hint">예측이 아닌 고정 충격 테스트</span>
+            </div>
+            <div className={`capital-guard ${plan.stress_test.capital_guard.status}`}>
+              <div className="capital-guard-head">
+                <span>원화 손실예산 가드</span>
+                <strong>{({
+                  blocked: "투자 준비 먼저",
+                  needs_inputs: "입력 필요",
+                  within_limits: "두 손실 기준 안",
+                  over_limits: "전체 투입 보류",
+                })[plan.stress_test.capital_guard.status]}</strong>
+              </div>
+              <div className="capital-guard-metrics">
+                <div><span>투자 가능 자산</span><b>{formatWon(plan.stress_test.investable_assets_krw)}</b></div>
+                <div><span>설문 손실률 범위</span><b>{plan.stress_test.capital_guard.declared_tolerance_ceiling_pct === null
+                  ? "25% 초과 · 상한 미정" : `${plan.stress_test.capital_guard.declared_tolerance_ceiling_pct.toFixed(0)}% 이내`}</b></div>
+                <div><span>원화 손실예산</span><b>{formatWon(plan.stress_test.capital_guard.loss_budget_krw)}</b></div>
+                <div><span>강한 고정 충격</span><b>{formatWon(plan.stress_test.capital_guard.worst_loss_amount_krw ?? undefined)}</b></div>
+                {plan.stress_test.capital_guard.full_amount_within_fixed_shock_budget === false &&
+                  plan.stress_test.capital_guard.fixed_shock_reference_principal_krw !== null && (
+                    <div><span>고정 충격 단순 역산 원금</span>
+                      <b>{formatWon(plan.stress_test.capital_guard.fixed_shock_reference_principal_krw)}</b></div>
+                  )}
+              </div>
+              <p>{plan.stress_test.capital_guard.message}</p>
             </div>
             <div className="stress-grid">
               {plan.stress_test.scenarios.map((scenario) => (

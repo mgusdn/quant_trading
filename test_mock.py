@@ -334,6 +334,7 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_krw": 300_000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10_000_000,
+        "max_loss_budget_krw": 2_000_000,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -485,6 +486,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert "보장하지 않" in policy["guarantee_boundary"]
     assert "총자산 전부가 아니라" in policy["investable_asset_boundary"]
     assert len(policy["rules"]) == 6
+    assert "2,000,000원" in policy["loss_contract"]["declared_tolerance"]
 
     adherence = portfolio.summarize_adherence([
         {"reviewed_at": "2026-01-01", "rules_followed": True},
@@ -500,7 +502,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
 
 def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
     target = {"equity": 60.0, "bond": 25.0, "gold": 10.0, "cash": 5.0}
-    result = portfolio.build_stress_test(10_000_000, target)
+    result = portfolio.build_stress_test(
+        10_000_000, target, max_loss_budget_krw=2_000_000,
+    )
     scenarios = {row["id"]: row for row in result["scenarios"]}
 
     assert len(scenarios) == 3
@@ -513,16 +517,58 @@ def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
     assert scenarios["diversification_failure"]["remaining_amount_krw"] == 7_425_000
     assert result["worst_scenario_id"] == "diversification_failure"
     assert "발생확률" in result["method_note"] and "실제 손실은 더 클 수" in result["method_note"]
+    guard = result["capital_guard"]
+    assert guard["status"] == "over_limits"
+    assert guard["full_amount_within_fixed_shock_budget"] is False
+    assert guard["fixed_shock_reference_principal_krw"] == 7_766_990
+    assert guard["principal_over_reference_krw"] == 2_233_010
+    assert "575,000원" in guard["message"]
+
+    within = portfolio.build_stress_test(
+        10_000_000, target, max_loss_budget_krw=3_000_000,
+    )
+    assert within["capital_guard"]["status"] == "within_limits"
+    assert within["capital_guard"]["full_amount_within_fixed_shock_budget"] is True
+    assert "투입 권고는 아니" in within["capital_guard"]["message"]
 
     no_amount = portfolio.build_stress_test(0, target)
     assert all(row["loss_amount_krw"] is None for row in no_amount["scenarios"])
     assert "입력하면" in no_amount["decision_prompt"]
+    assert no_amount["capital_guard"]["status"] == "needs_inputs"
+
+    blocked = portfolio.build_stress_test(
+        10_000_000, target, max_loss_budget_krw=3_000_000, can_invest=False,
+    )
+    assert blocked["capital_guard"]["status"] == "blocked"
+    assert blocked["capital_guard"]["full_amount_within_fixed_shock_budget"] is False
 
     try:
         portfolio.build_stress_test(-1, target)
         raise AssertionError("음수 투자 가능 자산은 거부해야 해요")
     except ValueError as error:
         assert "0 이상" in str(error)
+
+    try:
+        portfolio.build_stress_test(1, target, max_loss_budget_krw=-1)
+        raise AssertionError("음수 원화 손실예산은 거부해야 해요")
+    except ValueError as error:
+        assert "0 이상" in str(error)
+
+    low_tolerance = portfolio.build_stress_test(
+        10_000_000, portfolio.BASE_ALLOCATIONS["defensive"],
+        max_loss_budget_krw=5_000_000, declared_loss_tolerance="up_to_10",
+    )
+    low_guard = low_tolerance["capital_guard"]
+    assert low_guard["status"] == "over_limits"
+    assert low_guard["full_amount_within_declared_tolerance"] is False
+    assert low_guard["full_amount_within_fixed_shock_budget"] is True
+    assert "원금을 줄여도" in low_guard["message"]
+
+    try:
+        portfolio.build_stress_test(1, target, declared_loss_tolerance="unknown")
+        raise AssertionError("알 수 없는 설문 손실범위는 거부해야 해요")
+    except ValueError as error:
+        assert "올바르지" in str(error)
 
     for risk in portfolio.RISK_LEVELS:
         for regime in portfolio.REGIME_TILTS:

@@ -707,6 +707,7 @@ class PortfolioProfileRequest(BaseModel):
     monthly_contribution_krw: float = Field(default=0, ge=0)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     investable_assets_krw: float = Field(default=0, ge=0)
+    max_loss_budget_krw: float = Field(default=0, ge=0)
     confirmed_risk_level: RiskLevel | None = None
     classification_overrides: dict[str, AssetClass] = Field(default_factory=dict)
 
@@ -844,6 +845,14 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             current_values_krw=account_values,
             can_invest=assessment["status"] == "ready",
         )
+        stress_test = portfolio.build_stress_test(
+            saved.get("investable_assets_krw", 0), allocation["final"],
+            max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
+            declared_loss_tolerance=saved.get("max_loss_tolerance"),
+            can_invest=assessment["status"] == "ready",
+        )
+        if stress_test["capital_guard"]["status"] == "over_limits":
+            warnings.append(stress_test["capital_guard"]["message"])
         return {
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
@@ -855,9 +864,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 saved, assessment["confirmed_risk_level"],
             ),
             "contribution_plan": contribution_plan,
-            "stress_test": portfolio.build_stress_test(
-                saved.get("investable_assets_krw", 0), allocation["final"],
-            ),
+            "stress_test": stress_test,
             "instruments": portfolio.instrument_examples() if assessment["status"] == "ready" else [],
             "account": account_analysis,
             "warnings": warnings,

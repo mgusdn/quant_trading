@@ -300,6 +300,7 @@ export interface PortfolioProfile {
   monthly_contribution_krw: number
   monthly_contribution_day: number
   investable_assets_krw: number
+  max_loss_budget_krw: number
   confirmed_risk_level: RiskLevel | null
   classification_overrides: Record<string, AssetClass>
   last_reviewed_at?: string
@@ -458,6 +459,18 @@ export interface PortfolioStressTest {
   investable_assets_krw: number
   scenarios: PortfolioStressScenario[]
   worst_scenario_id: string
+  capital_guard: {
+    status: "blocked" | "needs_inputs" | "within_limits" | "over_limits"
+    loss_budget_krw: number
+    worst_loss_pct: number
+    worst_loss_amount_krw: number | null
+    declared_tolerance_ceiling_pct: number | null
+    full_amount_within_declared_tolerance: boolean | null
+    full_amount_within_fixed_shock_budget: boolean | null
+    fixed_shock_reference_principal_krw: number | null
+    principal_over_reference_krw: number | null
+    message: string
+  }
   decision_prompt: string
   method_note: string
 }

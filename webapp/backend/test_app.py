@@ -907,6 +907,7 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_krw": 300000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10000000,
+        "max_loss_budget_krw": 2000000,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -965,6 +966,11 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_assets)
     assert rejected.status_code == 422
+
+    invalid_loss_budget = _portfolio_profile(max_loss_budget_krw=-1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_loss_budget)
+    assert rejected.status_code == 422
     print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·음수 금액 거부 OK")
 
 
@@ -994,9 +1000,31 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert stress["diversification_failure"]["loss_amount_krw"] == 2685000
     assert body["stress_test"]["worst_scenario_id"] == "diversification_failure"
     assert "최대손실 보장" in body["stress_test"]["method_note"]
+    assert body["stress_test"]["capital_guard"]["status"] == "over_limits"
+    assert body["stress_test"]["capital_guard"]["fixed_shock_reference_principal_krw"] == 7448789
+    assert any("전체 금액 투입은 보류" in warning for warning in body["warnings"])
     assert len(body["instruments"]) == 7
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 계좌 없이 목표비중/상품 예시 + 주문 호출 없음 OK")
+
+
+def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
+    profile = _portfolio_profile()
+    profile.pop("max_loss_budget_krw")
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime):
+        response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert response.status_code == 200, response.text
+    guard = response.json()["stress_test"]["capital_guard"]
+    assert guard["status"] == "needs_inputs"
+    assert guard["loss_budget_krw"] == 0
+    print("✅ /api/portfolio-plan: 기존 프로필의 원화 손실예산 누락 호환 OK")
 
 
 def test_portfolio_plan_connected_account_classifies_and_suggests():
@@ -1062,6 +1090,7 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
     assert body["instruments"] == []
     assert body["account"]["actionable"] is False
     assert body["account"]["suggestions"] == []
+    assert body["stress_test"]["capital_guard"]["status"] == "blocked"
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 투자 준비 단계에서는 ETF·금액 제안 모두 차단 OK")
 
@@ -1159,6 +1188,7 @@ if __name__ == "__main__":
     test_portfolio_store_round_trip_and_review_date()
     test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level()
     test_portfolio_plan_without_account_returns_target_and_no_orders()
+    test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_connected_account_classifies_and_suggests()
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
     test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
