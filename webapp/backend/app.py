@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 import account_history_store  # noqa: E402
+import brief  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, account, backtest, cache, market, notify_telegram, order, rebalance, tax  # noqa: E402
 from toss.client import TossApiError  # noqa: E402
@@ -41,6 +42,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# cache.DEFAULT_CACHE_DIR 은 상대경로라 실행 위치에 따라 깨진다 — 항상 절대경로로 넘긴다.
+CACHE_DIR = PROJECT_ROOT / "data" / "cache"
 
 _client: TossClient | None = None
 
@@ -171,6 +175,30 @@ def api_holdings(symbol: Optional[str] = None) -> dict[str, Any]:
         return account.get_holdings(get_client(), symbol=symbol)
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
+
+
+@app.get("/api/brief")
+def api_brief() -> dict[str, Any]:
+    """오늘 브리핑 — 보유∪관심 종목을 한 번에 계산해서 돌려준다.
+
+    캔들은 캐시된 것만 읽으므로 이 엔드포인트는 시세 네트워크 호출을 하지 않는다
+    (계좌 조회만 예외). 계좌가 실패해도 관심 종목만으로 화면은 떠야 하므로
+    에러를 응답에 담아 보내고 200 을 유지한다.
+    """
+    account_error: str | None = None
+    holdings_items: list[dict[str, Any]] = []
+    try:
+        holdings_items = account.get_holdings(get_client()).get("items", [])
+    except Exception as e:  # noqa: BLE001
+        account_error = str(e)
+
+    rows, missing = brief.build_rows(holdings_items, watchlist_store.load(), CACHE_DIR)
+    return {
+        "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
+        "rows": rows,
+        "missing_symbols": missing,
+        "account_error": account_error,
+    }
 
 
 @app.get("/api/buying-power")

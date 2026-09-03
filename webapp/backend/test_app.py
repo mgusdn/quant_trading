@@ -815,6 +815,55 @@ def test_brief_build_rows_survives_bad_profit_loss_rate():
     print("✅ brief.build_rows: 손익률이 빈 값이어도 None 처리 OK")
 
 
+def test_brief_endpoint_returns_rows_without_network():
+    """계좌는 목으로, 캔들은 임시 캐시로 — 실네트워크 없이 브리핑이 완성된다."""
+    import brief
+    with tempfile.TemporaryDirectory() as td:
+        cache.save_candles("005930", "1d", _bars(300), cache_dir=td)
+
+        appmod._client = _fake_toss_client()
+        # watchlist_store.load 는 기본인자로 DEFAULT_PATH 를 def 시점에 바인딩한다 —
+        # 모듈 속성만 패치하면 안 먹으므로 함수 자체를 목한다
+        # (기존 test_watchlist_crud_endpoints 와 같은 방식).
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
+             mock.patch.object(appmod.watchlist_store, "load",
+                               return_value=[{"symbol": "005930", "name": "삼성전자"}]), \
+             mock.patch.object(appmod.account, "get_holdings", return_value={"items": []}):
+            client = TestClient(appmod.app)
+            r = client.get("/api/brief")
+        appmod._client = None
+
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["missing_symbols"] == [], body
+        assert [row["symbol"] for row in body["rows"]] == ["005930"], body
+        assert body["rows"][0]["error"] is None, body
+        assert body["account_error"] is None, body
+    print("✅ /api/brief: 네트워크 없이 캐시+관심목록으로 행 생성 OK")
+
+
+def test_brief_endpoint_survives_account_failure():
+    """계좌 조회가 실패해도 관심 종목만으로 브리핑은 떠야 한다."""
+    with tempfile.TemporaryDirectory() as td:
+        cache.save_candles("AAPL", "1d", _bars(300), cache_dir=td)
+
+        appmod._client = _fake_toss_client()
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
+             mock.patch.object(appmod.watchlist_store, "load",
+                               return_value=[{"symbol": "AAPL", "name": "애플"}]), \
+             mock.patch.object(appmod.account, "get_holdings",
+                               side_effect=RuntimeError("계좌 조회 실패")):
+            client = TestClient(appmod.app)
+            r = client.get("/api/brief")
+        appmod._client = None
+
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert [row["symbol"] for row in body["rows"]] == ["AAPL"], body
+        assert "계좌 조회 실패" in body["account_error"], body
+    print("✅ /api/brief: 계좌 조회 실패해도 관심 종목으로 표시 OK")
+
+
 if __name__ == "__main__":
     test_health()
     test_telegram_status_reflects_env_configuration()
@@ -859,4 +908,6 @@ if __name__ == "__main__":
     test_brief_analyze_symbol_reports_insufficient_candles()
     test_brief_build_rows_merges_and_sorts()
     test_brief_build_rows_survives_bad_profit_loss_rate()
+    test_brief_endpoint_returns_rows_without_network()
+    test_brief_endpoint_survives_account_failure()
     print("\n모든 웹 백엔드 테스트 통과 🎉")
