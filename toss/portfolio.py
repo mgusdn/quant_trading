@@ -35,6 +35,7 @@ PATH_RESAMPLE_COUNT = 300
 PATH_RESAMPLE_BLOCK_MONTHS = 12
 PATH_RESAMPLE_SEED = 20260904
 PATH_RESAMPLE_MDD_PERCENTILE = 90
+PATH_DOMINANCE_BLOCK_PCT = 50.0
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 1
 
 RISK_LABELS = {
@@ -907,27 +908,47 @@ def build_large_allocation_readiness(
 
     overlay_history = historical_evidence.get("market_overlay_history", {})
     overlay_guard = overlay_history.get("policy_guard", {})
+    overlay_relative_guard = overlay_history.get("relative_policy_guard", {})
     overlay_status = overlay_history.get("status")
     overlay_guard_status = overlay_guard.get("status")
+    overlay_relative_status = overlay_relative_guard.get("status")
     overlay_ready = (
         overlay_status == "evaluated"
         and overlay_guard_status == "within_observed_history"
+        and overlay_relative_status == "tradeoff_or_better"
     )
-    overlay_blocked = overlay_guard_status == "over_observed_limits"
+    overlay_blocked = (
+        overlay_guard_status == "over_observed_limits"
+        or overlay_relative_status == "dominated_by_strategic"
+    )
     overlay_detail = str(
-        overlay_guard.get("message")
+        (
+            overlay_relative_guard.get("message")
+            if overlay_relative_status == "dominated_by_strategic"
+            else overlay_guard.get("message")
+        )
         or "시장 조정 규칙을 과거 다자산 총수익 경로에서 순서대로 재생해야 해요."
     )
     path_uncertainty = historical_evidence.get("path_uncertainty", {})
     path_guard = path_uncertainty.get("policy_guard", {})
+    path_relative_guard = path_uncertainty.get("relative_policy_guard", {})
     path_guard_status = path_guard.get("status")
+    path_relative_status = path_relative_guard.get("status")
     path_ready = (
         path_uncertainty.get("status") == "evaluated"
         and path_guard_status == "within_resampled_range"
+        and path_relative_status == "not_dominated_across_resamples"
     )
-    path_blocked = path_guard_status == "over_resampled_limits"
+    path_blocked = (
+        path_guard_status == "over_resampled_limits"
+        or path_relative_status == "dominated_across_resamples"
+    )
     path_detail = str(
-        path_guard.get("message")
+        (
+            path_relative_guard.get("message")
+            if path_relative_status == "dominated_across_resamples"
+            else path_guard.get("message")
+        )
         or "12개월 블록 재표본 경로에서 손실 기준을 확인해야 해요."
     )
 
@@ -1521,6 +1542,13 @@ def missing_total_return_evidence() -> dict[str, Any]:
                 "observed_loss_amount_krw": None,
                 "message": "과거 다자산 총수익 자료가 있어야 시장 조정 규칙을 순서대로 재생할 수 있어요.",
             },
+            "relative_policy_guard": {
+                "status": "unavailable",
+                "dominated_by_strategic": None,
+                "cost_stressed_cagr_difference_pct": None,
+                "cost_stressed_max_drawdown_difference_pct": None,
+                "message": "비용 후 기본비중과 시장 조정 경로를 함께 계산해야 상대 열위를 확인할 수 있어요.",
+            },
             "methodology_note": (
                 "과거 순서대로 직전 두 달과 10개월선을 계산하고 다음 분기 점검부터 적용하는 "
                 "동적 정책 재생이며 미래 수익이나 안정성을 보장하지 않아요."
@@ -1538,6 +1566,11 @@ def missing_total_return_evidence() -> dict[str, Any]:
                 "status": "unavailable",
                 "p90_observed_loss_amount_krw": None,
                 "message": "충분한 하락·분산 실패 구간이 있는 총수익 자료가 필요해요.",
+            },
+            "relative_policy_guard": {
+                "status": "unavailable",
+                "dominance_limit_pct": PATH_DOMINANCE_BLOCK_PCT,
+                "message": "재표본 경로에서 기본비중과 시장 조정의 비용 후 수익·낙폭을 함께 비교해야 해요.",
             },
             "methodology_note": (
                 "12개월 블록을 복원 추출해 경로 순서 민감도를 보는 합성 진단이며 "
@@ -2444,6 +2477,31 @@ def _evaluate_total_return_market_overlay(
             "미래에도 같은 결과가 난다는 뜻은 아니에요."
         )
 
+    cost_cagr_difference = cost_overlay["cagr_pct"] - cost_baseline["cagr_pct"]
+    cost_drawdown_difference = (
+        cost_overlay["max_drawdown_pct"] - cost_baseline["max_drawdown_pct"]
+    )
+    dominated_by_strategic = (
+        cost_cagr_difference < -1e-9 and cost_drawdown_difference > 1e-9
+    )
+    if evidence_status != "analyzed":
+        relative_guard_status = "insufficient_evidence"
+        relative_guard_message = "충분한 총수익 자료가 있어야 기본비중과 시장 조정의 비용 후 상대 성과를 비교해요."
+    elif dominated_by_strategic:
+        relative_guard_status = "dominated_by_strategic"
+        relative_guard_message = (
+            f"비용 후 시장 조정 CAGR가 기본비중보다 {abs(cost_cagr_difference):.2f}%p 낮고 "
+            f"최대낙폭은 {cost_drawdown_difference:.2f}%p 더 컸어요. 수익과 낙폭이 동시에 열위라 "
+            "이 정책을 포함한 큰 비중 투입을 보류해요."
+        )
+    else:
+        relative_guard_status = "tradeoff_or_better"
+        relative_guard_message = (
+            f"비용 후 기본비중 대비 CAGR 변화 {cost_cagr_difference:+.2f}%p, 최대낙폭 변화 "
+            f"{cost_drawdown_difference:+.2f}%p로 두 지표가 동시에 열위는 아니었어요. "
+            "상대 우월성이나 미래 재현을 입증한 것은 아니에요."
+        )
+
     regime_months = {
         regime: sum(1 for value in regimes[11:] if value == regime)
         for regime in ("risk_on", "neutral", "risk_off")
@@ -2499,6 +2557,15 @@ def _evaluate_total_return_market_overlay(
             "observed_loss_amount_krw": observed_loss_amount,
             "message": guard_message,
         },
+        "relative_policy_guard": {
+            "status": relative_guard_status,
+            "dominated_by_strategic": dominated_by_strategic,
+            "cost_stressed_cagr_difference_pct": round(cost_cagr_difference, 4),
+            "cost_stressed_max_drawdown_difference_pct": round(
+                cost_drawdown_difference, 4,
+            ),
+            "message": relative_guard_message,
+        },
         "methodology_note": (
             "주식 총수익지수를 직전 두 완료 월의 각 10개월 평균과 비교해 다음 달 신호를 만들고, "
             "실제 비중 변경은 직전 월이 분기 말이면서 목표에서 5%p 이상 벗어났을 때만 적용했어요. "
@@ -2528,6 +2595,7 @@ def _analyze_resampled_path_uncertainty(
         result = missing_total_return_evidence()["path_uncertainty"]
         result["horizon_months"] = len(parsed_rows)
         result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 경로 순서 민감도를 계산할 수 있어요."
+        result["relative_policy_guard"]["message"] = "위험등급의 기본비중이 있어야 시장 조정의 상대 열위를 계산할 수 있어요."
         return result
     if evidence_status != "analyzed" or stress_coverage_status != "sufficient":
         result = missing_total_return_evidence()["path_uncertainty"]
@@ -2539,6 +2607,10 @@ def _analyze_resampled_path_uncertainty(
                 "확인돼야 합성 경로 순서 진단을 큰 비중 근거로 사용해요."
             ),
         })
+        result["relative_policy_guard"].update({
+            "status": "insufficient_evidence",
+            "message": "충분한 하락 구간이 있는 자료가 있어야 재표본 상대 열위를 큰 비중 근거로 사용해요.",
+        })
         return result
 
     rng = random.Random(PATH_RESAMPLE_SEED)
@@ -2547,6 +2619,7 @@ def _analyze_resampled_path_uncertainty(
     dynamic_cagrs: list[float] = []
     strategic_cagrs: list[float] = []
     dynamic_drawdowns: list[float] = []
+    strategic_drawdowns: list[float] = []
     dynamic_worst_12m: list[float] = []
     combined_limit_breaches = 0
 
@@ -2581,6 +2654,7 @@ def _analyze_resampled_path_uncertainty(
         dynamic_cagrs.append(dynamic["cagr_pct"])
         strategic_cagrs.append(strategic["cagr_pct"])
         dynamic_drawdowns.append(dynamic["max_drawdown_pct"])
+        strategic_drawdowns.append(strategic["max_drawdown_pct"])
         dynamic_worst_12m.append(dynamic["worst_12m_pct"])
         loss_amount = investable_assets_krw * dynamic["max_drawdown_pct"] / 100
         budget_exceeded = max_loss_budget_krw > 0 and loss_amount > max_loss_budget_krw
@@ -2632,6 +2706,31 @@ def _analyze_resampled_path_uncertainty(
         1 for dynamic, strategic in zip(dynamic_cagrs, strategic_cagrs)
         if dynamic < strategic
     )
+    worse_drawdown_paths = sum(
+        1 for dynamic, strategic in zip(dynamic_drawdowns, strategic_drawdowns)
+        if dynamic > strategic
+    )
+    dominated_paths = sum(
+        1
+        for dynamic_cagr, strategic_cagr, dynamic_drawdown, strategic_drawdown
+        in zip(dynamic_cagrs, strategic_cagrs, dynamic_drawdowns, strategic_drawdowns)
+        if dynamic_cagr < strategic_cagr and dynamic_drawdown > strategic_drawdown
+    )
+    dominated_paths_pct = dominated_paths / PATH_RESAMPLE_COUNT * 100
+    if dominated_paths_pct + 1e-9 >= PATH_DOMINANCE_BLOCK_PCT:
+        relative_guard_status = "dominated_across_resamples"
+        relative_guard_message = (
+            f"비용 후 시장 조정이 재표본 경로의 {dominated_paths_pct:.1f}%에서 기본비중보다 "
+            "CAGR가 낮고 최대낙폭도 컸어요. 절반 이상 동시 열위라 이 정책을 포함한 큰 비중 "
+            "투입을 보류해요."
+        )
+    else:
+        relative_guard_status = "not_dominated_across_resamples"
+        relative_guard_message = (
+            f"비용 후 수익·최대낙폭이 동시에 기본비중보다 열위인 재표본 경로는 "
+            f"{dominated_paths}/{PATH_RESAMPLE_COUNT}개({dominated_paths_pct:.1f}%)였어요. "
+            "절반 미만이라는 제품 문턱일 뿐 상대 우월성이나 미래 재현을 입증하지 않아요."
+        )
     return {
         "status": "evaluated",
         "path_count": PATH_RESAMPLE_COUNT,
@@ -2667,18 +2766,38 @@ def _analyze_resampled_path_uncertainty(
             "dynamic_underperformed_strategic_paths_pct": round(
                 underperformed_paths / PATH_RESAMPLE_COUNT * 100, 4,
             ),
+            "dynamic_worse_drawdown_paths": worse_drawdown_paths,
+            "dynamic_worse_drawdown_paths_pct": round(
+                worse_drawdown_paths / PATH_RESAMPLE_COUNT * 100, 4,
+            ),
+            "dynamic_dominated_paths": dominated_paths,
+            "dynamic_dominated_paths_pct": round(dominated_paths_pct, 4),
+            "median_cagr_difference_pct": round(
+                _percentile(dynamic_cagrs, 50) - _percentile(strategic_cagrs, 50), 4,
+            ),
+            "p90_max_drawdown_difference_pct": round(
+                _percentile(dynamic_drawdowns, 90)
+                - _percentile(strategic_drawdowns, 90), 4,
+            ),
         },
         "policy_guard": {
             "status": guard_status,
             "p90_observed_loss_amount_krw": p90_loss_amount,
             "message": guard_message,
         },
+        "relative_policy_guard": {
+            "status": relative_guard_status,
+            "dominance_limit_pct": PATH_DOMINANCE_BLOCK_PCT,
+            "message": relative_guard_message,
+        },
         "methodology_note": (
             f"원본의 주식·채권·금·현금 동시 월수익률을 {block_months}개월 블록으로 묶어 복원 추출한 "
             f"고정 난수시드 {PATH_RESAMPLE_SEED}의 {PATH_RESAMPLE_COUNT}개 합성 경로예요. 블록 안의 순서와 "
             "자산군 간 동시 움직임은 보존하지만 블록 경계는 실제 역사와 다를 수 있어요. "
             f"MDD {PATH_RESAMPLE_MDD_PERCENTILE}백분위는 평가용 제품 문턱이지 미래 손실 상한·발생확률·"
-            "수익 보장이 아니며, 이 결과로 블록 길이·비중·시장 조정 폭을 최적화하지 않아요."
+            f"수익 보장이 아니며, 비용 후 CAGR와 최대낙폭이 동시에 기본비중보다 나쁜 경로가 "
+            f"{PATH_DOMINANCE_BLOCK_PCT:.0f}% 이상인지도 별도 제품 문턱으로 봐요. 이 결과로 블록 "
+            "길이·비중·시장 조정 폭을 최적화하지 않아요."
         ),
     }
 

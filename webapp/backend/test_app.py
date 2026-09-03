@@ -1107,6 +1107,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert overlay["cost_stressed"]["strategic"]["cagr_pct"] < overlay["strategic"]["cagr_pct"]
     assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
     assert overlay["policy_guard"]["status"] == "within_observed_history"
+    assert overlay["relative_policy_guard"]["status"] == "tradeoff_or_better"
     coverage = evidence_body["stress_coverage"]
     assert coverage["status"] == "sufficient"
     assert coverage["meets_large_allocation_standard"] is True
@@ -1115,6 +1116,8 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert uncertainty["status"] == "evaluated"
     assert uncertainty["path_count"] == 300 and uncertainty["block_months"] == 12
     assert uncertainty["policy_guard"]["status"] == "within_resampled_range"
+    assert uncertainty["relative_policy_guard"]["status"] == "not_dominated_across_resamples"
+    assert uncertainty["comparison"]["dynamic_dominated_paths"] <= 300
     assert uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["p90"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["worst"]
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",

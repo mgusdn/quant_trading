@@ -802,6 +802,13 @@ export interface PortfolioHistoricalEvidence {
       observed_loss_amount_krw: number | null
       message: string
     }
+    relative_policy_guard: {
+      status: "unavailable" | "insufficient_evidence" | "tradeoff_or_better" | "dominated_by_strategic"
+      dominated_by_strategic: boolean | null
+      cost_stressed_cagr_difference_pct: number | null
+      cost_stressed_max_drawdown_difference_pct: number | null
+      message: string
+    }
     methodology_note: string
   }
   path_uncertainty: {
@@ -822,10 +829,21 @@ export interface PortfolioHistoricalEvidence {
     comparison: {
       dynamic_underperformed_strategic_paths: number
       dynamic_underperformed_strategic_paths_pct: number
+      dynamic_worse_drawdown_paths: number
+      dynamic_worse_drawdown_paths_pct: number
+      dynamic_dominated_paths: number
+      dynamic_dominated_paths_pct: number
+      median_cagr_difference_pct: number
+      p90_max_drawdown_difference_pct: number
     } | null
     policy_guard: {
       status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_resampled_range" | "over_resampled_limits"
       p90_observed_loss_amount_krw: number | null
+      message: string
+    }
+    relative_policy_guard: {
+      status: "unavailable" | "insufficient_evidence" | "not_dominated_across_resamples" | "dominated_across_resamples"
+      dominance_limit_pct: number
       message: string
     }
     methodology_note: string

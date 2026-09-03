@@ -1143,6 +1143,12 @@ export function PortfolioPage() {
                           <b>비용 차감 동적 경로 관측 평가손실 {formatWon(plan.historical_evidence.market_overlay_history.policy_guard.observed_loss_amount_krw)}</b>
                         )}
                       </div>
+                      <div className={`historical-guard ${plan.historical_evidence.market_overlay_history.relative_policy_guard.status}`}>
+                        <strong>{plan.historical_evidence.market_overlay_history.relative_policy_guard.status === "tradeoff_or_better"
+                          ? "기본비중에 동시 열위 아님" : plan.historical_evidence.market_overlay_history.relative_policy_guard.status === "dominated_by_strategic"
+                            ? "수익·낙폭 동시 열위" : "상대 성과 근거 필요"}</strong>
+                        <span>{plan.historical_evidence.market_overlay_history.relative_policy_guard.message}</span>
+                      </div>
                       <div className="hint allocation-comparison-note">
                         {plan.historical_evidence.market_overlay_history.methodology_note}
                       </div>
@@ -1165,6 +1171,7 @@ export function PortfolioPage() {
                         <div><span>CAGR 음수 경로</span><strong>{plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.negative_cagr_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
                         <div><span>손실기준 초과 경로</span><strong>{plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.combined_limit_breach_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
                         <div><span>기본비중 대비 동적 열위</span><strong>{plan.historical_evidence.path_uncertainty.comparison.dynamic_underperformed_strategic_paths_pct.toFixed(1)}%</strong></div>
+                        <div><span>수익·MDD 동시 열위</span><strong>{plan.historical_evidence.path_uncertainty.comparison.dynamic_dominated_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
                       </div>
                       <div className={`historical-guard ${plan.historical_evidence.path_uncertainty.policy_guard.status}`}>
                         <strong>{plan.historical_evidence.path_uncertainty.policy_guard.status === "within_resampled_range"
@@ -1174,6 +1181,12 @@ export function PortfolioPage() {
                         {plan.historical_evidence.path_uncertainty.policy_guard.p90_observed_loss_amount_krw !== null && (
                           <b>90백분위 평가손실 {formatWon(plan.historical_evidence.path_uncertainty.policy_guard.p90_observed_loss_amount_krw)}</b>
                         )}
+                      </div>
+                      <div className={`historical-guard ${plan.historical_evidence.path_uncertainty.relative_policy_guard.status}`}>
+                        <strong>{plan.historical_evidence.path_uncertainty.relative_policy_guard.status === "not_dominated_across_resamples"
+                          ? "재표본 동시 열위 절반 미만" : plan.historical_evidence.path_uncertainty.relative_policy_guard.status === "dominated_across_resamples"
+                            ? "재표본 동시 열위 절반 이상" : "상대 성과 근거 필요"}</strong>
+                        <span>{plan.historical_evidence.path_uncertainty.relative_policy_guard.message}</span>
                       </div>
                       <div className="hint allocation-comparison-note">
                         {plan.historical_evidence.path_uncertainty.methodology_note}

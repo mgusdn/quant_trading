@@ -929,6 +929,8 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert overlay["strategic"]["max_drawdown_pct"] == result["metrics"]["max_drawdown_pct"]
     assert overlay["dynamic_overlay"]["rebalance_events"] >= 1
     assert overlay["policy_guard"]["status"] == "within_observed_history"
+    assert overlay["relative_policy_guard"]["status"] == "tradeoff_or_better"
+    assert overlay["relative_policy_guard"]["dominated_by_strategic"] is False
     assert overlay["cost_assumptions"] == {
         "additional_annual_cost_pct": 1.0,
         "rebalance_cost_bps": 25.0,
@@ -946,11 +948,37 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert uncertainty["dynamic_cost_stressed"]["cagr_pct"]["p10"] <= uncertainty["dynamic_cost_stressed"]["cagr_pct"]["median"] <= uncertainty["dynamic_cost_stressed"]["cagr_pct"]["p90"]
     assert uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["median"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["p90"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["worst"]
     assert uncertainty["policy_guard"]["status"] == "within_resampled_range"
+    assert uncertainty["relative_policy_guard"]["status"] == "not_dominated_across_resamples"
+    assert uncertainty["comparison"]["dynamic_dominated_paths"] <= uncertainty["comparison"]["dynamic_underperformed_strategic_paths"]
     assert analyze(rows)["path_uncertainty"] == uncertainty
 
     low_budget_uncertainty = analyze(rows, loss_budget=1_000_000)["path_uncertainty"]
     assert low_budget_uncertainty["policy_guard"]["status"] == "over_resampled_limits"
     assert low_budget_uncertainty["dynamic_cost_stressed"]["combined_limit_breach_paths"] > 0
+
+    dominated_rows = []
+    year, month = 2016, 9
+    whipsaw_pattern = [12.0] * 7 + [-12.0] * 7
+    for index in range(120):
+        dominated_rows.append({
+            "month": f"{year:04d}-{month:02d}",
+            "equity": whipsaw_pattern[index % len(whipsaw_pattern)],
+            "bond": -5.0 if index == 54 else 0.1,
+            "gold": 0.1,
+            "cash": 0.1,
+        })
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    dominated = portfolio.analyze_total_return_history(
+        dominated_rows, strategic, source_name="합성 후행 휩쏘 경로",
+        includes_distributions=True, return_currency="KRW", strategic_weights=strategic,
+        investable_assets_krw=10_000_000, max_loss_budget_krw=10_000_000,
+        declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+    )
+    assert dominated["market_overlay_history"]["policy_guard"]["status"] == "within_observed_history"
+    assert dominated["market_overlay_history"]["relative_policy_guard"]["status"] == "dominated_by_strategic"
+    assert dominated["path_uncertainty"]["policy_guard"]["status"] == "within_resampled_range"
+    assert dominated["path_uncertainty"]["comparison"]["dynamic_dominated_paths_pct"] >= portfolio.PATH_DOMINANCE_BLOCK_PCT
+    assert dominated["path_uncertainty"]["relative_policy_guard"]["status"] == "dominated_across_resamples"
 
     no_cost = analyze(rows, annual_cost=0, rebalance_cost=0)["market_overlay_history"]
     assert no_cost["cost_stressed"]["strategic"] == no_cost["strategic"]
@@ -1590,6 +1618,21 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         for row in overlay_gate["criteria"]
     )
 
+    overlay_dominated_history = json.loads(json.dumps(history))
+    overlay_dominated_history["market_overlay_history"]["relative_policy_guard"].update({
+        "status": "dominated_by_strategic",
+        "dominated_by_strategic": True,
+        "message": "비용 후 수익과 낙폭이 기본비중보다 동시에 열위예요.",
+    })
+    overlay_dominated_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, overlay_dominated_history, four_reviews,
+    )
+    assert overlay_dominated_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "market_overlay_history" and row["status"] == "blocked"
+        for row in overlay_dominated_gate["criteria"]
+    )
+
     path_conflict_history = json.loads(json.dumps(history))
     path_conflict_history["path_uncertainty"]["policy_guard"].update({
         "status": "over_resampled_limits",
@@ -1602,6 +1645,20 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "path_uncertainty" and row["status"] == "blocked"
         for row in path_gate["criteria"]
+    )
+
+    path_dominated_history = json.loads(json.dumps(history))
+    path_dominated_history["path_uncertainty"]["relative_policy_guard"].update({
+        "status": "dominated_across_resamples",
+        "message": "재표본 경로 절반 이상에서 수익과 낙폭이 동시에 열위예요.",
+    })
+    path_dominated_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, path_dominated_history, four_reviews,
+    )
+    assert path_dominated_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "path_uncertainty" and row["status"] == "blocked"
+        for row in path_dominated_gate["criteria"]
     )
 
     missed_goal_history = portfolio.analyze_total_return_history(
