@@ -1550,6 +1550,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
                 "dynamic_ending_value_reduction_pct": None,
             },
             "regime_months": {"risk_on": 0, "neutral": 0, "risk_off": 0},
+            "quarterly_decisions": [],
             "policy_guard": {
                 "status": "unavailable",
                 "observed_loss_amount_krw": None,
@@ -2479,19 +2480,31 @@ def _evaluate_total_return_market_overlay(
         signal_basis = "equity_total_return_fallback"
 
     regimes: list[str] = []
+    signal_evidence_by_index: list[list[dict[str, Any]]] = []
     for index in range(len(parsed_rows)):
         if index < 11:
             regimes.append("neutral")
+            signal_evidence_by_index.append([])
             continue
         states = []
+        signal_evidence: list[dict[str, Any]] = []
         for completed_index in (index - 2, index - 1):
             average = sum(equity_index[completed_index - 9:completed_index + 1]) / 10
-            states.append(_trend_position(equity_index[completed_index], average))
+            position = _trend_position(equity_index[completed_index], average)
+            states.append(position)
+            month_key = parsed_rows[completed_index][0]
+            signal_evidence.append({
+                "month": f"{month_key[0]:04d}-{month_key[1]:02d}",
+                "close": round(equity_index[completed_index], 8),
+                "sma_10m": round(average, 8),
+                "position": position,
+            })
         regimes.append(
             "risk_on" if states == ["above", "above"] else
             "risk_off" if states == ["below", "below"] else
             "neutral"
         )
+        signal_evidence_by_index.append(signal_evidence)
 
     strategic = {asset: float(strategic_weights[asset]) for asset in ASSET_CLASSES}
     baseline_balances = {asset: strategic[asset] / 100 for asset in ASSET_CLASSES}
@@ -2510,6 +2523,7 @@ def _evaluate_total_return_market_overlay(
     overlay_turnover = 0.0
     baseline_events = 0
     overlay_events = 0
+    quarterly_decisions: list[dict[str, Any]] = []
     monthly_cost_multiplier = (1 - additional_annual_cost_pct / 100) ** (1 / 12)
     rebalance_cost_rate = rebalance_cost_bps / 10_000
 
@@ -2541,11 +2555,54 @@ def _evaluate_total_return_market_overlay(
         )
         baseline_turnover += turnover
         baseline_events += int(rebalanced)
+        overlay_total_before_rebalance = sum(overlay_balances.values())
+        overlay_current_before = {
+            asset: overlay_balances[asset] / overlay_total_before_rebalance * 100
+            for asset in ASSET_CLASSES
+        }
+        overlay_deviations = {
+            asset: abs(overlay_current_before[asset] - overlay_target[asset])
+            for asset in ASSET_CLASSES
+        }
+        threshold_triggered = any(
+            deviation + 1e-9 >= threshold_pct
+            for deviation in overlay_deviations.values()
+        )
         overlay_balances, turnover, rebalanced = rebalance_if_due(
             overlay_balances, overlay_target, previous_month_is_quarter_end,
         )
         overlay_turnover += turnover
         overlay_events += int(rebalanced)
+        if previous_month_is_quarter_end:
+            applied_month_key = parsed_rows[index][0]
+            cutoff_month_key = parsed_rows[index - 1][0]
+            quarterly_decisions.append({
+                "applied_month": (
+                    f"{applied_month_key[0]:04d}-{applied_month_key[1]:02d}"
+                ),
+                "signal_cutoff_month": (
+                    f"{cutoff_month_key[0]:04d}-{cutoff_month_key[1]:02d}"
+                ),
+                "signal_status": (
+                    "evaluated" if signal_evidence_by_index[index]
+                    else "warmup_neutral"
+                ),
+                "signal_evidence": signal_evidence_by_index[index],
+                "regime": regimes[index],
+                "current_weights_before": {
+                    asset: round(overlay_current_before[asset], 6)
+                    for asset in ASSET_CLASSES
+                },
+                "target_weights": {
+                    asset: round(overlay_target[asset], 6)
+                    for asset in ASSET_CLASSES
+                },
+                "max_deviation_pct": round(max(overlay_deviations.values()), 6),
+                "threshold_pct": round(threshold_pct, 6),
+                "threshold_triggered": threshold_triggered,
+                "rebalanced": rebalanced,
+                "turnover_pct": round(turnover, 6),
+            })
 
         cost_baseline_before = sum(cost_baseline_balances.values())
         cost_overlay_before = sum(cost_overlay_balances.values())
@@ -2721,6 +2778,7 @@ def _evaluate_total_return_market_overlay(
             ),
         },
         "regime_months": regime_months,
+        "quarterly_decisions": quarterly_decisions,
         "policy_guard": {
             "status": guard_status,
             "observed_loss_amount_krw": observed_loss_amount,

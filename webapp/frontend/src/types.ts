@@ -816,6 +816,25 @@ export interface PortfolioHistoricalEvidence {
       dynamic_ending_value_reduction_pct: number | null
     }
     regime_months: Record<"risk_on" | "neutral" | "risk_off", number>
+    quarterly_decisions: Array<{
+      applied_month: string
+      signal_cutoff_month: string
+      signal_status: "evaluated" | "warmup_neutral"
+      signal_evidence: Array<{
+        month: string
+        close: number
+        sma_10m: number
+        position: "above" | "below" | "equal"
+      }>
+      regime: "risk_on" | "neutral" | "risk_off"
+      current_weights_before: Record<AssetClass, number>
+      target_weights: Record<AssetClass, number>
+      max_deviation_pct: number
+      threshold_pct: number
+      threshold_triggered: boolean
+      rebalanced: boolean
+      turnover_pct: number
+    }>
     policy_guard: {
       status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
       observed_loss_amount_krw: number | null

@@ -22,6 +22,9 @@ const RISK_LABEL: Record<RiskLevel, string> = {
 const REGIME_LABEL = {
   risk_on: "위험선호", neutral: "중립", risk_off: "위험회피", unavailable: "데이터 확인 필요",
 }
+const TREND_POSITION_LABEL = {
+  above: "위", below: "아래", equal: "동일",
+}
 const LARGE_ALLOCATION_LABEL = {
   blocked: "현재 보류",
   evidence_needed: "증거 보완 필요",
@@ -1204,6 +1207,52 @@ export function PortfolioPage() {
                           {plan.historical_evidence.market_overlay_history.cost_impact.dynamic_cagr_drag_pct !== null && (
                             <span>비용 후 동적 CAGR {plan.historical_evidence.market_overlay_history.cost_impact.dynamic_cagr_drag_pct.toFixed(2)}%p 감소</span>
                           )}
+                        </div>
+                      )}
+                      {plan.historical_evidence.market_overlay_history.quarterly_decisions.length > 0 && (
+                        <div className="allocation-comparison-section">
+                          <div className="stability-title">
+                            <strong>최근 분기 결정 로그</strong>
+                            <span>신호에 사용한 완료월 → 다음 분기 적용 · 전체 로그는 API 응답에 보존</span>
+                          </div>
+                          <div className="table-wrap allocation-comparison-table">
+                            <table>
+                              <thead><tr>
+                                <th>적용월</th><th>사용한 신호</th><th>국면·목표</th><th>최대 이탈</th><th>결정</th>
+                              </tr></thead>
+                              <tbody>
+                                {[...plan.historical_evidence.market_overlay_history.quarterly_decisions]
+                                  .slice(-4).reverse().map((decision) => (
+                                    <tr key={decision.applied_month}>
+                                      <td data-label="적용월">{decision.applied_month}</td>
+                                      <td data-label="사용한 신호">
+                                        {decision.signal_status === "warmup_neutral"
+                                          ? `준비 기간 · ${decision.signal_cutoff_month}까지`
+                                          : decision.signal_evidence.map((row) => (
+                                            `${row.month} ${TREND_POSITION_LABEL[row.position]} `
+                                            + `(종가 ${row.close.toFixed(2)} / 평균 ${row.sma_10m.toFixed(2)})`
+                                          )).join(" · ")}
+                                      </td>
+                                      <td data-label="국면·목표">
+                                        {REGIME_LABEL[decision.regime]} · {ASSET_ORDER.map((asset) => (
+                                          `${ASSET_LABEL[asset]} ${decision.target_weights[asset].toFixed(0)}%`
+                                        )).join(" / ")}
+                                      </td>
+                                      <td data-label="최대 이탈">
+                                        {decision.max_deviation_pct.toFixed(2)}%p · 현재 {ASSET_ORDER.map((asset) => (
+                                          `${ASSET_LABEL[asset]} ${decision.current_weights_before[asset].toFixed(1)}%`
+                                        )).join(" / ")}
+                                      </td>
+                                      <td data-label="결정" className={decision.rebalanced ? "fall" : ""}>
+                                        {decision.rebalanced
+                                          ? `재조정 · 회전율 ${decision.turnover_pct.toFixed(2)}%`
+                                          : `${decision.threshold_pct.toFixed(0)}%p 미만 · 유지`}
+                                      </td>
+                                    </tr>
+                                  ))}
+                              </tbody>
+                            </table>
+                          </div>
                         </div>
                       )}
                       <div className={`historical-guard ${plan.historical_evidence.market_overlay_history.policy_guard.status}`}>

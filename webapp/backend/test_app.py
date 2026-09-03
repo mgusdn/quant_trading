@@ -1125,6 +1125,12 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
     assert overlay["policy_guard"]["status"] == "within_observed_history"
     assert overlay["relative_policy_guard"]["status"] == "tradeoff_or_better"
+    assert overlay["quarterly_decisions"]
+    assert all(
+        row["signal_cutoff_month"] < row["applied_month"]
+        and row["threshold_triggered"] is row["rebalanced"]
+        for row in overlay["quarterly_decisions"]
+    )
     coverage = evidence_body["stress_coverage"]
     assert coverage["status"] == "sufficient"
     assert coverage["meets_large_allocation_standard"] is True

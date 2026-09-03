@@ -972,6 +972,26 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert overlay["cost_impact"]["dynamic_ending_value_reduction_pct"] > 0
     assert overlay["signal_basis"] == "equity_total_return_fallback"
     assert "별도 VT 가격이 없는" in overlay["methodology_note"]
+    decisions = overlay["quarterly_decisions"]
+    assert decisions
+    for decision in decisions:
+        assert decision["signal_cutoff_month"] < decision["applied_month"]
+        assert decision["threshold_triggered"] is decision["rebalanced"]
+        if decision["signal_status"] == "evaluated":
+            assert len(decision["signal_evidence"]) == 2
+            assert decision["signal_evidence"][-1]["month"] == decision["signal_cutoff_month"]
+            assert all(
+                row["month"] <= decision["signal_cutoff_month"]
+                for row in decision["signal_evidence"]
+            )
+        else:
+            assert decision["signal_status"] == "warmup_neutral"
+            assert decision["signal_evidence"] == [] and decision["regime"] == "neutral"
+        if decision["rebalanced"]:
+            assert decision["max_deviation_pct"] + 1e-9 >= decision["threshold_pct"]
+            assert decision["turnover_pct"] > 0
+        else:
+            assert decision["turnover_pct"] == 0
     uncertainty = result["path_uncertainty"]
     assert uncertainty["status"] == "evaluated"
     assert uncertainty["path_count"] == portfolio.PATH_RESAMPLE_COUNT == 300
@@ -1003,6 +1023,7 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     changed_latest_signal["rows"][-1]["close"] *= 2
     changed_latest_result = analyze(rows, market_signal_source=changed_latest_signal)
     assert changed_latest_result["market_overlay_history"]["dynamic_overlay"] == signal_result["market_overlay_history"]["dynamic_overlay"]
+    assert changed_latest_result["market_overlay_history"]["quarterly_decisions"] == signal_result["market_overlay_history"]["quarterly_decisions"]
 
     low_budget_uncertainty = analyze(rows, loss_budget=1_000_000)["path_uncertainty"]
     assert low_budget_uncertainty["policy_guard"]["status"] == "over_resampled_limits"
