@@ -725,6 +725,37 @@ def test_watchlist_crud_endpoints():
     print("✅ /api/watchlist GET/POST/DELETE OK")
 
 
+def test_brief_analyze_symbol_from_cache_only():
+    """캐시된 캔들만으로 신호·위험을 계산하고, 캐시가 없으면 error 행을 돌려준다."""
+    import brief
+    with tempfile.TemporaryDirectory() as td:
+        cache.save_candles("TEST", "1d", _bars(300), cache_dir=td)
+
+        got = brief.analyze_symbol("TEST", cache_dir=td)
+        assert got["error"] is None, got
+        assert got["action"] in ("BUY", "SELL", "HOLD"), got
+        assert got["verdict"] in ("buy", "sell", "watch", "risk"), got
+        assert got["risk_label"] in ("낙폭 큼", "주의", "완만"), got
+        assert isinstance(got["max_drawdown_pct"], float), got
+
+        missing = brief.analyze_symbol("NOPE", cache_dir=td)
+        assert missing["verdict"] == "unknown", missing
+        assert missing["action"] is None, missing
+        assert "캐시" in missing["error"], missing
+    print("✅ brief.analyze_symbol: 캐시만 읽고 없으면 error 행 OK")
+
+
+def test_brief_analyze_symbol_reports_insufficient_candles():
+    """캔들이 부족하면 필요/현재 개수를 담은 에러 문구를 돌려준다(예외로 죽지 않음)."""
+    import brief
+    with tempfile.TemporaryDirectory() as td:
+        cache.save_candles("SHORT", "1d", _bars(10), cache_dir=td)
+        got = brief.analyze_symbol("SHORT", cache_dir=td)
+        assert got["verdict"] == "unknown", got
+        assert got["error"], got
+    print("✅ brief.analyze_symbol: 캔들 부족 시 에러 문구 OK")
+
+
 if __name__ == "__main__":
     test_health()
     test_telegram_status_reflects_env_configuration()
@@ -765,4 +796,6 @@ if __name__ == "__main__":
     test_stocks_search_endpoint()
     test_stocks_search_blank_query_skips_cache_lookup()
     test_watchlist_crud_endpoints()
+    test_brief_analyze_symbol_from_cache_only()
+    test_brief_analyze_symbol_reports_insufficient_candles()
     print("\n모든 웹 백엔드 테스트 통과 🎉")
