@@ -770,7 +770,7 @@ def _load_security_types() -> dict[str, str]:
 
 
 def _portfolio_evidence_analysis(
-    saved_profile: dict[str, Any], target_weights: dict[str, float],
+    saved_profile: dict[str, Any], target_weights: dict[str, float], selected_risk_level: str,
 ) -> dict[str, Any]:
     raw: dict[str, Any] | None = None
     try:
@@ -786,6 +786,17 @@ def _portfolio_evidence_analysis(
             max_loss_budget_krw=saved_profile.get("max_loss_budget_krw", 0),
             declared_loss_tolerance=saved_profile.get("max_loss_tolerance"),
         )
+        result["allocation_comparison"] = portfolio.compare_base_allocation_history(
+            raw.get("rows", []),
+            selected_risk_level=selected_risk_level,
+            source_name=raw.get("source_name", ""),
+            includes_distributions=raw.get("includes_distributions") is True,
+            return_currency=raw.get("return_currency", ""),
+            investable_assets_krw=saved_profile.get("investable_assets_krw", 0),
+            max_loss_budget_krw=saved_profile.get("max_loss_budget_krw", 0),
+            declared_loss_tolerance=saved_profile.get("max_loss_tolerance"),
+        )
+        result["comparison_note"] = portfolio.ALLOCATION_COMPARISON_NOTE
         result["saved_at"] = raw.get("saved_at")
         return result
     except (ValueError, TypeError, KeyError) as error:
@@ -846,8 +857,9 @@ def api_portfolio_evidence() -> dict[str, Any]:
         if saved is None:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
-        weights = portfolio.BASE_ALLOCATIONS[assessment["confirmed_risk_level"]]
-        return {"evidence": _portfolio_evidence_analysis(saved, weights)}
+        risk_level = assessment["confirmed_risk_level"]
+        weights = portfolio.BASE_ALLOCATIONS[risk_level]
+        return {"evidence": _portfolio_evidence_analysis(saved, weights, risk_level)}
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -870,6 +882,17 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
             declared_loss_tolerance=saved.get("max_loss_tolerance"),
         )
+        analysis["allocation_comparison"] = portfolio.compare_base_allocation_history(
+            payload["rows"],
+            selected_risk_level=assessment["confirmed_risk_level"],
+            source_name=payload["source_name"],
+            includes_distributions=payload["includes_distributions"],
+            return_currency=payload["return_currency"],
+            investable_assets_krw=saved.get("investable_assets_krw", 0),
+            max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
+            declared_loss_tolerance=saved.get("max_loss_tolerance"),
+        )
+        analysis["comparison_note"] = portfolio.ALLOCATION_COMPARISON_NOTE
         payload["saved_at"] = datetime.now(timezone.utc).astimezone().isoformat()
         portfolio_evidence_store.save(payload)
         analysis["saved_at"] = payload["saved_at"]
@@ -906,7 +929,9 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             declared_loss_tolerance=saved.get("max_loss_tolerance"),
             can_invest=assessment["status"] == "ready",
         )
-        historical_evidence = _portfolio_evidence_analysis(saved, allocation["strategic"])
+        historical_evidence = _portfolio_evidence_analysis(
+            saved, allocation["strategic"], assessment["confirmed_risk_level"],
+        )
         adherence = portfolio.summarize_adherence(saved.get("review_history"))
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,

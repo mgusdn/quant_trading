@@ -720,6 +720,62 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
     print("✅ portfolio.analyze_total_return_history: 120개월·원화 품질·분기 5%p·입력 검증 OK")
 
 
+def test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results():
+    rows = _portfolio_total_return_rows(value=0.0)
+    for row in rows:
+        row.update({"equity": 1.2, "bond": 0.3, "gold": 0.1, "cash": 0.05})
+    rows[60].update({"equity": -40.0, "bond": -5.0, "gold": 5.0, "cash": 0.05})
+
+    options = {
+        "source_name": "합성 기본비중 비교",
+        "includes_distributions": True,
+        "return_currency": "KRW",
+        "investable_assets_krw": 10_000_000,
+        "max_loss_budget_krw": 2_000_000,
+        "declared_loss_tolerance": "over_25",
+        "as_of": date(2026, 9, 4),
+    }
+    comparison = portfolio.compare_base_allocation_history(
+        rows, selected_risk_level="moderate", **options,
+    )
+    assert [row["risk_level"] for row in comparison] == list(portfolio.RISK_LEVELS)
+    assert [row["risk_level"] for row in comparison if row["selected"]] == ["moderate"]
+    assert all(
+        row["strategic_weights"] == portfolio.BASE_ALLOCATIONS[row["risk_level"]]
+        for row in comparison
+    )
+    assert [row["annualized_volatility_pct"] for row in comparison] == sorted(
+        row["annualized_volatility_pct"] for row in comparison
+    )
+    assert [row["max_drawdown_pct"] for row in comparison] == sorted(
+        row["max_drawdown_pct"] for row in comparison
+    )
+    assert [row["historical_guard_status"] for row in comparison] == [
+        "within_observed_history", "over_observed_limits", "over_observed_limits",
+    ]
+    assert all(not ({"rank", "recommended", "best"} & set(row)) for row in comparison)
+    assert "자동 선택" in portfolio.ALLOCATION_COMPARISON_NOTE
+    assert "보장하지 않" in portfolio.ALLOCATION_COMPARISON_NOTE
+
+    defensive_selected = portfolio.compare_base_allocation_history(
+        rows, selected_risk_level="defensive", **options,
+    )
+    for original, changed in zip(comparison, defensive_selected, strict=True):
+        assert {key: value for key, value in original.items() if key != "selected"} == {
+            key: value for key, value in changed.items() if key != "selected"
+        }
+    assert [row["risk_level"] for row in defensive_selected if row["selected"]] == ["defensive"]
+
+    try:
+        portfolio.compare_base_allocation_history(
+            rows, selected_risk_level="unknown", **options,
+        )
+        raise AssertionError("알 수 없는 위험등급은 거부해야 해요")
+    except ValueError as error:
+        assert "올바르지" in str(error)
+    print("✅ portfolio.compare_base_allocation_history: 고정 3종·동일 규칙·자동 선정 없음 OK")
+
+
 def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
     assessment = portfolio.assess_profile(profile)
@@ -2928,6 +2984,7 @@ if __name__ == "__main__":
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
+    test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_sma()

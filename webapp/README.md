@@ -76,6 +76,14 @@ month,equity,bond,gold,cash
   구간만 생기는 장기 결과는 `구간 적음`으로 표시해 반복 검증처럼 해석하지 않도록 합니다.
   이 구간들은 서로 겹치므로 독립적인 시험 횟수가 아닙니다. 세금·거래비용과 시장 국면 조정은
   반영하지 않으며, 이 결과로 비중이나 파라미터를 최적화하지 않습니다.
+- 같은 CSV와 같은 분기 5%p 규칙으로 방어형·중간형·공격형의 **고정 기본비중**을 나란히
+  계산해 CAGR, 변동성, 최대낙폭, 최악 5년, 5년 손실 구간을 비교합니다. 확정한 등급만
+  “내 선택”으로 표시하며 과거 CAGR가 높은 행을 추천·순위화하거나 비중을 최적화하지 않습니다.
+  잠재 수익과 위험을 함께 비교하고 자산배분은 투자기간과 위험감내도에 맞춰야 한다는
+  [Investor.gov 자산배분 안내](https://www.investor.gov/introduction-investing/getting-started/asset-allocation)와
+  분산·재조정을 위험 관리의 일부로 설명하는
+  [FINRA 자산배분 안내](https://www.finra.org/investors/investing/investing-basics/asset-allocation-diversification)를
+  해석 경계로 삼습니다.
 - 충분한 자료에서 관측한 MDD를 투자 가능 자산의 원화 손실로 환산했을 때 설문 손실률 또는
   손실예산을 넘으면 신규 적립과 계좌 리밸런싱 금액 제안을 보류합니다.
 

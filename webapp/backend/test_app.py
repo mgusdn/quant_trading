@@ -990,7 +990,15 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         client = TestClient(appmod.app)
         response = client.put("/api/portfolio-evidence", json=payload)
     assert response.status_code == 200, response.text
-    assert response.json()["evidence"]["data_quality"] == "sufficient"
+    evidence_body = response.json()["evidence"]
+    assert evidence_body["data_quality"] == "sufficient"
+    assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
+        "defensive", "moderate", "aggressive",
+    ]
+    assert [
+        row["risk_level"] for row in evidence_body["allocation_comparison"] if row["selected"]
+    ] == ["aggressive"]
+    assert "자동 선택" in evidence_body["comparison_note"]
     assert captured["includes_distributions"] is True and "saved_at" in captured
     fetch.assert_not_called()
 
@@ -1294,6 +1302,10 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     body = response.json()
     assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
     assert body["historical_evidence"]["historical_guard"]["status"] == "over_observed_limits"
+    assert len(body["historical_evidence"]["allocation_comparison"]) == 3
+    assert sum(
+        row["selected"] for row in body["historical_evidence"]["allocation_comparison"]
+    ) == 1
     assert body["large_allocation_readiness"]["status"] == "blocked"
     assert body["large_allocation_readiness"]["can_consider_large_allocation"] is False
     assert body["historical_evidence"]["historical_guard"]["observed_loss_amount_krw"] == 5_000_000

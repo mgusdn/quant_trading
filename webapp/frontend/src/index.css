@@ -560,6 +560,54 @@
   padding: 2px 6px;
 }
 
+.allocation-comparison-section {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+
+.allocation-comparison-table {
+  border: 0;
+  border-radius: 0;
+}
+
+.allocation-comparison-table table {
+  min-width: 860px;
+}
+
+.allocation-comparison-table th,
+.allocation-comparison-table td {
+  font-size: 12px;
+  padding: 9px 10px;
+}
+
+.allocation-comparison-table tr.selected-allocation td {
+  background: var(--accent-dim);
+}
+
+.selected-allocation-badge {
+  background: var(--accent-dim);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--accent);
+  display: inline-block;
+  font-size: 10px;
+  margin-left: 6px;
+  padding: 1px 6px;
+}
+
+.allocation-comparison-table .guard-over {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+.allocation-comparison-note {
+  border-top: 1px solid var(--border-soft);
+  line-height: 1.5;
+  padding: 10px 12px;
+}
+
 .historical-guard {
   background: var(--surface-2);
   border: 1px solid var(--border-soft);

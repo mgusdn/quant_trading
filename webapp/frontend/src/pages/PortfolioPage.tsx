@@ -30,6 +30,12 @@ const LARGE_ALLOCATION_LABEL = {
 const READINESS_CRITERION_LABEL = {
   passed: "통과", pending: "필요", blocked: "보류",
 }
+const HISTORY_GUARD_LABEL = {
+  insufficient_evidence: "근거 부족",
+  needs_inputs: "입력 필요",
+  within_observed_history: "관측 기준 안",
+  over_observed_limits: "관측 기준 초과",
+}
 
 const DEFAULT_PROFILE: PortfolioProfile = {
   schema_version: 1,
@@ -715,6 +721,37 @@ export function PortfolioPage() {
                     </table>
                   </div>
                 </div>
+                {plan.historical_evidence.allocation_comparison.length > 0 && (
+                  <div className="allocation-comparison-section">
+                    <div className="stability-title">
+                      <strong>기본비중 3종 비교</strong>
+                      <span>같은 자료·같은 분기 5%p 규칙</span>
+                    </div>
+                    <div className="table-wrap allocation-comparison-table">
+                      <table>
+                        <thead><tr><th>등급</th><th>주/채/금/현</th><th>CAGR</th><th>변동성</th><th>MDD</th><th>최악 5년</th><th>5년 손실구간</th><th>손실기준</th></tr></thead>
+                        <tbody>
+                          {plan.historical_evidence.allocation_comparison.map((row) => (
+                            <tr className={row.selected ? "selected-allocation" : ""} key={row.risk_level}>
+                              <td data-label="등급"><strong>{RISK_LABEL[row.risk_level]}</strong>
+                                {row.selected && <small className="selected-allocation-badge">내 선택</small>}</td>
+                              <td data-label="주/채/금/현">{ASSET_ORDER.map((asset) => row.strategic_weights[asset].toFixed(0)).join("/")}</td>
+                              <td data-label="CAGR">{formatReturnPct(row.cagr_pct)}</td>
+                              <td data-label="변동성">{row.annualized_volatility_pct.toFixed(1)}%</td>
+                              <td data-label="MDD" className="fall">{formatReturnPct(-row.max_drawdown_pct)}</td>
+                              <td data-label="최악 5년">{formatReturnPct(row.worst_5y_annualized_return_pct)}</td>
+                              <td data-label="5년 손실구간">{row.negative_5y_windows_pct === null
+                                ? "—" : `${row.negative_5y_windows_pct.toFixed(1)}%`}</td>
+                              <td data-label="손실기준" className={row.historical_guard_status === "over_observed_limits" ? "guard-over" : ""}>
+                                {HISTORY_GUARD_LABEL[row.historical_guard_status]}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="hint allocation-comparison-note">{plan.historical_evidence.comparison_note}</div>
+                  </div>
+                )}
               </>
             )}
             <div className={`historical-guard ${plan.historical_evidence.historical_guard.status}`}>

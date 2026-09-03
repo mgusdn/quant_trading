@@ -551,6 +551,18 @@ export interface PortfolioHistoricalEvidence {
     observed_loss_amount_krw: number | null
     message: string
   }
+  allocation_comparison: Array<{
+    risk_level: RiskLevel
+    selected: boolean
+    strategic_weights: Record<AssetClass, number>
+    cagr_pct: number
+    annualized_volatility_pct: number
+    max_drawdown_pct: number
+    worst_5y_annualized_return_pct: number | null
+    negative_5y_windows_pct: number | null
+    historical_guard_status: "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
+  }>
+  comparison_note: string
   methodology_note: string
 }
 

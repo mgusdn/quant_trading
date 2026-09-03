@@ -25,6 +25,11 @@ MARKET_POLICY_NOTE = (
     "10개월 이동평균은 이미 나온 가격을 보는 후행 규칙이라 급변에 늦을 수 있고, "
     "횡보장에서는 비중을 되돌리는 휩쏘가 반복될 수 있어요. 시장 예측이나 수익 보장 규칙이 아니에요."
 )
+ALLOCATION_COMPARISON_NOTE = (
+    "같은 총수익 자료와 분기 5%p 리밸런싱 규칙으로 세 기본비중을 비교한 기술 통계예요. "
+    "과거 수익이 높은 등급을 자동 선택하거나 비중을 최적화하지 않으며, "
+    "어느 행도 미래 수익·원금·최대손실을 보장하지 않아요."
+)
 ASSET_LABELS = {
     "equity": "주식",
     "bond": "채권",
@@ -915,6 +920,8 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "observed_loss_amount_krw": None,
             "message": "과거 총수익 증거가 없으므로 큰 비중 투자 근거로 사용하지 않아요.",
         },
+        "allocation_comparison": [],
+        "comparison_note": ALLOCATION_COMPARISON_NOTE,
         "methodology_note": (
             "토스 원시 종가는 분배금을 빠뜨릴 수 있어 대신 사용하지 않아요. "
             "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
@@ -1218,6 +1225,54 @@ def analyze_total_return_history(
             "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
         ),
     }
+
+
+def compare_base_allocation_history(
+    rows: list[dict[str, Any]],
+    *,
+    selected_risk_level: str,
+    source_name: str,
+    includes_distributions: bool,
+    return_currency: str,
+    investable_assets_krw: float = 0,
+    max_loss_budget_krw: float = 0,
+    declared_loss_tolerance: str | None = None,
+    minimum_months: int = 120,
+    threshold_pct: float = 5.0,
+    as_of: date | None = None,
+) -> list[dict[str, Any]]:
+    """세 가지 고정 기본비중을 같은 과거 경로에서 비교하되 우열을 선정하지 않는다."""
+    if selected_risk_level not in RISK_LEVELS:
+        raise ValueError("선택한 위험등급이 올바르지 않아요.")
+    comparison = []
+    for risk_level in RISK_LEVELS:
+        analysis = analyze_total_return_history(
+            rows,
+            BASE_ALLOCATIONS[risk_level],
+            source_name=source_name,
+            includes_distributions=includes_distributions,
+            return_currency=return_currency,
+            investable_assets_krw=investable_assets_krw,
+            max_loss_budget_krw=max_loss_budget_krw,
+            declared_loss_tolerance=declared_loss_tolerance,
+            minimum_months=minimum_months,
+            threshold_pct=threshold_pct,
+            as_of=as_of,
+        )
+        metrics = analysis["metrics"]
+        five_year = next(row for row in metrics["rolling_horizons"] if row["years"] == 5)
+        comparison.append({
+            "risk_level": risk_level,
+            "selected": risk_level == selected_risk_level,
+            "strategic_weights": dict(BASE_ALLOCATIONS[risk_level]),
+            "cagr_pct": metrics["cagr_pct"],
+            "annualized_volatility_pct": metrics["annualized_volatility_pct"],
+            "max_drawdown_pct": metrics["max_drawdown_pct"],
+            "worst_5y_annualized_return_pct": five_year["worst_annualized_return_pct"],
+            "negative_5y_windows_pct": five_year["negative_windows_pct"],
+            "historical_guard_status": analysis["historical_guard"]["status"],
+        })
+    return comparison
 
 
 def build_security_type_map(stocks: list[dict[str, Any]]) -> dict[str, str]:
