@@ -35,6 +35,7 @@ def mark_reviewed(
     path: Path | str = DEFAULT_PATH,
     adherence: dict[str, bool] | None = None,
     policy_fingerprint: str | None = None,
+    baseline_only: bool = False,
 ) -> dict[str, Any]:
     profile = load(path)
     if profile is None:
@@ -47,8 +48,13 @@ def mark_reviewed(
     record = {
         "reviewed_at": reviewed_at,
         **checks,
-        "rules_followed": all(checks.values()),
+        "rules_followed": False if baseline_only else all(checks.values()),
+        "baseline_only": bool(baseline_only),
     }
+    if baseline_only and policy_fingerprint is None:
+        raise ValueError("정책 시작 기준점에는 운용정책 식별자가 필요해요.")
+    if baseline_only and not all(checks.values()):
+        raise ValueError("정책 시작 기준점은 세 가지 운용 규칙을 모두 확인해야 저장할 수 있어요.")
     if policy_fingerprint is not None:
         normalized_fingerprint = str(policy_fingerprint).strip()
         if not normalized_fingerprint:

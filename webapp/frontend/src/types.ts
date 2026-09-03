@@ -315,6 +315,7 @@ export interface PortfolioReviewRecord {
   allocation_based_decisions: boolean
   rules_followed: boolean
   policy_fingerprint?: string
+  baseline_only?: boolean
 }
 
 export interface PortfolioReviewChecks {
@@ -447,6 +448,8 @@ export interface PortfolioAdherence {
   current_streak: number
   quarterly_streak: number
   latest_reviewed_at: string | null
+  policy_records: number
+  baseline_recorded_at: string | null
   stored_reviews: number
   excluded_policy_reviews: number
   policy_fingerprint: string | null

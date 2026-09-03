@@ -710,6 +710,10 @@
   padding: 14px;
 }
 
+.review-checklist > .hint {
+  margin: 0;
+}
+
 .review-checklist label {
   align-items: flex-start;
   color: var(--text-dim);

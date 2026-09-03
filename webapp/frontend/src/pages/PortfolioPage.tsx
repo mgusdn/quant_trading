@@ -444,6 +444,9 @@ export function PortfolioPage() {
 
   if (loading) return <div className="empty">포트폴리오 프로필을 불러오는 중...</div>
 
+  const allReviewChecksPassed = Object.values(reviewChecks).every(Boolean)
+  const needsPolicyBaseline = (plan?.adherence.policy_records ?? 0) === 0
+
   return (
     <div className="page-enter">
       <div className="page-header">
@@ -858,18 +861,21 @@ export function PortfolioPage() {
             </div>
             {plan.review.is_due && (
               <div className="review-checklist">
-                <strong>이번 분기 기록</strong>
+                <strong>{needsPolicyBaseline ? "현재 정책 시작 기준점" : "이번 분기 기록"}</strong>
+                {needsPolicyBaseline && (
+                  <p className="hint">오늘 기록은 분기 준수 횟수에 포함하지 않아요. 이후 한 분기를 실제로 지킨 뒤부터 집계합니다.</p>
+                )}
                 <label><input type="checkbox" checked={reviewChecks.no_impulse_trades}
                   onChange={(e) => setReviewChecks({ ...reviewChecks, no_impulse_trades: e.target.checked })} />
-                  정해진 조건 밖에서 충동 매매하지 않았어요.</label>
+                  {needsPolicyBaseline ? "충동매매 금지 규칙을 확인했어요." : "정해진 조건 밖에서 충동 매매하지 않았어요."}</label>
                 <label><input type="checkbox" checked={reviewChecks.protected_funds_untouched}
                   onChange={(e) => setReviewChecks({ ...reviewChecks, protected_funds_untouched: e.target.checked })} />
-                  비상금과 3년 내 사용할 돈을 투자하지 않았어요.</label>
+                  {needsPolicyBaseline ? "비상금과 3년 내 사용할 돈의 분리 상태를 확인했어요." : "비상금과 3년 내 사용할 돈을 투자하지 않았어요."}</label>
                 <label><input type="checkbox" checked={reviewChecks.allocation_based_decisions}
                   onChange={(e) => setReviewChecks({ ...reviewChecks, allocation_based_decisions: e.target.checked })} />
-                  뉴스가 아니라 목표비중을 기준으로 판단했어요.</label>
-                <button className="btn" disabled={working} onClick={completeReview}>
-                  {Object.values(reviewChecks).every(Boolean) ? "규칙 준수로 기록" : "이탈 포함해 기록"}
+                  {needsPolicyBaseline ? "뉴스가 아니라 목표비중으로 판단할 계획을 확인했어요." : "뉴스가 아니라 목표비중을 기준으로 판단했어요."}</label>
+                <button className="btn" disabled={working || (needsPolicyBaseline && !allReviewChecksPassed)} onClick={completeReview}>
+                  {needsPolicyBaseline ? "현재 정책 시작점 저장" : allReviewChecksPassed ? "규칙 준수로 기록" : "이탈 포함해 기록"}
                 </button>
               </div>
             )}

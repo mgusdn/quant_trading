@@ -487,6 +487,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
 
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
+    assert policy_fingerprint.startswith("v2-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -512,6 +513,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert adherence == {
         "completed_reviews": 3, "followed_reviews": 2, "current_streak": 1,
         "quarterly_streak": 1, "latest_reviewed_at": "2026-07-01",
+        "policy_records": 3, "baseline_recorded_at": None,
         "stored_reviews": 3, "excluded_policy_reviews": 0,
         "policy_fingerprint": None,
         "message": "최근 1개 연속 분기에서 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
@@ -524,6 +526,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
          "policy_fingerprint": policy_fingerprint},
     ], policy_fingerprint)
     assert scoped["completed_reviews"] == 2 and scoped["quarterly_streak"] == 2
+    assert scoped["policy_records"] == 2 and scoped["baseline_recorded_at"] is None
     assert scoped["stored_reviews"] == 3 and scoped["excluded_policy_reviews"] == 1
     scoped_history = [
         {"reviewed_at": "2026-01-01", "rules_followed": True,
@@ -532,7 +535,17 @@ def test_portfolio_contribution_policy_and_adherence_history():
     reset = portfolio.summarize_adherence(scoped_history, "v1-different")
     assert len(scoped_history) == 1
     assert reset["completed_reviews"] == 0 and reset["latest_reviewed_at"] is None
+    assert reset["policy_records"] == 0 and reset["baseline_recorded_at"] is None
     assert reset["excluded_policy_reviews"] == 1 and "인정하지 않" in reset["message"]
+    baseline = portfolio.summarize_adherence([
+        {"reviewed_at": "2026-09-04", "rules_followed": False,
+         "baseline_only": True, "policy_fingerprint": policy_fingerprint},
+    ], policy_fingerprint)
+    assert baseline["policy_records"] == 1 and baseline["completed_reviews"] == 0
+    assert baseline["quarterly_streak"] == 0
+    assert baseline["latest_reviewed_at"] == "2026-09-04"
+    assert baseline["baseline_recorded_at"] == "2026-09-04"
+    assert "최소 한 분기" in baseline["message"]
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
 
 
@@ -850,8 +863,11 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert practice["current_review_streak"] == 3
 
     four_reviews = portfolio.summarize_adherence([
-        {"reviewed_at": f"2025-{month:02d}-01", "rules_followed": True}
-        for month in (1, 4, 7, 10)
+        {"reviewed_at": "2025-07-01", "rules_followed": False, "baseline_only": True},
+        {"reviewed_at": "2025-10-01", "rules_followed": True},
+        {"reviewed_at": "2026-01-01", "rules_followed": True},
+        {"reviewed_at": "2026-04-01", "rules_followed": True},
+        {"reviewed_at": "2026-07-01", "rules_followed": True},
     ])
     eligible = portfolio.build_large_allocation_readiness(
         assessment, stress, history, four_reviews,

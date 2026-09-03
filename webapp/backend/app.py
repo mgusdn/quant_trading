@@ -1071,8 +1071,21 @@ def api_portfolio_review_completed(req: PortfolioReviewRequest | None = None) ->
         policy_fingerprint = portfolio.operating_policy_fingerprint(
             current, assessment["confirmed_risk_level"],
         )
+        current_adherence = portfolio.summarize_adherence(
+            current.get("review_history"), policy_fingerprint,
+        )
+        current_schedule = portfolio.next_quarterly_review(
+            current_adherence["latest_reviewed_at"],
+        )
+        if current_adherence["policy_records"] > 0 and not current_schedule["is_due"]:
+            raise ValueError(
+                f"다음 정책 점검일은 {current_schedule['next_review_date']}이에요. "
+                "예정일 전 기록은 분기 준수 증거로 저장하지 않아요."
+            )
+        baseline_only = current_adherence["policy_records"] == 0
         saved = portfolio_store.mark_reviewed(
             reviewed_at, adherence=checks, policy_fingerprint=policy_fingerprint,
+            baseline_only=baseline_only,
         )
         return {
             "profile": saved,

@@ -16,7 +16,7 @@ from typing import Any
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 1
+OPERATING_POLICY_VERSION = 2
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -520,6 +520,7 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
             "market_tilts": REGIME_TILTS,
             "rebalance_threshold_pct": 5.0,
             "review_cadence": "quarterly",
+            "baseline_before_quarterly_reviews": True,
             "single_security_warning_pct": 10.0,
         },
         "personal_rules": {
@@ -562,14 +563,16 @@ def summarize_adherence(
     stored_history = sorted(
         review_history or [], key=lambda row: str(row.get("reviewed_at", "")),
     )
-    history = (
+    policy_history = (
         [
             row for row in stored_history
             if str(row.get("policy_fingerprint") or "") == current_policy_fingerprint
         ]
         if current_policy_fingerprint else stored_history
     )
-    excluded_policy_reviews = len(stored_history) - len(history)
+    history = [row for row in policy_history if not bool(row.get("baseline_only"))]
+    baseline_records = [row for row in policy_history if bool(row.get("baseline_only"))]
+    excluded_policy_reviews = len(stored_history) - len(policy_history)
     followed = sum(1 for row in history if bool(row.get("rules_followed")))
     streak = 0
     for row in reversed(history):
@@ -596,13 +599,23 @@ def summarize_adherence(
             break
         quarterly_streak += 1
         previous_quarter = quarter_index
-    if not history and excluded_policy_reviews:
+    baseline_recorded_at = (
+        str(baseline_records[0].get("reviewed_at")) if baseline_records else None
+    )
+    if not policy_history and excluded_policy_reviews:
         message = (
             f"이전 운용정책 점검 {excluded_policy_reviews}회는 보관만 하고 현재 정책 기록으로 "
-            "인정하지 않아요. 이번 분기부터 새 기록을 쌓으세요."
+            "인정하지 않아요. 현재 정책의 시작 기준점을 먼저 기록하세요."
+        )
+    elif not policy_history:
+        message = "현재 정책의 시작 기준점을 기록한 뒤 한 분기씩 규칙을 지킨 증거를 쌓으세요."
+    elif not history and baseline_recorded_at:
+        message = (
+            f"정책 시작 기준점 {baseline_recorded_at}을 기록했어요. "
+            "최소 한 분기를 지킨 뒤 첫 준수 점검을 기록할 수 있어요."
         )
     elif not history:
-        message = "아직 첫 분기 점검 전이에요. 수익률이 아니라 규칙을 지킨 기록을 쌓아가세요."
+        message = "아직 완료된 분기 점검이 없어요. 수익률이 아니라 규칙을 지킨 기록을 쌓아가세요."
     elif quarterly_streak:
         message = (
             f"최근 {quarterly_streak}개 연속 분기에서 운용 규칙을 지켰어요. "
@@ -614,7 +627,11 @@ def summarize_adherence(
         "completed_reviews": len(history), "followed_reviews": followed,
         "current_streak": streak,
         "quarterly_streak": quarterly_streak,
-        "latest_reviewed_at": str(history[-1].get("reviewed_at")) if history else None,
+        "latest_reviewed_at": (
+            str(policy_history[-1].get("reviewed_at")) if policy_history else None
+        ),
+        "policy_records": len(policy_history),
+        "baseline_recorded_at": baseline_recorded_at,
         "stored_reviews": len(stored_history),
         "excluded_policy_reviews": excluded_policy_reviews,
         "policy_fingerprint": current_policy_fingerprint,
@@ -665,13 +682,24 @@ def build_large_allocation_readiness(
 
     current_streak = int(adherence.get("quarterly_streak", adherence.get("current_streak")) or 0)
     review_fresh = not bool(review_schedule and review_schedule.get("is_due"))
-    behavior_ready = current_streak >= required_review_streak and review_fresh
+    baseline_pending = int(adherence.get("policy_records") or 0) == 0
+    behavior_ready = (
+        not baseline_pending
+        and current_streak >= required_review_streak
+        and review_fresh
+    )
     excluded_policy_reviews = int(adherence.get("excluded_policy_reviews") or 0)
     policy_reset_note = (
         f" 이전 정책 점검 {excluded_policy_reviews}회는 연속 기록에서 제외했어요."
         if excluded_policy_reviews else ""
     )
-    if behavior_ready:
+    if baseline_pending:
+        behavior_detail = (
+            "현재 운용정책의 시작 기준점을 먼저 기록하세요. 오늘 기록은 분기 준수 횟수에 "
+            "포함하지 않고 다음 점검일을 정하는 기준으로만 사용해요."
+            + policy_reset_note
+        )
+    elif behavior_ready:
         behavior_detail = f"최근 {current_streak}회 연속 분기 점검에서 운용 규칙을 지켰어요."
     elif not review_fresh:
         behavior_detail = (
