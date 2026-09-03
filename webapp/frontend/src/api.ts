@@ -104,6 +104,8 @@ export const api = {
     ),
   savePortfolioEvidence: (value: {
     source_name: string
+    source_url: string
+    evidence_kind: "observed" | "hypothetical"
     return_currency: "KRW" | "USD"
     includes_distributions: true
     rows: PortfolioTotalReturnRow[]

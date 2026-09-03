@@ -932,6 +932,27 @@ def _portfolio_evidence_rows(count=120, *, value=1.0, start_year=2016, start_mon
     return rows
 
 
+def _portfolio_observed_like_evidence_rows(count=132, *, start_year=2015, start_month=1):
+    patterns = {
+        "equity": [4, -2, 5, 1, 3, -1, 4, 0.5, 2, 3.5, -2.5, 2],
+        "bond": [0.6, 0.2, -0.4, 0.5, 0.1, 0.3, -0.2, 0.4, 0.2, 0.5, -0.1, 0.3],
+        "gold": [2, -1, 1.5, 0, 2.5, -2, 1, 3, -1.5, 1, 0.5, 2],
+        "cash": [0.15, 0.18, 0.2, 0.22, 0.25, 0.23, 0.2, 0.18, 0.16, 0.17, 0.19, 0.21],
+    }
+    rows = []
+    year, month = start_year, start_month
+    for index in range(count):
+        rows.append({
+            "month": f"{year:04d}-{month:02d}",
+            **{asset: values[index % 12] for asset, values in patterns.items()},
+        })
+        if month == 12:
+            year, month = year + 1, 1
+        else:
+            month += 1
+    return rows
+
+
 def test_portfolio_store_round_trip_and_review_date():
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "profile.json"
@@ -978,6 +999,7 @@ def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
         path = Path(td) / "evidence.json"
         payload = {
             "source_name": "합성 자료", "return_currency": "KRW",
+            "source_url": "", "evidence_kind": "hypothetical",
             "includes_distributions": True, "rows": _portfolio_evidence_rows(12),
         }
         assert portfolio_evidence_store.load(path) is None
@@ -997,10 +1019,12 @@ def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
 def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
     payload = {
-        "source_name": "합성 월별 총수익률",
+        "source_name": "관측형 테스트 월별 총수익률",
+        "source_url": "https://example.com/monthly-total-returns",
+        "evidence_kind": "observed",
         "return_currency": "KRW",
         "includes_distributions": True,
-        "rows": _portfolio_evidence_rows(),
+        "rows": _portfolio_observed_like_evidence_rows(120, start_year=2016),
     }
     captured = {}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -1012,6 +1036,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 200, response.text
     evidence_body = response.json()["evidence"]
     assert evidence_body["data_quality"] == "sufficient"
+    assert evidence_body["evidence_integrity"]["status"] == "traceable_observed"
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",
     ]
@@ -1029,6 +1054,19 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     with mock.patch.object(portfolio_store, "load", return_value=profile):
         response = TestClient(appmod.app).put("/api/portfolio-evidence", json=rejected)
     assert response.status_code == 422
+
+    invalid_kind = {**payload, "evidence_kind": "guaranteed"}
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put("/api/portfolio-evidence", json=invalid_kind)
+    assert response.status_code == 422
+
+    legacy_payload = dict(payload)
+    legacy_payload.pop("evidence_kind")
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value):
+        response = TestClient(appmod.app).put("/api/portfolio-evidence", json=legacy_payload)
+    assert response.status_code == 200
+    assert response.json()["evidence"]["evidence_integrity"]["status"] == "hypothetical"
 
     too_short = {**payload, "rows": payload["rows"][:11]}
     with mock.patch.object(portfolio_store, "load", return_value=profile):
@@ -1278,9 +1316,11 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     ]]
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
-        "source_name": "합성 안정 경로", "return_currency": "KRW",
+        "source_name": "관측형 안정 경로", "return_currency": "KRW",
+        "source_url": "https://example.com/monthly-total-returns",
+        "evidence_kind": "observed",
         "includes_distributions": True,
-        "rows": _portfolio_evidence_rows(132, value=1.2, start_year=2015),
+        "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     regime = {
@@ -1301,13 +1341,14 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 6
+    assert gate["checks_passed"] == gate["checks_total"] == 7
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
     assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
     assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
+    assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "traceable_observed"
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 충분한 증거·4회 준수 후에만 큰 비중 별도 검토 게이트 OK")
@@ -1329,9 +1370,11 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     ]
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
-        "source_name": "합성 안정 경로", "return_currency": "KRW",
+        "source_name": "관측형 안정 경로", "return_currency": "KRW",
+        "source_url": "https://example.com/monthly-total-returns",
+        "evidence_kind": "observed",
         "includes_distributions": True,
-        "rows": _portfolio_evidence_rows(132, value=1.2, start_year=2015),
+        "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     regime = {
@@ -1368,11 +1411,13 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
 
 def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
-    evidence_rows = _portfolio_evidence_rows()
+    evidence_rows = _portfolio_observed_like_evidence_rows(120, start_year=2016)
     for asset in portfolio.ASSET_CLASSES:
         evidence_rows[60][asset] = -50.0
     evidence = {
-        "source_name": "합성 손실 경로", "return_currency": "KRW",
+        "source_name": "관측형 손실 경로", "return_currency": "KRW",
+        "source_url": "https://example.com/monthly-total-returns",
+        "evidence_kind": "observed",
         "includes_distributions": True, "rows": evidence_rows,
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
@@ -1406,7 +1451,12 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     ) == 1
     assert body["large_allocation_readiness"]["status"] == "blocked"
     assert body["large_allocation_readiness"]["can_consider_large_allocation"] is False
-    assert body["historical_evidence"]["historical_guard"]["observed_loss_amount_krw"] == 5_000_000
+    observed_loss = body["historical_evidence"]["historical_guard"]["observed_loss_amount_krw"]
+    assert observed_loss > 4_000_000
+    rounded_metric_loss = round(
+        body["historical_evidence"]["metrics"]["max_drawdown_pct"] / 100 * 10_000_000
+    )
+    assert abs(observed_loss - rounded_metric_loss) <= 10
     assert body["contribution_plan"]["status"] == "blocked"
     assert body["account"]["actionable"] is False and body["account"]["suggestions"] == []
     assert "관측 평가손실" in body["account"]["note"]

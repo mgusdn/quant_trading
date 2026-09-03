@@ -730,6 +730,8 @@ class PortfolioTotalReturnRow(BaseModel):
 
 class PortfolioEvidenceRequest(BaseModel):
     source_name: str = Field(min_length=1, max_length=120)
+    source_url: str = Field(default="", max_length=500)
+    evidence_kind: Literal["observed", "hypothetical"] = "hypothetical"
     return_currency: Literal["KRW", "USD"]
     includes_distributions: Literal[True]
     rows: list[PortfolioTotalReturnRow]
@@ -781,6 +783,8 @@ def _portfolio_evidence_analysis(
         result = portfolio.analyze_total_return_history(
             raw.get("rows", []), target_weights,
             source_name=raw.get("source_name", ""),
+            source_url=raw.get("source_url", ""),
+            evidence_kind=raw.get("evidence_kind", "unverified"),
             includes_distributions=raw.get("includes_distributions") is True,
             return_currency=raw.get("return_currency", ""),
             investable_assets_krw=saved_profile.get("investable_assets_krw", 0),
@@ -880,6 +884,8 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         analysis = portfolio.analyze_total_return_history(
             payload["rows"], weights,
             source_name=payload["source_name"],
+            source_url=payload.get("source_url", ""),
+            evidence_kind=payload["evidence_kind"],
             includes_distributions=payload["includes_distributions"],
             return_currency=payload["return_currency"],
             investable_assets_krw=saved.get("investable_assets_krw", 0),

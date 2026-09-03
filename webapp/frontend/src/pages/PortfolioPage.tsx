@@ -51,6 +51,13 @@ const GOAL_HISTORY_LABEL = {
   few_windows: "시작월 부족",
   evaluated: "목표 경로 검사됨",
 }
+const EVIDENCE_INTEGRITY_LABEL = {
+  missing: "자료 없음",
+  unverified: "출처 확인 필요",
+  hypothetical: "합성자료 · 연습 전용",
+  suspicious: "자료 형태 재확인",
+  traceable_observed: "실측 출처 형식 확인",
+}
 
 const DEFAULT_PROFILE: PortfolioProfile = {
   schema_version: 1,
@@ -325,6 +332,8 @@ export function PortfolioPage() {
   })
   const [evidenceFile, setEvidenceFile] = useState<File | null>(null)
   const [evidenceSource, setEvidenceSource] = useState("")
+  const [evidenceSourceUrl, setEvidenceSourceUrl] = useState("")
+  const [evidenceKind, setEvidenceKind] = useState<"" | "observed" | "hypothetical">("")
   const [evidenceCurrency, setEvidenceCurrency] = useState<"KRW" | "USD">("KRW")
   const [evidenceConfirmed, setEvidenceConfirmed] = useState(false)
   const evidenceFileInput = useRef<HTMLInputElement>(null)
@@ -334,6 +343,9 @@ export function PortfolioPage() {
     setPlan(next)
     setAssessment(next.assessment)
     setEvidenceSource(next.historical_evidence.source_name ?? "")
+    setEvidenceSourceUrl(next.historical_evidence.source_url ?? "")
+    setEvidenceKind(next.historical_evidence.evidence_kind === "unverified"
+      ? "" : next.historical_evidence.evidence_kind)
     setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
   }
 
@@ -354,6 +366,9 @@ export function PortfolioPage() {
             if (active) {
               setPlan(next)
               setEvidenceSource(next.historical_evidence.source_name ?? "")
+              setEvidenceSourceUrl(next.historical_evidence.source_url ?? "")
+              setEvidenceKind(next.historical_evidence.evidence_kind === "unverified"
+                ? "" : next.historical_evidence.evidence_kind)
               setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
             }
           } catch (e) {
@@ -431,13 +446,15 @@ export function PortfolioPage() {
   }
 
   const saveEvidence = async () => {
-    if (!evidenceFile || !evidenceSource.trim() || !evidenceConfirmed) return
+    if (!evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed) return
     setWorking(true)
     setError(null)
     try {
       const rows = parseTotalReturnCsv(await evidenceFile.text())
       await api.savePortfolioEvidence({
         source_name: evidenceSource.trim(),
+        source_url: evidenceSourceUrl.trim(),
+        evidence_kind: evidenceKind,
         return_currency: evidenceCurrency,
         includes_distributions: true,
         rows,
@@ -739,9 +756,20 @@ export function PortfolioPage() {
               <div className="evidence-source">
                 <strong>{plan.historical_evidence.source_name}</strong>
                 <span>{plan.historical_evidence.period_from}–{plan.historical_evidence.period_to}
-                  · {plan.historical_evidence.observation_months}개월 · {plan.historical_evidence.return_currency}</span>
+                  · {plan.historical_evidence.observation_months}개월 · {plan.historical_evidence.return_currency}
+                  {plan.historical_evidence.source_url && plan.historical_evidence.evidence_integrity.source_url_valid && (
+                    <> · <a href={plan.historical_evidence.source_url} target="_blank" rel="noreferrer">원자료 출처</a></>
+                  )}</span>
               </div>
             )}
+            <div className={`historical-guard ${plan.historical_evidence.evidence_integrity.meets_large_allocation_standard
+              ? "within_observed_history"
+              : plan.historical_evidence.evidence_integrity.status === "hypothetical"
+                || plan.historical_evidence.evidence_integrity.status === "suspicious"
+                ? "over_observed_limits" : "insufficient_evidence"}`}>
+              <strong>{EVIDENCE_INTEGRITY_LABEL[plan.historical_evidence.evidence_integrity.status]}</strong>
+              <span>{plan.historical_evidence.evidence_integrity.message}</span>
+            </div>
             {plan.historical_evidence.metrics && (
               <>
                 <div className="evidence-metrics">
@@ -872,6 +900,21 @@ export function PortfolioPage() {
                 <input id="evidence-source" value={evidenceSource} placeholder="예: 공식 펀드 월별 총수익 자료"
                   onChange={(event) => setEvidenceSource(event.target.value)} />
               </div>
+              <div className="field evidence-source-url">
+                <label htmlFor="evidence-source-url">원자료 웹 출처</label>
+                <input id="evidence-source-url" type="url" value={evidenceSourceUrl}
+                  placeholder="https://… 월별 총수익률을 다시 확인할 수 있는 페이지"
+                  onChange={(event) => setEvidenceSourceUrl(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="evidence-kind">자료 성격</label>
+                <select id="evidence-kind" value={evidenceKind}
+                  onChange={(event) => setEvidenceKind(event.target.value as "" | "observed" | "hypothetical")}>
+                  <option value="">직접 선택</option>
+                  <option value="observed">실제 공개·기록된 월별 자료</option>
+                  <option value="hypothetical">합성·가정·모델 자료</option>
+                </select>
+              </div>
               <div className="field">
                 <label htmlFor="evidence-currency">수익률 통화</label>
                 <select id="evidence-currency" value={evidenceCurrency}
@@ -894,8 +937,11 @@ export function PortfolioPage() {
             <div className="hint" style={{ marginTop: 8 }}>
               CSV 형식: month,equity,bond,gold,cash · 월은 YYYY-MM, 수익률은 1.2 또는 -3.4처럼 % 단위
             </div>
+            <div className="surface-note warning-note" style={{ marginTop: 8 }}>
+              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 다시 확인 가능한 웹 출처, 자산군별 최소 변동 형태가 모두 필요합니다.</span>
+            </div>
             <div className="btn-row" style={{ marginTop: 12 }}>
-              <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceConfirmed}
+              <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed}
                 onClick={saveEvidence}>CSV 검증하고 저장</button>
               {plan.historical_evidence.status !== "missing" && (
                 <button className="btn btn-secondary" disabled={working} onClick={clearEvidence}>검증 데이터 지우기</button>

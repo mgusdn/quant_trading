@@ -466,7 +466,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "historical_loss" | "behavior_record"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "historical_loss" | "goal_paths" | "behavior_record"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -567,6 +567,8 @@ export interface PortfolioHistoricalEvidence {
   status: "missing" | "invalid" | "limited" | "analyzed"
   data_quality: "missing" | "invalid" | "limited" | "sufficient"
   source_name: string | null
+  source_url: string | null
+  evidence_kind: "unverified" | "observed" | "hypothetical"
   saved_at: string | null
   return_currency: "KRW" | "USD" | null
   includes_distributions: boolean | null
@@ -575,6 +577,14 @@ export interface PortfolioHistoricalEvidence {
   observation_months: number
   minimum_months: number
   quality_issues: string[]
+  evidence_integrity: {
+    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed"
+    meets_large_allocation_standard: boolean
+    source_url_valid: boolean
+    unique_return_counts: Record<AssetClass, number>
+    all_asset_series_identical: boolean
+    message: string
+  }
   metrics: {
     total_return_pct: number
     cagr_pct: number

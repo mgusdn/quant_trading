@@ -12,6 +12,7 @@ from calendar import monthrange
 from datetime import date, datetime
 from statistics import median, pstdev
 from typing import Any
+from urllib.parse import urlparse
 
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
@@ -19,6 +20,7 @@ ASSET_CLASSES = ("equity", "bond", "gold", "cash")
 OPERATING_POLICY_VERSION = 2
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
+MIN_DISTINCT_RISKY_RETURNS = 6
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -774,10 +776,19 @@ def build_large_allocation_readiness(
 
     quality_ready = historical_evidence.get("data_quality") == "sufficient"
     months = int(historical_evidence.get("observation_months") or 0)
+    quality_issues = historical_evidence.get("quality_issues") or []
     quality_detail = (
         f"원화 기준 월별 총수익률 {months}개월을 검증했어요."
         if quality_ready else
-        f"원화 기준 월별 총수익률 120개월 이상이 필요해요. 현재 {months}개월이에요."
+        str(quality_issues[0] if quality_issues else "기간과 원화 기준을 확인해야 해요.")
+    )
+    evidence_integrity = historical_evidence.get("evidence_integrity", {})
+    integrity_status = evidence_integrity.get("status", "missing")
+    integrity_ready = integrity_status == "traceable_observed"
+    integrity_blocked = integrity_status in {"hypothetical", "suspicious"}
+    integrity_detail = str(
+        evidence_integrity.get("message")
+        or "실제 관측 자료 여부와 추적 가능한 웹 출처를 확인해야 해요."
     )
     history_guard = historical_evidence.get("historical_guard", {})
     history_status = history_guard.get("status")
@@ -849,6 +860,11 @@ def build_large_allocation_readiness(
             "detail": quality_detail,
         },
         {
+            "id": "evidence_integrity", "label": "실측 출처와 자료 형태",
+            "status": "passed" if integrity_ready else ("blocked" if integrity_blocked else "pending"),
+            "detail": integrity_detail,
+        },
+        {
             "id": "historical_loss", "label": "관측 손실 한도",
             "status": "passed" if history_ready else ("blocked" if history_blocked else "pending"),
             "detail": history_detail,
@@ -866,13 +882,16 @@ def build_large_allocation_readiness(
     ]
     checks_passed = sum(1 for criterion in criteria if criterion["status"] == "passed")
 
-    if not assessment_ready or not stress_ready or history_blocked or goal_blocked:
+    if (
+        not assessment_ready or not stress_ready or integrity_blocked
+        or history_blocked or goal_blocked
+    ):
         status = "blocked"
         headline = "큰 비중 투입을 검토할 단계가 아니에요"
         next_action = next(
             criterion["detail"] for criterion in criteria if criterion["status"] != "passed"
         )
-    elif not quality_ready or not history_ready or not goal_ready:
+    elif not quality_ready or not integrity_ready or not history_ready or not goal_ready:
         status = "evidence_needed"
         headline = "큰 비중 판단에 필요한 손실 증거가 부족해요"
         next_action = next(
@@ -1144,6 +1163,8 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "status": "missing",
         "data_quality": "missing",
         "source_name": None,
+        "source_url": None,
+        "evidence_kind": "unverified",
         "saved_at": None,
         "return_currency": None,
         "includes_distributions": None,
@@ -1154,6 +1175,14 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "quality_issues": [
             "배당·분배금 재투자를 포함한 월별 총수익률 CSV가 없어 장기 변동성과 낙폭을 검증하지 않았어요."
         ],
+        "evidence_integrity": {
+            "status": "missing",
+            "meets_large_allocation_standard": False,
+            "source_url_valid": False,
+            "unique_return_counts": {asset: 0 for asset in ASSET_CLASSES},
+            "all_asset_series_identical": False,
+            "message": "실제 관측 자료 여부와 추적 가능한 웹 출처를 아직 확인하지 않았어요.",
+        },
         "metrics": None,
         "historical_guard": {
             "status": "unavailable",
@@ -1213,6 +1242,83 @@ def _parse_month(value: Any) -> tuple[int, int]:
     except ValueError as exc:
         raise ValueError(f"month 값이 올바르지 않아요: {raw}") from exc
     return parsed.year, parsed.month
+
+
+def _assess_evidence_integrity(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    *,
+    evidence_kind: str,
+    source_url: str,
+) -> dict[str, Any]:
+    """수익률 자료가 큰 비중 판단에 쓸 최소한의 출처·형태 조건을 갖췄는지 본다.
+
+    이 검사는 원자료의 진위를 인증하지 않는다. 사용자가 실제 관측 자료라고 명시했고,
+    출처를 다시 찾을 수 있으며, 명백히 상수이거나 모든 자산군이 복제된 입력이 아닌지만
+    확인해 합성·가공 자료가 큰 비중 게이트를 여는 것을 막는다.
+    """
+    normalized_kind = str(evidence_kind or "unverified").strip().lower()
+    if normalized_kind not in {"unverified", "observed", "hypothetical"}:
+        raise ValueError("evidence_kind 는 observed 또는 hypothetical 이어야 해요.")
+
+    normalized_url = str(source_url or "").strip()
+    parsed_url = urlparse(normalized_url)
+    source_url_valid = parsed_url.scheme in {"http", "https"} and bool(parsed_url.netloc)
+    unique_return_counts = {
+        asset: len({round(asset_returns[asset], 8) for _, asset_returns in parsed_rows})
+        for asset in ASSET_CLASSES
+    }
+    all_asset_series_identical = all(
+        all(
+            math.isclose(asset_returns[asset], asset_returns["equity"], abs_tol=1e-12)
+            for asset in ASSET_CLASSES[1:]
+        )
+        for _, asset_returns in parsed_rows
+    )
+    risky_series_vary = all(
+        unique_return_counts[asset] >= MIN_DISTINCT_RISKY_RETURNS
+        for asset in ("equity", "bond", "gold")
+    )
+
+    if normalized_kind == "hypothetical":
+        status = "hypothetical"
+        message = (
+            "합성·가정·모델 자료는 분석 연습에는 사용할 수 있지만 실제 관측 손실 증거가 아니므로 "
+            "큰 비중 판단에는 사용하지 않아요."
+        )
+    elif normalized_kind != "observed" or not source_url_valid:
+        status = "unverified"
+        message = (
+            "실제 관측 자료라고 구분하고 다시 확인할 수 있는 http(s) 웹 출처를 입력해야 "
+            "큰 비중 판단 근거로 검토할 수 있어요."
+        )
+    elif all_asset_series_identical or not risky_series_vary:
+        status = "suspicious"
+        reasons = []
+        if all_asset_series_identical:
+            reasons.append("모든 자산군의 월별 수익률이 서로 동일")
+        if not risky_series_vary:
+            reasons.append(
+                f"주식·채권·금 중 고유 월수익률이 {MIN_DISTINCT_RISKY_RETURNS}개 미만"
+            )
+        message = (
+            ", ".join(reasons)
+            + "해 실제 시장 관측 자료 형태로 보기 어려워요. 원자료 열과 단위를 다시 확인하세요."
+        )
+    else:
+        status = "traceable_observed"
+        message = (
+            "실제 관측 자료라는 사용자 구분, 웹 출처, 자산군별 최소 변동 형태를 확인했어요. "
+            "원자료의 진위·정확성이나 미래 재현성을 독립 인증한 것은 아니에요."
+        )
+
+    return {
+        "status": status,
+        "meets_large_allocation_standard": status == "traceable_observed",
+        "source_url_valid": source_url_valid,
+        "unique_return_counts": unique_return_counts,
+        "all_asset_series_identical": all_asset_series_identical,
+        "message": message,
+    }
 
 
 def _next_month_key(value: tuple[int, int]) -> tuple[int, int]:
@@ -1456,6 +1562,8 @@ def analyze_total_return_history(
     source_name: str,
     includes_distributions: bool,
     return_currency: str,
+    evidence_kind: str = "unverified",
+    source_url: str = "",
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
     declared_loss_tolerance: str | None = None,
@@ -1541,6 +1649,12 @@ def analyze_total_return_history(
             raise ValueError(
                 f"월별 데이터가 연속적이지 않아요. {expected[0]:04d}-{expected[1]:02d} 데이터가 필요해요."
             )
+
+    evidence_integrity = _assess_evidence_integrity(
+        parsed_rows,
+        evidence_kind=evidence_kind,
+        source_url=source_url,
+    )
 
     balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
     curve = [1.0]
@@ -1694,6 +1808,8 @@ def analyze_total_return_history(
         "status": status,
         "data_quality": "sufficient" if status == "analyzed" else "limited",
         "source_name": str(source_name).strip(),
+        "source_url": str(source_url or "").strip() or None,
+        "evidence_kind": str(evidence_kind or "unverified").strip().lower(),
         "return_currency": currency,
         "includes_distributions": True,
         "period_from": months[0],
@@ -1701,6 +1817,7 @@ def analyze_total_return_history(
         "observation_months": len(monthly_returns),
         "minimum_months": minimum_months,
         "quality_issues": quality_issues,
+        "evidence_integrity": evidence_integrity,
         "metrics": {
             "total_return_pct": round(total_return, 4),
             "cagr_pct": round(cagr, 4),
@@ -1730,7 +1847,8 @@ def analyze_total_return_history(
             "사용자가 총수익이라고 확인한 월별 자료로 기본비중을 시작해 분기 말 5%p 이탈 때만 "
             "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 시장 조정 규칙은 적용하지 않아요. "
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
-            "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
+            "자료 형태 검사는 원자료 진위를 인증하지 않으며, 과거 성과는 미래 수익이나 "
+            "최대손실을 보장하지 않아요."
         ),
     }
 

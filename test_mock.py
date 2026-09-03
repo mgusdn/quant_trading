@@ -704,6 +704,27 @@ def _portfolio_total_return_rows(count=120, *, start_year=2016, start_month=1, v
     return rows
 
 
+def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=1):
+    patterns = {
+        "equity": [4, -2, 5, 1, 3, -1, 4, 0.5, 2, 3.5, -2.5, 2],
+        "bond": [0.6, 0.2, -0.4, 0.5, 0.1, 0.3, -0.2, 0.4, 0.2, 0.5, -0.1, 0.3],
+        "gold": [2, -1, 1.5, 0, 2.5, -2, 1, 3, -1.5, 1, 0.5, 2],
+        "cash": [0.15, 0.18, 0.2, 0.22, 0.25, 0.23, 0.2, 0.18, 0.16, 0.17, 0.19, 0.21],
+    }
+    rows = []
+    year, month = start_year, start_month
+    for index in range(count):
+        rows.append({
+            "month": f"{year:04d}-{month:02d}",
+            **{asset: values[index % 12] for asset, values in patterns.items()},
+        })
+        if month == 12:
+            year, month = year + 1, 1
+        else:
+            month += 1
+    return rows
+
+
 def test_portfolio_total_return_history_describes_observed_risk_and_guards_capital():
     rows = _portfolio_total_return_rows()
     for asset in portfolio.ASSET_CLASSES:
@@ -824,6 +845,58 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
         except ValueError as error:
             assert expected in str(error), error
     print("✅ portfolio.analyze_total_return_history: 120개월·원화 품질·분기 5%p·입력 검증 OK")
+
+
+def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data():
+    base_options = {
+        "source_name": "자료 형태 검사",
+        "includes_distributions": True,
+        "return_currency": "KRW",
+        "as_of": date(2026, 9, 4),
+    }
+    unverified = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016),
+        portfolio.BASE_ALLOCATIONS["moderate"], **base_options,
+    )
+    assert unverified["evidence_integrity"]["status"] == "unverified"
+
+    hypothetical = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="hypothetical", **base_options,
+    )
+    assert hypothetical["data_quality"] == "sufficient"
+    assert hypothetical["evidence_integrity"]["status"] == "hypothetical"
+    assert "분석 연습" in hypothetical["evidence_integrity"]["message"]
+
+    no_url = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed", **base_options,
+    )
+    assert no_url["evidence_integrity"]["status"] == "unverified"
+
+    copied = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        evidence_kind="observed", source_url="https://example.com/returns", **base_options,
+    )
+    assert copied["evidence_integrity"]["status"] == "suspicious"
+    assert copied["evidence_integrity"]["all_asset_series_identical"] is True
+    assert copied["evidence_integrity"]["meets_large_allocation_standard"] is False
+
+    observed = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        source_url="https://example.com/returns", **base_options,
+    )
+    integrity = observed["evidence_integrity"]
+    assert integrity["status"] == "traceable_observed"
+    assert integrity["source_url_valid"] is True
+    assert integrity["meets_large_allocation_standard"] is True
+    assert all(
+        integrity["unique_return_counts"][asset] >= portfolio.MIN_DISTINCT_RISKY_RETURNS
+        for asset in ("equity", "bond", "gold")
+    )
+    assert "독립 인증한 것은 아니" in integrity["message"]
+    print("✅ portfolio evidence integrity: 합성·출처 없음·복제 시계열 큰 비중 근거 차단 OK")
 
 
 def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts():
@@ -1017,8 +1090,9 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert "입력" in missing_amounts["next_action"]
 
     history = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
-        source_name="합성 검증", includes_distributions=True, return_currency="KRW",
+        _portfolio_observed_like_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="관측형 검증", source_url="https://example.com/returns",
+        evidence_kind="observed", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
         goal_target_krw=20_000_000, goal_monthly_contribution_krw=300_000,
@@ -1032,7 +1106,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         assessment, stress, history, three_reviews,
     )
     assert practice["status"] == "practice_period"
-    assert practice["checks_passed"] == 5
+    assert practice["checks_passed"] == 6
     assert practice["current_review_streak"] == 3
 
     four_reviews = portfolio.summarize_adherence([
@@ -1047,9 +1121,27 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
     assert eligible["status"] == "eligible_for_review"
     assert eligible["can_consider_large_allocation"] is True
-    assert eligible["checks_passed"] == eligible["checks_total"] == 6
+    assert eligible["checks_passed"] == eligible["checks_total"] == 7
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    suspicious_history = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="복제된 입력", source_url="https://example.com/returns",
+        evidence_kind="observed", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+        declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+        goal_target_krw=20_000_000, goal_monthly_contribution_krw=300_000,
+        goal_horizon_months=60,
+    )
+    suspicious_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, suspicious_history, four_reviews,
+    )
+    assert suspicious_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "evidence_integrity" and row["status"] == "blocked"
+        for row in suspicious_gate["criteria"]
+    )
 
     missed_goal_history = portfolio.analyze_total_return_history(
         _portfolio_total_return_rows(132, start_year=2015, value=0.0),
@@ -3242,6 +3334,7 @@ if __name__ == "__main__":
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
+    test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts()
     test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
