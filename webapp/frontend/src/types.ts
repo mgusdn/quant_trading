@@ -442,7 +442,27 @@ export interface PortfolioAdherence {
   completed_reviews: number
   followed_reviews: number
   current_streak: number
+  quarterly_streak: number
+  latest_reviewed_at: string | null
   message: string
+}
+
+export interface PortfolioLargeAllocationReadiness {
+  status: "blocked" | "evidence_needed" | "practice_period" | "eligible_for_review"
+  can_consider_large_allocation: boolean
+  headline: string
+  checks_passed: number
+  checks_total: number
+  required_review_streak: number
+  current_review_streak: number
+  criteria: Array<{
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "historical_loss" | "behavior_record"
+    label: string
+    status: "passed" | "pending" | "blocked"
+    detail: string
+  }>
+  next_action: string
+  guarantee_boundary: string
 }
 
 export interface PortfolioStressScenario {
@@ -532,6 +552,7 @@ export interface PortfolioPlanResponse {
     is_due: boolean
   }
   adherence: PortfolioAdherence
+  large_allocation_readiness: PortfolioLargeAllocationReadiness
   operating_policy: PortfolioOperatingPolicy
   contribution_plan: PortfolioContributionPlan
   stress_test: PortfolioStressTest

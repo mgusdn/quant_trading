@@ -21,6 +21,15 @@ const RISK_LABEL: Record<RiskLevel, string> = {
 const REGIME_LABEL = {
   risk_on: "위험선호", neutral: "중립", risk_off: "위험회피", unavailable: "데이터 확인 필요",
 }
+const LARGE_ALLOCATION_LABEL = {
+  blocked: "현재 보류",
+  evidence_needed: "증거 보완 필요",
+  practice_period: "규칙 연습 중",
+  eligible_for_review: "별도 검토 가능",
+}
+const READINESS_CRITERION_LABEL = {
+  passed: "통과", pending: "필요", blocked: "보류",
+}
 
 const DEFAULT_PROFILE: PortfolioProfile = {
   schema_version: 1,
@@ -469,6 +478,46 @@ export function PortfolioPage() {
             </div>
           )}
 
+          <div className={`card large-allocation-card ${plan.large_allocation_readiness.status}`}>
+            <div className="card-title">
+              <span>큰 비중 투입 검토 게이트</span>
+              <span className={`badge ${plan.large_allocation_readiness.status === "eligible_for_review" ? "accent" : "warning"}`}>
+                {LARGE_ALLOCATION_LABEL[plan.large_allocation_readiness.status]}
+              </span>
+            </div>
+            <div className="large-allocation-summary">
+              <div>
+                <strong>{plan.large_allocation_readiness.headline}</strong>
+                <span>{plan.large_allocation_readiness.checks_passed}/{plan.large_allocation_readiness.checks_total} 조건 통과</span>
+              </div>
+              <div className="readiness-track" role="progressbar"
+                aria-label={`큰 비중 검토 조건 ${plan.large_allocation_readiness.checks_passed}개 통과`}
+                aria-valuemin={0} aria-valuemax={plan.large_allocation_readiness.checks_total}
+                aria-valuenow={plan.large_allocation_readiness.checks_passed}>
+                <span style={{ width: `${plan.large_allocation_readiness.checks_passed / plan.large_allocation_readiness.checks_total * 100}%` }} />
+              </div>
+            </div>
+            <div className="readiness-criteria">
+              {plan.large_allocation_readiness.criteria.map((criterion) => (
+                <div className={`readiness-criterion ${criterion.status}`} key={criterion.id}>
+                  <div>
+                    <strong>{criterion.label}</strong>
+                    <span>{READINESS_CRITERION_LABEL[criterion.status]}</span>
+                  </div>
+                  <p>{criterion.detail}</p>
+                </div>
+              ))}
+            </div>
+            <div className="readiness-next">
+              <strong>다음 행동</strong>
+              <span>{plan.large_allocation_readiness.next_action}</span>
+            </div>
+            <div className="surface-note warning-note" style={{ marginTop: 10 }}>
+              <span className="surface-note-dot" />
+              <span>{plan.large_allocation_readiness.guarantee_boundary}</span>
+            </div>
+          </div>
+
           <div className="card">
             <div className="card-title">
               <span>위험등급 판정</span>
@@ -727,7 +776,7 @@ export function PortfolioPage() {
             </div>
             <div className="adherence-box">
               <strong>규칙 이행 기록 {plan.adherence.completed_reviews}회</strong>
-              <span>현재 연속 {plan.adherence.current_streak}회</span>
+              <span>연속 분기 {plan.adherence.quarterly_streak}회</span>
               <p>{plan.adherence.message}</p>
             </div>
             {plan.review.is_due && (

@@ -907,6 +907,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             can_invest=assessment["status"] == "ready",
         )
         historical_evidence = _portfolio_evidence_analysis(saved, allocation["strategic"])
+        adherence = portfolio.summarize_adherence(saved.get("review_history"))
+        large_allocation_readiness = portfolio.build_large_allocation_readiness(
+            assessment, stress_test, historical_evidence, adherence, review,
+        )
         fixed_shock_ready = stress_test["capital_guard"]["status"] == "within_limits"
         historical_conflict = (
             historical_evidence["historical_guard"]["status"] == "over_observed_limits"
@@ -980,7 +984,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             "allocation": allocation,
             "market_regime": market_regime,
             "review": review,
-            "adherence": portfolio.summarize_adherence(saved.get("review_history")),
+            "adherence": adherence,
+            "large_allocation_readiness": large_allocation_readiness,
             "operating_policy": portfolio.build_operating_policy(
                 saved, assessment["confirmed_risk_level"],
             ),

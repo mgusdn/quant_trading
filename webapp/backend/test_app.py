@@ -1087,6 +1087,8 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert body["stress_test"]["worst_scenario_id"] == "diversification_failure"
     assert "최대손실 보장" in body["stress_test"]["method_note"]
     assert body["stress_test"]["capital_guard"]["status"] == "over_limits"
+    assert body["large_allocation_readiness"]["status"] == "blocked"
+    assert body["large_allocation_readiness"]["can_consider_large_allocation"] is False
     assert body["stress_test"]["capital_guard"]["fixed_shock_reference_principal_krw"] == 7448789
     assert any("전체 금액 투입은 보류" in warning for warning in body["warnings"])
     assert len(body["instruments"]) == 7
@@ -1147,6 +1149,7 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert response.status_code == 200, response.text
     account_body = response.json()["account"]
     assert response.json()["stress_test"]["capital_guard"]["status"] == "within_limits"
+    assert response.json()["large_allocation_readiness"]["status"] == "evidence_needed"
     assert account_body["connected"] is True and account_body["actionable"] is True
     assert account_body["current_weights"]["equity"] == 80.0
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
@@ -1218,6 +1221,45 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
     print("✅ /api/portfolio-plan: 투자 준비 단계에서는 ETF·금액 제안 모두 차단 OK")
 
 
+def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews():
+    review_history = [
+        {"reviewed_at": reviewed_at, "rules_followed": True}
+        for reviewed_at in ("2025-10-01", "2026-01-01", "2026-04-01", "2026-07-01")
+    ]
+    profile = _portfolio_profile(
+        experience_level="over_3y", max_loss_budget_krw=4_000_000,
+        review_history=review_history, last_reviewed_at="2026-07-01",
+    )
+    evidence = {
+        "source_name": "합성 안정 경로", "return_currency": "KRW",
+        "includes_distributions": True, "rows": _portfolio_evidence_rows(),
+        "saved_at": "2026-09-04T10:00:00+09:00",
+    }
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert response.status_code == 200, response.text
+    gate = response.json()["large_allocation_readiness"]
+    assert gate["status"] == "eligible_for_review"
+    assert gate["can_consider_large_allocation"] is True
+    assert gate["checks_passed"] == gate["checks_total"] == 5
+    assert gate["current_review_streak"] == gate["required_review_streak"] == 4
+    assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 충분한 증거·4회 준수 후에만 큰 비중 별도 검토 게이트 OK")
+
+
 def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
     evidence_rows = _portfolio_evidence_rows()
@@ -1252,6 +1294,8 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     body = response.json()
     assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
     assert body["historical_evidence"]["historical_guard"]["status"] == "over_observed_limits"
+    assert body["large_allocation_readiness"]["status"] == "blocked"
+    assert body["large_allocation_readiness"]["can_consider_large_allocation"] is False
     assert body["historical_evidence"]["historical_guard"]["observed_loss_amount_krw"] == 5_000_000
     assert body["contribution_plan"]["status"] == "blocked"
     assert body["account"]["actionable"] is False and body["account"]["suggestions"] == []
@@ -1360,6 +1404,7 @@ if __name__ == "__main__":
     test_portfolio_plan_connected_account_classifies_and_suggests()
     test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
+    test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews()
     test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     print("\n모든 웹 백엔드 테스트 통과 🎉")

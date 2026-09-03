@@ -498,7 +498,8 @@ def test_portfolio_contribution_policy_and_adherence_history():
     ])
     assert adherence == {
         "completed_reviews": 3, "followed_reviews": 2, "current_streak": 1,
-        "message": "최근 1회 연속으로 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
+        "quarterly_streak": 1, "latest_reviewed_at": "2026-07-01",
+        "message": "최근 1개 연속 분기에서 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
     }
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
 
@@ -702,6 +703,102 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
         except ValueError as error:
             assert expected in str(error), error
     print("✅ portfolio.analyze_total_return_history: 120개월·원화 품질·분기 5%p·입력 검증 OK")
+
+
+def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior():
+    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
+    assessment = portfolio.assess_profile(profile)
+    stress = portfolio.build_stress_test(
+        10_000_000, portfolio.BASE_ALLOCATIONS["aggressive"],
+        max_loss_budget_krw=4_000_000, declared_loss_tolerance="over_25",
+    )
+    no_history = portfolio.build_large_allocation_readiness(
+        assessment, stress, portfolio.missing_total_return_evidence(),
+        portfolio.summarize_adherence(None),
+    )
+    assert no_history["status"] == "evidence_needed"
+    assert no_history["can_consider_large_allocation"] is False
+    assert no_history["checks_passed"] == 2
+
+    missing_amounts = portfolio.build_large_allocation_readiness(
+        assessment,
+        portfolio.build_stress_test(0, portfolio.BASE_ALLOCATIONS["aggressive"]),
+        portfolio.missing_total_return_evidence(),
+        portfolio.summarize_adherence(None),
+    )
+    assert missing_amounts["status"] == "blocked"
+    assert "입력" in missing_amounts["next_action"]
+
+    history = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="합성 검증", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+        declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+    )
+    three_reviews = portfolio.summarize_adherence([
+        {"reviewed_at": f"2026-0{month}-01", "rules_followed": True}
+        for month in (1, 4, 7)
+    ])
+    practice = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, three_reviews,
+    )
+    assert practice["status"] == "practice_period"
+    assert practice["checks_passed"] == 4
+    assert practice["current_review_streak"] == 3
+
+    four_reviews = portfolio.summarize_adherence([
+        {"reviewed_at": f"2025-{month:02d}-01", "rules_followed": True}
+        for month in (1, 4, 7, 10)
+    ])
+    eligible = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews,
+    )
+    assert eligible["status"] == "eligible_for_review"
+    assert eligible["can_consider_large_allocation"] is True
+    assert eligible["checks_passed"] == eligible["checks_total"] == 5
+    assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
+    assert "투입 권고" not in eligible["headline"]
+
+    stale_review = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews, {"is_due": True},
+    )
+    assert stale_review["status"] == "practice_period"
+    assert "최신 점검" in stale_review["next_action"]
+
+    same_quarter = portfolio.summarize_adherence([
+        {"reviewed_at": "2026-01-01", "rules_followed": True},
+        {"reviewed_at": "2026-02-01", "rules_followed": True},
+    ])
+    assert same_quarter["current_streak"] == 2
+    assert same_quarter["quarterly_streak"] == 1
+
+    loss_rows = _portfolio_total_return_rows()
+    for asset in portfolio.ASSET_CLASSES:
+        loss_rows[60][asset] = -50.0
+    conflicting_history = portfolio.analyze_total_return_history(
+        loss_rows, portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="합성 손실", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+        declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+    )
+    blocked = portfolio.build_large_allocation_readiness(
+        assessment, stress, conflicting_history, four_reviews,
+    )
+    assert blocked["status"] == "blocked"
+    assert blocked["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "historical_loss" and row["status"] == "blocked"
+        for row in blocked["criteria"]
+    )
+
+    try:
+        portfolio.build_large_allocation_readiness(
+            assessment, stress, history, four_reviews, required_review_streak=0,
+        )
+        raise AssertionError("규칙 준수 요구 횟수는 1 이상이어야 해요")
+    except ValueError as error:
+        assert "1 이상" in str(error)
+    print("✅ portfolio.build_large_allocation_readiness: 준비·충격·과거손실·4분기 게이트 OK")
 
 
 def test_portfolio_account_classification_threshold_and_safety_blocks():
@@ -2816,6 +2913,7 @@ if __name__ == "__main__":
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
+    test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_sma()
     test_ma_crossover_round_trip()

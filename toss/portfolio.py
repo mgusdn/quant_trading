@@ -501,15 +501,166 @@ def summarize_adherence(review_history: list[dict[str, Any]] | None) -> dict[str
         if not bool(row.get("rules_followed")):
             break
         streak += 1
+
+    # 한 분기에 여러 번 기록해도 큰 비중 게이트를 빠르게 통과할 수 없도록
+    # 각 분기의 마지막 기록만 사용하고 연속된 분기인지도 확인한다.
+    quarterly_records: dict[int, dict[str, Any]] = {}
+    for row in history:
+        try:
+            reviewed = date.fromisoformat(str(row.get("reviewed_at", ""))[:10])
+        except ValueError:
+            continue
+        quarter_index = reviewed.year * 4 + (reviewed.month - 1) // 3
+        quarterly_records[quarter_index] = row
+    quarterly_streak = 0
+    previous_quarter: int | None = None
+    for quarter_index, row in sorted(quarterly_records.items(), reverse=True):
+        if previous_quarter is not None and previous_quarter - quarter_index != 1:
+            break
+        if not bool(row.get("rules_followed")):
+            break
+        quarterly_streak += 1
+        previous_quarter = quarter_index
     if not history:
         message = "아직 첫 분기 점검 전이에요. 수익률이 아니라 규칙을 지킨 기록을 쌓아가세요."
-    elif streak:
-        message = f"최근 {streak}회 연속으로 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요."
+    elif quarterly_streak:
+        message = (
+            f"최근 {quarterly_streak}개 연속 분기에서 운용 규칙을 지켰어요. "
+            "이 기록이 예측보다 믿을 만한 근거예요."
+        )
     else:
-        message = "최근 점검에서 규칙 이탈이 있었어요. 투자금 확대보다 원인을 먼저 기록하세요."
+        message = "최근 분기 점검에서 규칙 이탈이 있었어요. 투자금 확대보다 원인을 먼저 기록하세요."
     return {
         "completed_reviews": len(history), "followed_reviews": followed,
-        "current_streak": streak, "message": message,
+        "current_streak": streak,
+        "quarterly_streak": quarterly_streak,
+        "latest_reviewed_at": str(history[-1].get("reviewed_at")) if history else None,
+        "message": message,
+    }
+
+
+def build_large_allocation_readiness(
+    assessment: dict[str, Any],
+    stress_test: dict[str, Any],
+    historical_evidence: dict[str, Any],
+    adherence: dict[str, Any],
+    review_schedule: dict[str, Any] | None = None,
+    *,
+    required_review_streak: int = 4,
+) -> dict[str, Any]:
+    """큰 비중 투입을 '안전'으로 판정하지 않고 사전 검토 조건만 고정한다.
+
+    특정 수익률을 예측하지 않으며, 한 해의 사용자 자체 점검 기록을 요구하는
+    `required_review_streak=4`는 제품 내부의 보수적 운용 정책이지 수익 보장 근거가 아니다.
+    """
+    if required_review_streak < 1:
+        raise ValueError("required_review_streak 는 1 이상이어야 해요.")
+
+    assessment_ready = assessment.get("status") == "ready"
+    assessment_detail = (
+        "비상금·3년 내 사용 자금·고금리 부채·투자기간 조건을 통과했어요."
+        if assessment_ready else
+        "투자 준비 항목을 먼저 해결해야 해요."
+    )
+    stress_status = stress_test.get("capital_guard", {}).get("status")
+    stress_ready = stress_status == "within_limits"
+    stress_blocked = stress_status in {"blocked", "over_limits"}
+    stress_detail = str(stress_test.get("capital_guard", {}).get("message") or "손실 기준을 확인하세요.")
+
+    quality_ready = historical_evidence.get("data_quality") == "sufficient"
+    months = int(historical_evidence.get("observation_months") or 0)
+    quality_detail = (
+        f"원화 기준 월별 총수익률 {months}개월을 검증했어요."
+        if quality_ready else
+        f"원화 기준 월별 총수익률 120개월 이상이 필요해요. 현재 {months}개월이에요."
+    )
+    history_guard = historical_evidence.get("historical_guard", {})
+    history_status = history_guard.get("status")
+    history_ready = history_status == "within_observed_history"
+    history_blocked = history_status == "over_observed_limits"
+    history_detail = str(history_guard.get("message") or "과거 손실과 내 손실 기준을 비교해야 해요.")
+
+    current_streak = int(adherence.get("quarterly_streak", adherence.get("current_streak")) or 0)
+    review_fresh = not bool(review_schedule and review_schedule.get("is_due"))
+    behavior_ready = current_streak >= required_review_streak and review_fresh
+    behavior_detail = (
+        f"최근 {current_streak}회 연속 분기 점검에서 운용 규칙을 지켰어요."
+        if behavior_ready else
+        (
+            f"예정된 분기 점검일이 지났어요. 최신 점검을 먼저 기록하세요."
+            if not review_fresh else
+            f"서로 다른 연속 분기에서 규칙을 {required_review_streak}회 지켜야 해요. "
+            f"현재 연속 {current_streak}회예요."
+        )
+    )
+
+    criteria = [
+        {
+            "id": "protected_capital", "label": "생활·단기자금 분리",
+            "status": "passed" if assessment_ready else "blocked",
+            "detail": assessment_detail,
+        },
+        {
+            "id": "fixed_shock", "label": "고정 충격과 손실예산",
+            "status": "passed" if stress_ready else ("blocked" if stress_blocked else "pending"),
+            "detail": stress_detail,
+        },
+        {
+            "id": "history_quality", "label": "과거 총수익 자료",
+            "status": "passed" if quality_ready else "pending",
+            "detail": quality_detail,
+        },
+        {
+            "id": "historical_loss", "label": "관측 손실 한도",
+            "status": "passed" if history_ready else ("blocked" if history_blocked else "pending"),
+            "detail": history_detail,
+        },
+        {
+            "id": "behavior_record", "label": "분기 규칙 준수 기록",
+            "status": "passed" if behavior_ready else "pending",
+            "detail": behavior_detail,
+        },
+    ]
+    checks_passed = sum(1 for criterion in criteria if criterion["status"] == "passed")
+
+    if not assessment_ready or not stress_ready or history_blocked:
+        status = "blocked"
+        headline = "큰 비중 투입을 검토할 단계가 아니에요"
+        next_action = next(
+            criterion["detail"] for criterion in criteria if criterion["status"] != "passed"
+        )
+    elif not quality_ready or not history_ready:
+        status = "evidence_needed"
+        headline = "큰 비중 판단에 필요한 손실 증거가 부족해요"
+        next_action = next(
+            criterion["detail"] for criterion in criteria if criterion["status"] == "pending"
+        )
+    elif not behavior_ready:
+        status = "practice_period"
+        headline = "금액보다 먼저 규칙을 지킨 기록을 쌓으세요"
+        next_action = behavior_detail
+    else:
+        status = "eligible_for_review"
+        headline = "큰 비중 투입을 별도로 검토할 사전 조건을 충족했어요"
+        next_action = (
+            "투입 직전에 프로필·보호자금·손실예산을 다시 확인하고, "
+            "필요하면 독립적인 자격을 갖춘 전문가와 상담하세요."
+        )
+
+    return {
+        "status": status,
+        "can_consider_large_allocation": status == "eligible_for_review",
+        "headline": headline,
+        "checks_passed": checks_passed,
+        "checks_total": len(criteria),
+        "required_review_streak": required_review_streak,
+        "current_review_streak": current_streak,
+        "criteria": criteria,
+        "next_action": next_action,
+        "guarantee_boundary": (
+            "이 게이트는 큰 비중이 안전하다는 판정이 아니며, 원금·수익률·미래 최대손실을 "
+            "보장하지 않아요. 사전 검토 조건을 누락하지 않게 하는 절차 가드예요."
+        ),
     }
 
 
