@@ -760,6 +760,13 @@ export function PortfolioPage() {
                   {plan.historical_evidence.source_url && plan.historical_evidence.evidence_integrity.source_url_valid && (
                     <> · <a href={plan.historical_evidence.source_url} target="_blank" rel="noreferrer">원자료 출처</a></>
                   )}</span>
+                {plan.historical_evidence.evaluated_weights && (
+                  <span>검증 비중 · {ASSET_ORDER.map((asset) =>
+                    `${ASSET_LABEL[asset]} ${plan.historical_evidence.evaluated_weights?.[asset].toFixed(0)}%`,
+                  ).join(" · ")}
+                    {plan.historical_evidence.evaluation_basis === "final_target" && " · 시장 조정 포함 최종 목표"}
+                  </span>
+                )}
               </div>
             )}
             <div className={`historical-guard ${plan.historical_evidence.evidence_integrity.meets_large_allocation_standard

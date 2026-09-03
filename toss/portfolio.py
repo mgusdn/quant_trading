@@ -1165,6 +1165,8 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "source_name": None,
         "source_url": None,
         "evidence_kind": "unverified",
+        "evaluation_basis": "unavailable",
+        "evaluated_weights": None,
         "saved_at": None,
         "return_currency": None,
         "includes_distributions": None,
@@ -1384,9 +1386,10 @@ def _analyze_historical_goal_paths(
         "last_window_from": None,
         "last_window_to": None,
         "methodology_note": (
-            "각 과거 시작월에 같은 초기금·월말 적립금·기본비중을 적용하고, 부족 자산군 우선 적립과 "
+            "각 과거 시작월에 같은 초기금·월말 적립금·검증비중을 적용하고, 부족 자산군 우선 적립과 "
             "분기 5%p 리밸런싱을 가정한 명목 원화 경로예요. 서로 겹치는 경로는 독립 표본이 아니며 "
-            "세금·거래비용·물가·시장 조정은 제외했어요. 연 1%는 실제 비용 추정치가 아니라 저장된 "
+            "세금·거래비용·물가와 과거 시점별 시장 조정 신호는 제외했어요. 연 1%는 실제 비용 "
+            "추정치가 아니라 저장된 "
             "총수익률에서 매년 추가로 차감하는 제품 내부의 지속비용 충격이에요. 관측 비용 여유와 "
             "도달률은 미래 달성확률이나 수익 보장이 아니고, 미달 시 위험등급 상향보다 "
             "적립금·기간·목표금액과 실제 상품 비용을 먼저 조정해야 해요."
@@ -1564,6 +1567,7 @@ def analyze_total_return_history(
     return_currency: str,
     evidence_kind: str = "unverified",
     source_url: str = "",
+    evaluation_basis: str = "provided_target",
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
     declared_loss_tolerance: str | None = None,
@@ -1575,7 +1579,7 @@ def analyze_total_return_history(
     threshold_pct: float = 5.0,
     as_of: date | None = None,
 ) -> dict[str, Any]:
-    """사용자 제공 월별 총수익률로 고정 기본비중의 과거 위험만 기술한다.
+    """사용자 제공 월별 총수익률로 입력된 목표비중의 과거 위험만 기술한다.
 
     매월 자산별 총수익을 반영하고 분기 말에 5%p 이상 이탈했을 때만 목표비중으로
     되돌린다. 이 결과로 파라미터나 비중을 최적화하지 않는다.
@@ -1597,6 +1601,8 @@ def analyze_total_return_history(
         raise ValueError("minimum_goal_windows 는 1 이상이어야 해요.")
     if threshold_pct < 0:
         raise ValueError("threshold_pct 는 0 이상이어야 해요.")
+    if evaluation_basis not in {"provided_target", "strategic", "final_target"}:
+        raise ValueError("evaluation_basis 값이 올바르지 않아요.")
     if len(rows) < 12:
         raise ValueError(f"월별 총수익률이 최소 12개 필요해요. 현재 {len(rows)}개예요.")
     if len(rows) > 1200:
@@ -1804,12 +1810,21 @@ def analyze_total_return_history(
         threshold_pct=threshold_pct,
         minimum_windows=minimum_goal_windows,
     )
+    evaluation_intro = (
+        "사용자가 총수익이라고 확인한 월별 자료에 현재 시장 조정을 포함한 최종 목표비중을 "
+        if evaluation_basis == "final_target" else
+        "사용자가 총수익이라고 확인한 월별 자료에 입력된 검증비중을 "
+    )
     return {
         "status": status,
         "data_quality": "sufficient" if status == "analyzed" else "limited",
         "source_name": str(source_name).strip(),
         "source_url": str(source_url or "").strip() or None,
         "evidence_kind": str(evidence_kind or "unverified").strip().lower(),
+        "evaluation_basis": evaluation_basis,
+        "evaluated_weights": {
+            asset: float(target_weights[asset]) for asset in ASSET_CLASSES
+        },
         "return_currency": currency,
         "includes_distributions": True,
         "period_from": months[0],
@@ -1844,8 +1859,10 @@ def analyze_total_return_history(
         },
         "goal_history": goal_history,
         "methodology_note": (
-            "사용자가 총수익이라고 확인한 월별 자료로 기본비중을 시작해 분기 말 5%p 이탈 때만 "
-            "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 시장 조정 규칙은 적용하지 않아요. "
+            evaluation_intro
+            + "적용해 분기 말 5%p 이탈 때만 "
+            "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 과거 시점별 시장 조정 신호를 "
+            "재현한 동적 백테스트는 아니에요. "
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             "자료 형태 검사는 원자료 진위를 인증하지 않으며, 과거 성과는 미래 수익이나 "
             "최대손실을 보장하지 않아요."

@@ -785,6 +785,7 @@ def _portfolio_evidence_analysis(
             source_name=raw.get("source_name", ""),
             source_url=raw.get("source_url", ""),
             evidence_kind=raw.get("evidence_kind", "unverified"),
+            evaluation_basis="final_target",
             includes_distributions=raw.get("includes_distributions") is True,
             return_currency=raw.get("return_currency", ""),
             investable_assets_krw=saved_profile.get("investable_assets_krw", 0),
@@ -866,7 +867,9 @@ def api_portfolio_evidence() -> dict[str, Any]:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
         risk_level = assessment["confirmed_risk_level"]
-        weights = portfolio.BASE_ALLOCATIONS[risk_level]
+        weights = portfolio.target_allocation(
+            risk_level, _load_market_regime()["regime"],
+        )["final"]
         return {"evidence": _portfolio_evidence_analysis(saved, weights, risk_level)}
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -879,13 +882,16 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         if saved is None:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
-        weights = portfolio.BASE_ALLOCATIONS[assessment["confirmed_risk_level"]]
+        weights = portfolio.target_allocation(
+            assessment["confirmed_risk_level"], _load_market_regime()["regime"],
+        )["final"]
         payload = _model_dict(req)
         analysis = portfolio.analyze_total_return_history(
             payload["rows"], weights,
             source_name=payload["source_name"],
             source_url=payload.get("source_url", ""),
             evidence_kind=payload["evidence_kind"],
+            evaluation_basis="final_target",
             includes_distributions=payload["includes_distributions"],
             return_currency=payload["return_currency"],
             investable_assets_krw=saved.get("investable_assets_krw", 0),
@@ -949,7 +955,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             can_invest=assessment["status"] == "ready",
         )
         historical_evidence = _portfolio_evidence_analysis(
-            saved, allocation["strategic"], assessment["confirmed_risk_level"],
+            saved, allocation["final"], assessment["confirmed_risk_level"],
         )
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,

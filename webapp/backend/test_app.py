@@ -1409,6 +1409,58 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     print("✅ /api/portfolio-plan: 정책 변경 시 이전 4분기 제외 + 새 기준점 즉시 기록 가능 OK")
 
 
+def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights():
+    profile = _portfolio_profile(
+        experience_level="over_3y", max_loss_budget_krw=3_500_000,
+        horizon_years=10,
+    )
+    evidence_rows = _portfolio_observed_like_evidence_rows()
+    evidence_rows[60]["equity"] = -40.0
+    evidence = {
+        "source_name": "관측형 최종비중 검사", "return_currency": "KRW",
+        "source_url": "https://example.com/monthly-total-returns",
+        "evidence_kind": "observed", "includes_distributions": True,
+        "rows": evidence_rows, "saved_at": "2026-09-04T10:00:00+09:00",
+    }
+    regime = {
+        "regime": "risk_on", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 위험선호", "policy_note": "테스트 정책", "evidence": [],
+    }
+    strategic = portfolio.BASE_ALLOCATIONS["aggressive"]
+    final_weights = portfolio.target_allocation("aggressive", "risk_on")["final"]
+    strategic_history = portfolio.analyze_total_return_history(
+        evidence_rows, strategic, source_name=evidence["source_name"],
+        source_url=evidence["source_url"], evidence_kind="observed",
+        includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=3_500_000,
+        declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+        evaluation_basis="strategic",
+    )
+    assert strategic_history["historical_guard"]["status"] == "within_observed_history"
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    history = body["historical_evidence"]
+    assert body["allocation"]["strategic"] == strategic
+    assert body["allocation"]["final"] == final_weights
+    assert history["evaluation_basis"] == "final_target"
+    assert history["evaluated_weights"] == final_weights
+    assert history["metrics"]["max_drawdown_pct"] > strategic_history["metrics"]["max_drawdown_pct"]
+    assert history["historical_guard"]["status"] == "over_observed_limits"
+    assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
+    assert body["large_allocation_readiness"]["status"] == "blocked"
+    assert body["contribution_plan"]["status"] == "blocked"
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 시장 조정 후 최종비중으로 과거 손실·목표 경로 검증 OK")
+
+
 def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
     evidence_rows = _portfolio_observed_like_evidence_rows(120, start_year=2016)
@@ -1598,6 +1650,7 @@ if __name__ == "__main__":
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
     test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews()
     test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_baseline()
+    test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
     test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     test_portfolio_review_endpoint_rejects_records_before_next_quarter()

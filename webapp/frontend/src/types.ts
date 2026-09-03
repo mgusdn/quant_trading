@@ -569,6 +569,8 @@ export interface PortfolioHistoricalEvidence {
   source_name: string | null
   source_url: string | null
   evidence_kind: "unverified" | "observed" | "hypothetical"
+  evaluation_basis: "unavailable" | "provided_target" | "strategic" | "final_target"
+  evaluated_weights: Record<AssetClass, number> | null
   saved_at: string | null
   return_currency: "KRW" | "USD" | null
   includes_distributions: boolean | null

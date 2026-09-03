@@ -741,6 +741,8 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     )
     metrics = result["metrics"]
     assert result["status"] == "analyzed" and result["data_quality"] == "sufficient"
+    assert result["evaluation_basis"] == "provided_target"
+    assert result["evaluated_weights"] == portfolio.BASE_ALLOCATIONS["moderate"]
     assert result["period_from"] == "2016-01" and result["period_to"] == "2025-12"
     assert result["observation_months"] == 120
     assert metrics["max_drawdown_pct"] == 20.0
@@ -1006,6 +1008,16 @@ def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_start
         raise AssertionError("최소 시작월 수 0은 거부해야 해요")
     except ValueError as error:
         assert "1 이상" in str(error)
+    try:
+        portfolio.analyze_total_return_history(
+            _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+            source_name="잘못된 기준", includes_distributions=True,
+            return_currency="KRW", evaluation_basis="optimized",
+            as_of=date(2026, 9, 4),
+        )
+        raise AssertionError("알 수 없는 검증비중 기준은 거부해야 해요")
+    except ValueError as error:
+        assert "evaluation_basis" in str(error)
     print("✅ portfolio goal history: 전체 목표기간·12개 시작월·미달 경로 우선 검증 OK")
 
 
