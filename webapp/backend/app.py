@@ -706,6 +706,8 @@ class PortfolioProfileRequest(BaseModel):
     loss_reaction: Literal["sell_all", "sell_some", "hold", "buy_more"]
     experience_level: Literal["none", "under_3y", "over_3y"]
     target_amount_krw: float = Field(default=0, ge=0)
+    target_amount_basis: Literal["today", "future_nominal"] = "future_nominal"
+    inflation_assumption_pct: float = Field(default=0, ge=0, le=20)
     monthly_contribution_krw: float = Field(default=0, ge=0)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     investable_assets_krw: float = Field(default=0, ge=0)
@@ -780,6 +782,7 @@ def _portfolio_evidence_analysis(
         raw = portfolio_evidence_store.load()
         if raw is None:
             return portfolio.missing_total_return_evidence()
+        goal_target = portfolio.resolve_goal_target(saved_profile)
         result = portfolio.analyze_total_return_history(
             raw.get("rows", []), target_weights,
             source_name=raw.get("source_name", ""),
@@ -791,7 +794,7 @@ def _portfolio_evidence_analysis(
             investable_assets_krw=saved_profile.get("investable_assets_krw", 0),
             max_loss_budget_krw=saved_profile.get("max_loss_budget_krw", 0),
             declared_loss_tolerance=saved_profile.get("max_loss_tolerance"),
-            goal_target_krw=saved_profile.get("target_amount_krw", 0),
+            goal_target_krw=goal_target["effective_target_amount_krw"],
             goal_monthly_contribution_krw=saved_profile.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved_profile.get("horizon_years") or 0) * 12,
         )
@@ -886,6 +889,7 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             assessment["confirmed_risk_level"], _load_market_regime()["regime"],
         )["final"]
         payload = _model_dict(req)
+        goal_target = portfolio.resolve_goal_target(saved)
         analysis = portfolio.analyze_total_return_history(
             payload["rows"], weights,
             source_name=payload["source_name"],
@@ -897,7 +901,7 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             investable_assets_krw=saved.get("investable_assets_krw", 0),
             max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
             declared_loss_tolerance=saved.get("max_loss_tolerance"),
-            goal_target_krw=saved.get("target_amount_krw", 0),
+            goal_target_krw=goal_target["effective_target_amount_krw"],
             goal_monthly_contribution_krw=saved.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved.get("horizon_years") or 0) * 12,
         )

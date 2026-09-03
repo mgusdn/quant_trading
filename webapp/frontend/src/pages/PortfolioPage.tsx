@@ -72,6 +72,8 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   loss_reaction: "sell_some",
   experience_level: "none",
   target_amount_krw: 0,
+  target_amount_basis: "today",
+  inflation_assumption_pct: 2,
   monthly_contribution_krw: 0,
   monthly_contribution_day: 25,
   investable_assets_krw: 0,
@@ -202,12 +204,36 @@ function ProfileForm({
           </select>
         </div>
         <div className="field">
-          <label htmlFor="portfolio-target-amount">목표 시점의 명목금액</label>
+          <label htmlFor="portfolio-target-basis">목표금액 기준</label>
+          <select id="portfolio-target-basis" value={value.target_amount_basis}
+            onChange={(e) => set("target_amount_basis", e.target.value as PortfolioProfile["target_amount_basis"])}>
+            <option value="today">오늘의 구매력 기준</option>
+            <option value="future_nominal">목표 시점 명목금액</option>
+          </select>
+          <small className="hint">장기 목표의 물가 영향을 빠뜨리지 않도록 기준을 명시합니다.</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-target-amount">
+            {value.target_amount_basis === "today" ? "오늘 가치 목표금액" : "목표 시점의 명목금액"}
+          </label>
           <input id="portfolio-target-amount" type="number" min={0} step={1000000}
             value={value.target_amount_krw}
             onChange={(e) => set("target_amount_krw", Number(e.target.value))} />
-          <small className="hint">물가를 고려해 직접 정한 미래 원화금액 · 0원이면 나중에 설정</small>
+          <small className="hint">
+            {value.target_amount_basis === "today"
+              ? "지금 이 금액으로 살 수 있는 수준 · 0원이면 나중에 설정"
+              : "물가를 이미 고려해 직접 정한 미래 원화금액 · 0원이면 나중에 설정"}
+          </small>
         </div>
+        {value.target_amount_basis === "today" && (
+          <div className="field">
+            <label htmlFor="portfolio-inflation">연 물가 가정</label>
+            <input id="portfolio-inflation" type="number" min={0} max={20} step={0.1}
+              value={value.inflation_assumption_pct}
+              onChange={(e) => set("inflation_assumption_pct", Number(e.target.value))} />
+            <small className="hint">직접 정한 계획 시나리오 · 물가 예측이나 보장 아님</small>
+          </div>
+        )}
         <div className="field">
           <label htmlFor="portfolio-emergency">비상금 보유 기간</label>
           <select id="portfolio-emergency" value={value.emergency_fund_months}
@@ -358,6 +384,9 @@ export function PortfolioPage() {
           setProfile({
             ...DEFAULT_PROFILE,
             ...response.profile,
+            // 기준 필드가 없던 기존 프로필은 당시 의미였던 미래 명목금액으로 유지한다.
+            target_amount_basis: response.profile.target_amount_basis ?? "future_nominal",
+            inflation_assumption_pct: response.profile.inflation_assumption_pct ?? 0,
             classification_overrides: response.profile.classification_overrides ?? {},
           })
           setAssessment(response.assessment)
@@ -617,7 +646,17 @@ export function PortfolioPage() {
             </div>
             {plan.goal_funding.target_amount_krw > 0 && (
               <div className="goal-funding-grid">
-                <div><span>목표 시점 명목금액</span><strong>{formatWon(plan.goal_funding.target_amount_krw)}</strong></div>
+                {plan.goal_funding.target_amount_basis === "today" && (
+                  <>
+                    <div><span>오늘 가치 목표금액</span><strong>{formatWon(plan.goal_funding.input_target_amount_krw)}</strong></div>
+                    <div><span>사용자 물가 가정</span><strong>{plan.goal_funding.inflation_assumption_pct.toFixed(1)}%/년</strong></div>
+                    <div><span>목표 시점 명목금액</span><strong>{formatWon(plan.goal_funding.effective_target_amount_krw)}</strong></div>
+                    <div><span>구매력 환산 증가액</span><strong>{formatWon(plan.goal_funding.inflation_adjustment_amount_krw)}</strong></div>
+                  </>
+                )}
+                {plan.goal_funding.target_amount_basis === "future_nominal" && (
+                  <div><span>목표 시점 명목금액</span><strong>{formatWon(plan.goal_funding.effective_target_amount_krw)}</strong></div>
+                )}
                 <div><span>수익률 0% 경로</span><strong>{formatWon(plan.goal_funding.zero_return_amount_krw)}</strong></div>
                 <div><span>0% 가정 부족액</span><strong>{formatWon(plan.goal_funding.zero_return_gap_krw)}</strong></div>
                 <div><span>0% 가정 필요 월 적립</span><strong>{formatWon(plan.goal_funding.required_monthly_at_zero_return_krw)}</strong></div>

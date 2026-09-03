@@ -298,6 +298,8 @@ export interface PortfolioProfile {
   loss_reaction: "sell_all" | "sell_some" | "hold" | "buy_more"
   experience_level: "none" | "under_3y" | "over_3y"
   target_amount_krw: number
+  target_amount_basis: "today" | "future_nominal"
+  inflation_assumption_pct: number
   monthly_contribution_krw: number
   monthly_contribution_day: number
   investable_assets_krw: number
@@ -477,6 +479,11 @@ export interface PortfolioLargeAllocationReadiness {
 
 export interface PortfolioGoalFunding {
   status: "setup_needed" | "no_return_needed" | "funding_source_needed" | "return_required" | "outside_model"
+  input_target_amount_krw: number
+  target_amount_basis: "today" | "future_nominal"
+  inflation_assumption_pct: number
+  effective_target_amount_krw: number
+  inflation_adjustment_amount_krw: number
   target_amount_krw: number
   horizon_years: number
   horizon_months: number

@@ -17,10 +17,11 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 2
+OPERATING_POLICY_VERSION = 3
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 MIN_DISTINCT_RISKY_RETURNS = 6
+GOAL_TARGET_BASES = ("today", "future_nominal")
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -122,6 +123,43 @@ def _risk_from_score(score: int, thresholds: tuple[int, int]) -> str:
     return "aggressive"
 
 
+def resolve_goal_target(profile: dict[str, Any]) -> dict[str, Any]:
+    """입력 목표를 목표 시점의 명목 원화로 환산한다.
+
+    기존 저장 프로필에는 기준 필드가 없으므로 과거 의미였던 미래 명목금액을
+    기본값으로 둔다. 물가율은 사용자가 정한 계획 시나리오일 뿐 예측값이 아니다.
+    """
+    input_target = float(profile.get("target_amount_krw") or 0)
+    years = int(profile.get("horizon_years") or 0)
+    basis = str(profile.get("target_amount_basis") or "future_nominal")
+    inflation = float(profile.get("inflation_assumption_pct") or 0)
+    if not math.isfinite(input_target) or input_target < 0:
+        raise ValueError("target_amount_krw 는 유한한 0 이상의 값이어야 해요.")
+    if not 0 <= years <= 80:
+        raise ValueError("horizon_years 는 0~80 사이여야 해요.")
+    if basis not in GOAL_TARGET_BASES:
+        raise ValueError("target_amount_basis 는 today 또는 future_nominal 이어야 해요.")
+    if not math.isfinite(inflation) or not 0 <= inflation <= 20:
+        raise ValueError("inflation_assumption_pct 는 0~20 사이여야 해요.")
+
+    rounded_input = int(round(input_target))
+    effective_target = rounded_input
+    if basis == "today" and rounded_input > 0:
+        try:
+            effective_target = int(round(
+                input_target * (1 + inflation / 100) ** years,
+            ))
+        except (OverflowError, ValueError) as error:
+            raise ValueError("목표금액의 물가 환산 결과가 계산 범위를 벗어나요.") from error
+    return {
+        "input_target_amount_krw": rounded_input,
+        "target_amount_basis": basis,
+        "inflation_assumption_pct": round(inflation, 4),
+        "effective_target_amount_krw": effective_target,
+        "inflation_adjustment_amount_krw": max(effective_target - rounded_input, 0),
+    }
+
+
 def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
     """설문을 재무 감내능력과 심리·경험으로 나눠 보수적으로 합친다."""
     age = int(profile["age"])
@@ -133,6 +171,7 @@ def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("horizon_years 는 0~80 사이여야 해요.")
     if emergency < 0:
         raise ValueError("emergency_fund_months 는 0 이상이어야 해요.")
+    resolve_goal_target(profile)
 
     income = str(profile["income_stability"])
     debt = str(profile["debt_status"])
@@ -532,6 +571,12 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
             "target_amount_krw": int(round(
                 float(profile.get("target_amount_krw") or 0),
             )),
+            "target_amount_basis": str(
+                profile.get("target_amount_basis") or "future_nominal"
+            ),
+            "inflation_assumption_pct": round(
+                float(profile.get("inflation_assumption_pct") or 0), 4,
+            ),
             "horizon_years": int(profile.get("horizon_years") or 0),
             "near_term_funds_separated": bool(profile.get("near_term_funds_separated")),
             "emergency_fund_months": round(
@@ -565,11 +610,12 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
 
 def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
     """목표금액에 필요한 적립과 수익률을 예측 없이 수학적으로 역산한다."""
-    target = int(round(float(profile.get("target_amount_krw") or 0)))
+    goal_target = resolve_goal_target(profile)
+    target = goal_target["effective_target_amount_krw"]
     principal = int(round(float(profile.get("investable_assets_krw") or 0)))
     monthly = int(round(float(profile.get("monthly_contribution_krw") or 0)))
     years = int(profile.get("horizon_years") or 0)
-    if target < 0 or principal < 0 or monthly < 0:
+    if principal < 0 or monthly < 0:
         raise ValueError("목표금액·투자 가능 자산·월 적립금은 0 이상이어야 해요.")
     if years <= 0:
         raise ValueError("투자기간은 1년 이상이어야 해요.")
@@ -582,6 +628,8 @@ def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
     )
     additional_monthly_at_zero = max(required_monthly_at_zero - monthly, 0)
     common = {
+        **goal_target,
+        # 기존 API 소비자는 이 필드를 계산에 사용하므로 환산된 명목 목표를 유지한다.
         "target_amount_krw": target,
         "horizon_years": years,
         "horizon_months": months,
@@ -592,9 +640,17 @@ def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
         "required_monthly_at_zero_return_krw": required_monthly_at_zero,
         "additional_monthly_at_zero_return_krw": additional_monthly_at_zero,
         "method_note": (
-            "월말에 같은 금액을 적립한다고 가정한 단순 복리 역산이에요. 물가를 반영해 정한 목표 시점의 "
-            "명목 원화를 입력해야 하며, 세금·보수·거래비용은 포함하지 않아 실제 필요 수익률은 더 높을 수 "
-            "있어요. 필요한 수익률은 예상·추천·달성확률·보장이 아니며 위험등급을 올리는 근거가 아니에요."
+            (
+                f"오늘 가치의 목표금액을 연 {goal_target['inflation_assumption_pct']:.1f}% 물가 가정으로 "
+                f"{years}년 복리 환산한 미래 명목 원화를 사용해요. 이 물가율은 사용자가 정한 계획 "
+                "시나리오이며 물가 예측이나 보장이 아니에요. "
+            )
+            if goal_target["target_amount_basis"] == "today" else
+            "입력한 목표 시점의 명목 원화를 그대로 사용하며 물가가 이미 반영됐다고 간주해요. "
+        ) + (
+            "월말에 같은 금액을 적립한다고 가정한 단순 복리 역산이고 세금·보수·거래비용은 포함하지 "
+            "않아 실제 필요 수익률은 더 높을 수 있어요. 필요한 수익률은 예상·추천·달성확률·보장이 "
+            "아니며 위험등급을 올리는 근거가 아니에요."
         ),
     }
     if target == 0:
@@ -603,7 +659,11 @@ def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
             "status": "setup_needed",
             "required_annual_return_pct": None,
             "headline": "목표 시점의 금액을 먼저 정하세요",
-            "action": "물가를 고려한 미래 명목금액을 입력하면 적립금과 수익 의존도를 계산해요.",
+            "action": (
+                "오늘의 구매력 목표를 입력하면 선택한 물가 가정으로 미래 명목금액을 환산해요."
+                if goal_target["target_amount_basis"] == "today" else
+                "물가를 이미 반영한 미래 명목금액을 입력하면 적립금과 수익 의존도를 계산해요."
+            ),
         }
     if target <= zero_return_amount:
         return {
@@ -1388,8 +1448,9 @@ def _analyze_historical_goal_paths(
         "methodology_note": (
             "각 과거 시작월에 같은 초기금·월말 적립금·검증비중을 적용하고, 부족 자산군 우선 적립과 "
             "분기 5%p 리밸런싱을 가정한 명목 원화 경로예요. 서로 겹치는 경로는 독립 표본이 아니며 "
-            "세금·거래비용·물가와 과거 시점별 시장 조정 신호는 제외했어요. 연 1%는 실제 비용 "
-            "추정치가 아니라 저장된 "
+            "입력 또는 사전 환산된 명목 목표 외에 경로별 실제 물가 변동은 반영하지 않았고, "
+            "세금·거래비용·과거 시점별 시장 조정 신호도 제외했어요. 연 1%는 실제 비용 추정치가 "
+            "아니라 저장된 "
             "총수익률에서 매년 추가로 차감하는 제품 내부의 지속비용 충격이에요. 관측 비용 여유와 "
             "도달률은 미래 달성확률이나 수익 보장이 아니고, 미달 시 위험등급 상향보다 "
             "적립금·기간·목표금액과 실제 상품 비용을 먼저 조정해야 해요."

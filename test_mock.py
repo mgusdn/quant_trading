@@ -332,6 +332,8 @@ def _portfolio_profile(**overrides):
         "loss_reaction": "hold",
         "experience_level": "none",
         "target_amount_krw": 100_000_000,
+        "target_amount_basis": "future_nominal",
+        "inflation_assumption_pct": 0,
         "monthly_contribution_krw": 300_000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10_000_000,
@@ -488,7 +490,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
 
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
-    assert policy_fingerprint.startswith("v2-")
+    assert policy_fingerprint.startswith("v3-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -506,6 +508,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(
         {**profile, "target_amount_krw": 120_000_000}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "target_amount_basis": "today"}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "inflation_assumption_pct": 2}, "moderate",
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
 
@@ -608,6 +616,53 @@ def test_portfolio_goal_funding_quantifies_required_return_without_recommending_
         == unchanged_assessment["recommended_risk_level"]
     )
     print("✅ portfolio.build_goal_funding_plan: 0% 경로 우선 + 필요수익률 경계 OK")
+
+
+def test_portfolio_goal_target_distinguishes_purchasing_power_and_nominal_amounts():
+    today_profile = _portfolio_profile(
+        horizon_years=10,
+        target_amount_krw=100_000_000,
+        target_amount_basis="today",
+        inflation_assumption_pct=2,
+    )
+    resolved = portfolio.resolve_goal_target(today_profile)
+    assert resolved == {
+        "input_target_amount_krw": 100_000_000,
+        "target_amount_basis": "today",
+        "inflation_assumption_pct": 2.0,
+        "effective_target_amount_krw": 121_899_442,
+        "inflation_adjustment_amount_krw": 21_899_442,
+    }
+    plan = portfolio.build_goal_funding_plan(today_profile)
+    assert plan["target_amount_krw"] == 121_899_442
+    assert plan["effective_target_amount_krw"] == 121_899_442
+    assert plan["input_target_amount_krw"] == 100_000_000
+    assert "계획 시나리오" in plan["method_note"]
+    assert "물가 예측이나 보장" in plan["method_note"]
+
+    nominal = portfolio.resolve_goal_target({
+        **today_profile,
+        "target_amount_basis": "future_nominal",
+        "inflation_assumption_pct": 20,
+    })
+    assert nominal["effective_target_amount_krw"] == 100_000_000
+    assert nominal["inflation_adjustment_amount_krw"] == 0
+    legacy = dict(today_profile)
+    legacy.pop("target_amount_basis")
+    legacy.pop("inflation_assumption_pct")
+    assert portfolio.resolve_goal_target(legacy)["effective_target_amount_krw"] == 100_000_000
+
+    for invalid in (
+        {"target_amount_basis": "unknown"},
+        {"inflation_assumption_pct": -0.1},
+        {"inflation_assumption_pct": 20.1},
+    ):
+        try:
+            portfolio.resolve_goal_target({**today_profile, **invalid})
+            raise AssertionError("invalid goal target assumption must be rejected")
+        except ValueError as error:
+            assert "target_amount_basis" in str(error) or "inflation_assumption_pct" in str(error)
+    print("✅ portfolio.resolve_goal_target: 오늘 구매력·미래 명목·기존 프로필 호환 OK")
 
 
 def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
@@ -3343,6 +3398,7 @@ if __name__ == "__main__":
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
     test_portfolio_contribution_policy_and_adherence_history()
     test_portfolio_goal_funding_quantifies_required_return_without_recommending_it()
+    test_portfolio_goal_target_distinguishes_purchasing_power_and_nominal_amounts()
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()

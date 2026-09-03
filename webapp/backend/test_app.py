@@ -906,6 +906,8 @@ def _portfolio_profile(**overrides):
         "loss_reaction": "hold",
         "experience_level": "none",
         "target_amount_krw": 100000000,
+        "target_amount_basis": "future_nominal",
+        "inflation_assumption_pct": 0,
         "monthly_contribution_krw": 300000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10000000,
@@ -1126,7 +1128,75 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_target)
     assert rejected.status_code == 422
-    print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·음수 금액 거부 OK")
+    invalid_basis = _portfolio_profile(target_amount_basis="unknown")
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_basis)
+    assert rejected.status_code == 422
+    invalid_inflation = _portfolio_profile(inflation_assumption_pct=20.1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_inflation)
+    assert rejected.status_code == 422
+    print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·금액 기준·물가 범위 검증 OK")
+
+
+def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
+    profile = _portfolio_profile(
+        experience_level="over_3y",
+        horizon_years=10,
+        target_amount_krw=100_000_000,
+        target_amount_basis="today",
+        inflation_assumption_pct=2,
+        max_loss_budget_krw=4_000_000,
+    )
+    evidence = {
+        "source_name": "관측형 구매력 검사", "return_currency": "KRW",
+        "source_url": "https://example.com/monthly-total-returns",
+        "evidence_kind": "observed", "includes_distributions": True,
+        "rows": _portfolio_observed_like_evidence_rows(),
+        "saved_at": "2026-09-04T10:00:00+09:00",
+    }
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["goal_funding"]["input_target_amount_krw"] == 100_000_000
+    assert body["goal_funding"]["target_amount_basis"] == "today"
+    assert body["goal_funding"]["effective_target_amount_krw"] == 121_899_442
+    assert body["goal_funding"]["target_amount_krw"] == 121_899_442
+    assert body["historical_evidence"]["goal_history"]["goal_target_krw"] == 121_899_442
+    assert "물가 예측이나 보장" in body["goal_funding"]["method_note"]
+    create_order.assert_not_called()
+
+    payload = {
+        "source_name": evidence["source_name"],
+        "source_url": evidence["source_url"],
+        "evidence_kind": "observed", "return_currency": "KRW",
+        "includes_distributions": True, "rows": evidence["rows"],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
+         mock.patch.object(
+             portfolio, "analyze_total_return_history",
+             wraps=portfolio.analyze_total_return_history,
+         ) as analyze:
+        saved = TestClient(appmod.app).put("/api/portfolio-evidence", json=payload)
+    assert saved.status_code == 200, saved.text
+    goal_calls = [
+        call for call in analyze.call_args_list
+        if call.kwargs.get("goal_target_krw") == 121_899_442
+    ]
+    assert len(goal_calls) == 1
+    print("✅ 목표자금·저장/조회 과거경로: 오늘 구매력 목표를 동일한 미래 명목금액으로 검사 OK")
 
 
 def test_portfolio_plan_without_account_returns_target_and_no_orders():
@@ -1177,6 +1247,8 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     profile = _portfolio_profile()
     profile.pop("max_loss_budget_krw")
     profile.pop("target_amount_krw")
+    profile.pop("target_amount_basis")
+    profile.pop("inflation_assumption_pct")
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -1194,7 +1266,7 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     assert response.json()["contribution_plan"]["status"] == "blocked"
     assert sum(response.json()["contribution_plan"]["allocations_krw"].values()) == 0
     assert response.json()["goal_funding"]["status"] == "setup_needed"
-    print("✅ /api/portfolio-plan: 기존 프로필의 원화 손실예산 누락 호환 OK")
+    print("✅ /api/portfolio-plan: 기존 프로필의 손실예산·목표 기준 누락 호환 OK")
 
 
 def test_portfolio_plan_connected_account_classifies_and_suggests():
@@ -1643,6 +1715,7 @@ if __name__ == "__main__":
     test_portfolio_evidence_store_round_trip_clear_and_invalid_file()
     test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data()
     test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level()
+    test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal()
     test_portfolio_plan_without_account_returns_target_and_no_orders()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_connected_account_classifies_and_suggests()
