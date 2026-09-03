@@ -369,9 +369,6 @@ def test_brief_endpoint_returns_rows_without_network():
     import brief
     with tempfile.TemporaryDirectory() as td:
         cache.save_candles("005930", "1d", _bars(300), cache_dir=td)
-        watch_path = Path(td) / "watchlist.json"
-        watch_path.write_text(json.dumps([{"symbol": "005930", "name": "삼성전자"}]),
-                              encoding="utf-8")
 
         appmod._client = _fake_toss_client()
         # watchlist_store.load 는 기본인자로 DEFAULT_PATH 를 def 시점에 바인딩한다 —
