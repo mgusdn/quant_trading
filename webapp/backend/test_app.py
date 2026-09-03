@@ -972,7 +972,7 @@ def _portfolio_observed_like_evidence_rows(
         else:
             month += 1
     if count > 54:
-        rows[54].update({"equity": -25.0, "bond": -5.0, "gold": 8.0, "cash": 0.1})
+        rows[54].update({"equity": -20.0, "bond": -5.0, "gold": 8.0, "cash": 0.1})
     return rows
 
 
@@ -1109,6 +1109,11 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert coverage["status"] == "sufficient"
     assert coverage["meets_large_allocation_standard"] is True
     assert all(row["passed"] for row in coverage["criteria"])
+    uncertainty = evidence_body["path_uncertainty"]
+    assert uncertainty["status"] == "evaluated"
+    assert uncertainty["path_count"] == 300 and uncertainty["block_months"] == 12
+    assert uncertainty["policy_guard"]["status"] == "within_resampled_range"
+    assert uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["p90"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["worst"]
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",
     ]
@@ -1723,7 +1728,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 9
+    assert gate["checks_passed"] == gate["checks_total"] == 10
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
@@ -1763,8 +1768,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 13
-    assert concentrated_gate["checks_total"] == 14
+    assert concentrated_gate["checks_passed"] == 14
+    assert concentrated_gate["checks_total"] == 15
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"

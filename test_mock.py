@@ -786,7 +786,7 @@ def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=9):
         else:
             month += 1
     if count > 54:
-        rows[54].update({"equity": -25.0, "bond": -5.0, "gold": 8.0, "cash": 0.1})
+        rows[54].update({"equity": -20.0, "bond": -5.0, "gold": 8.0, "cash": 0.1})
     return rows
 
 
@@ -884,6 +884,7 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     monotonic = portfolio.analyze_total_return_history(
         _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
         source_name="합성 상승 경로", includes_distributions=True, return_currency="KRW",
+        strategic_weights=portfolio.BASE_ALLOCATIONS["moderate"],
         investable_assets_krw=10_000_000, max_loss_budget_krw=1_000_000,
         declared_loss_tolerance="up_to_10", as_of=date(2026, 9, 4),
     )
@@ -893,6 +894,8 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert monotonic["stress_coverage"]["status"] == "insufficient_stress"
     assert monotonic["stress_coverage"]["meets_large_allocation_standard"] is False
     assert all(not row["passed"] for row in monotonic["stress_coverage"]["criteria"])
+    assert monotonic["path_uncertainty"]["status"] == "insufficient_evidence"
+    assert monotonic["path_uncertainty"]["policy_guard"]["status"] == "insufficient_evidence"
     for row in monotonic["metrics"]["rolling_horizons"]:
         assert row["negative_windows"] == 0
         assert math.isclose(row["worst_annualized_return_pct"], 12.6825, abs_tol=1e-4)
@@ -904,13 +907,13 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     rows = _portfolio_observed_like_rows(120, start_year=2016, start_month=9)
     strategic = portfolio.BASE_ALLOCATIONS["moderate"]
 
-    def analyze(source_rows, *, annual_cost=1.0, rebalance_cost=25.0):
+    def analyze(source_rows, *, annual_cost=1.0, rebalance_cost=25.0, loss_budget=4_000_000):
         return portfolio.analyze_total_return_history(
             source_rows, strategic,
             source_name="합성 시장조정 재생 경로",
             includes_distributions=True, return_currency="KRW",
             strategic_weights=strategic,
-            investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+            investable_assets_krw=10_000_000, max_loss_budget_krw=loss_budget,
             declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
             additional_annual_cost_pct=annual_cost,
             rebalance_cost_bps=rebalance_cost,
@@ -935,6 +938,19 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
     assert overlay["cost_impact"]["dynamic_ending_value_reduction_pct"] > 0
     assert "총수익지수는 가격지수와 다를 수 있" in overlay["methodology_note"]
+    uncertainty = result["path_uncertainty"]
+    assert uncertainty["status"] == "evaluated"
+    assert uncertainty["path_count"] == portfolio.PATH_RESAMPLE_COUNT == 300
+    assert uncertainty["block_months"] == portfolio.PATH_RESAMPLE_BLOCK_MONTHS == 12
+    assert uncertainty["horizon_months"] == 120
+    assert uncertainty["dynamic_cost_stressed"]["cagr_pct"]["p10"] <= uncertainty["dynamic_cost_stressed"]["cagr_pct"]["median"] <= uncertainty["dynamic_cost_stressed"]["cagr_pct"]["p90"]
+    assert uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["median"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["p90"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["worst"]
+    assert uncertainty["policy_guard"]["status"] == "within_resampled_range"
+    assert analyze(rows)["path_uncertainty"] == uncertainty
+
+    low_budget_uncertainty = analyze(rows, loss_budget=1_000_000)["path_uncertainty"]
+    assert low_budget_uncertainty["policy_guard"]["status"] == "over_resampled_limits"
+    assert low_budget_uncertainty["dynamic_cost_stressed"]["combined_limit_breach_paths"] > 0
 
     no_cost = analyze(rows, annual_cost=0, rebalance_cost=0)["market_overlay_history"]
     assert no_cost["cost_stressed"]["strategic"] == no_cost["strategic"]
@@ -993,10 +1009,12 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
         _portfolio_total_return_rows(24, start_year=2024),
         portfolio.BASE_ALLOCATIONS["moderate"],
         source_name="짧은 기간", includes_distributions=True, return_currency="KRW",
+        strategic_weights=portfolio.BASE_ALLOCATIONS["moderate"],
         as_of=date(2026, 9, 4),
     )
     assert limited["status"] == "limited"
     assert limited["historical_guard"]["status"] == "insufficient_evidence"
+    assert limited["path_uncertainty"]["status"] == "insufficient_evidence"
     limited_horizons = {row["years"]: row for row in limited["metrics"]["rolling_horizons"]}
     assert limited_horizons[1]["window_count"] == 13
     assert limited_horizons[3]["sample_quality"] == "unavailable"
@@ -1440,7 +1458,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         assessment, stress, history, three_reviews,
     )
     assert practice["status"] == "practice_period"
-    assert practice["checks_passed"] == 8
+    assert practice["checks_passed"] == 9
     assert practice["current_review_streak"] == 3
 
     four_reviews = portfolio.summarize_adherence([
@@ -1455,7 +1473,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
     assert eligible["status"] == "eligible_for_review"
     assert eligible["can_consider_large_allocation"] is True
-    assert eligible["checks_passed"] == eligible["checks_total"] == 9
+    assert eligible["checks_passed"] == eligible["checks_total"] == 10
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
 
@@ -1534,6 +1552,20 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "market_overlay_history" and row["status"] == "blocked"
         for row in overlay_gate["criteria"]
+    )
+
+    path_conflict_history = json.loads(json.dumps(history))
+    path_conflict_history["path_uncertainty"]["policy_guard"].update({
+        "status": "over_resampled_limits",
+        "message": "경로 MDD 90백분위가 손실예산을 초과했어요.",
+    })
+    path_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, path_conflict_history, four_reviews,
+    )
+    assert path_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "path_uncertainty" and row["status"] == "blocked"
+        for row in path_gate["criteria"]
     )
 
     missed_goal_history = portfolio.analyze_total_return_history(

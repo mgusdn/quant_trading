@@ -1117,6 +1117,38 @@ export function PortfolioPage() {
                       </div>
                     </div>
                   )}
+                {plan.historical_evidence.path_uncertainty.dynamic_cost_stressed
+                  && plan.historical_evidence.path_uncertainty.comparison && (
+                    <div className="allocation-comparison-section">
+                      <div className="stability-title">
+                        <strong>경로 순서 불확실성</strong>
+                        <span>{plan.historical_evidence.path_uncertainty.block_months}개월 블록 · {plan.historical_evidence.path_uncertainty.path_count}개 고정 재표본 경로</span>
+                      </div>
+                      <div className="evidence-metrics">
+                        <div><span>CAGR 하위 10%</span><strong>{formatReturnPct(plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.cagr_pct.p10)}</strong></div>
+                        <div><span>CAGR 중앙</span><strong>{formatReturnPct(plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.cagr_pct.median)}</strong></div>
+                        <div><span>CAGR 상위 10%</span><strong>{formatReturnPct(plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.cagr_pct.p90)}</strong></div>
+                        <div><span>MDD 중앙</span><strong className="fall">{formatReturnPct(-plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.max_drawdown_pct.median)}</strong></div>
+                        <div><span>MDD 90백분위</span><strong className="fall">{formatReturnPct(-plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.max_drawdown_pct.p90)}</strong></div>
+                        <div><span>가장 큰 합성 MDD</span><strong className="fall">{formatReturnPct(-plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.max_drawdown_pct.worst)}</strong></div>
+                        <div><span>CAGR 음수 경로</span><strong>{plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.negative_cagr_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
+                        <div><span>손실기준 초과 경로</span><strong>{plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.combined_limit_breach_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
+                        <div><span>기본비중 대비 동적 열위</span><strong>{plan.historical_evidence.path_uncertainty.comparison.dynamic_underperformed_strategic_paths_pct.toFixed(1)}%</strong></div>
+                      </div>
+                      <div className={`historical-guard ${plan.historical_evidence.path_uncertainty.policy_guard.status}`}>
+                        <strong>{plan.historical_evidence.path_uncertainty.policy_guard.status === "within_resampled_range"
+                          ? "90백분위 손실 기준 안" : plan.historical_evidence.path_uncertainty.policy_guard.status === "over_resampled_limits"
+                            ? "90백분위 손실 기준 초과" : "경로 근거 보완 필요"}</strong>
+                        <span>{plan.historical_evidence.path_uncertainty.policy_guard.message}</span>
+                        {plan.historical_evidence.path_uncertainty.policy_guard.p90_observed_loss_amount_krw !== null && (
+                          <b>90백분위 평가손실 {formatWon(plan.historical_evidence.path_uncertainty.policy_guard.p90_observed_loss_amount_krw)}</b>
+                        )}
+                      </div>
+                      <div className="hint allocation-comparison-note">
+                        {plan.historical_evidence.path_uncertainty.methodology_note}
+                      </div>
+                    </div>
+                  )}
                 {plan.historical_evidence.goal_history.status !== "unavailable" && (
                   <div className="goal-history-section">
                     <div className="stability-title">

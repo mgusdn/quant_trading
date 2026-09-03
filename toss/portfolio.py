@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import random
 from calendar import monthrange
 from datetime import date, datetime
 from statistics import median, pstdev
@@ -30,6 +31,10 @@ ACCOUNT_SCOPE_TOLERANCE_PCT = 5.0
 MAX_EVIDENCE_LAG_MONTHS = 3
 SINGLE_SECURITY_LIMIT_PCT = 10.0
 MATERIAL_EQUITY_DRAWDOWN_PCT = 20.0
+PATH_RESAMPLE_COUNT = 300
+PATH_RESAMPLE_BLOCK_MONTHS = 12
+PATH_RESAMPLE_SEED = 20260904
+PATH_RESAMPLE_MDD_PERCENTILE = 90
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -911,6 +916,18 @@ def build_large_allocation_readiness(
         overlay_guard.get("message")
         or "시장 조정 규칙을 과거 다자산 총수익 경로에서 순서대로 재생해야 해요."
     )
+    path_uncertainty = historical_evidence.get("path_uncertainty", {})
+    path_guard = path_uncertainty.get("policy_guard", {})
+    path_guard_status = path_guard.get("status")
+    path_ready = (
+        path_uncertainty.get("status") == "evaluated"
+        and path_guard_status == "within_resampled_range"
+    )
+    path_blocked = path_guard_status == "over_resampled_limits"
+    path_detail = str(
+        path_guard.get("message")
+        or "12개월 블록 재표본 경로에서 손실 기준을 확인해야 해요."
+    )
 
     goal_history = historical_evidence.get("goal_history", {})
     goal_history_status = goal_history.get("status")
@@ -996,6 +1013,11 @@ def build_large_allocation_readiness(
             "detail": overlay_detail,
         },
         {
+            "id": "path_uncertainty", "label": "경로 순서 불확실성",
+            "status": "passed" if path_ready else ("blocked" if path_blocked else "pending"),
+            "detail": path_detail,
+        },
+        {
             "id": "goal_paths", "label": "목표기간 전체 경로",
             "status": "passed" if goal_ready else ("blocked" if goal_blocked else "pending"),
             "detail": goal_detail,
@@ -1010,7 +1032,7 @@ def build_large_allocation_readiness(
 
     if (
         not assessment_ready or not stress_ready or integrity_blocked
-        or history_blocked or overlay_blocked or goal_blocked
+        or history_blocked or overlay_blocked or path_blocked or goal_blocked
     ):
         status = "blocked"
         headline = "큰 비중 투입을 검토할 단계가 아니에요"
@@ -1019,7 +1041,7 @@ def build_large_allocation_readiness(
         )
     elif (
         not quality_ready or not integrity_ready or not stress_coverage_ready or not history_ready
-        or not overlay_ready or not goal_ready
+        or not overlay_ready or not path_ready or not goal_ready
     ):
         status = "evidence_needed"
         headline = "큰 비중 판단에 필요한 손실 증거가 부족해요"
@@ -1495,6 +1517,24 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "methodology_note": (
                 "과거 순서대로 직전 두 달과 10개월선을 계산하고 다음 분기 점검부터 적용하는 "
                 "동적 정책 재생이며 미래 수익이나 안정성을 보장하지 않아요."
+            ),
+        },
+        "path_uncertainty": {
+            "status": "unavailable",
+            "path_count": 0,
+            "block_months": PATH_RESAMPLE_BLOCK_MONTHS,
+            "horizon_months": 0,
+            "seed": PATH_RESAMPLE_SEED,
+            "dynamic_cost_stressed": None,
+            "comparison": None,
+            "policy_guard": {
+                "status": "unavailable",
+                "p90_observed_loss_amount_krw": None,
+                "message": "충분한 하락·분산 실패 구간이 있는 총수익 자료가 필요해요.",
+            },
+            "methodology_note": (
+                "12개월 블록을 복원 추출해 경로 순서 민감도를 보는 합성 진단이며 "
+                "미래 확률·수익·최대손실을 예측하거나 보장하지 않아요."
             ),
         },
         "goal_history": {
@@ -2309,6 +2349,179 @@ def _evaluate_total_return_market_overlay(
     }
 
 
+def _analyze_resampled_path_uncertainty(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    strategic_weights: dict[str, float] | None,
+    *,
+    evidence_status: str,
+    stress_coverage_status: str,
+    investable_assets_krw: int,
+    max_loss_budget_krw: int,
+    tolerance_ceiling_pct: float | None,
+    threshold_pct: float,
+    additional_annual_cost_pct: float,
+    rebalance_cost_bps: float,
+) -> dict[str, Any]:
+    """12개월 동시 자산 블록을 복원 추출해 월 순서 민감도를 본다."""
+    if strategic_weights is None:
+        result = missing_total_return_evidence()["path_uncertainty"]
+        result["horizon_months"] = len(parsed_rows)
+        result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 경로 순서 민감도를 계산할 수 있어요."
+        return result
+    if evidence_status != "analyzed" or stress_coverage_status != "sufficient":
+        result = missing_total_return_evidence()["path_uncertainty"]
+        result.update({"status": "insufficient_evidence", "horizon_months": len(parsed_rows)})
+        result["policy_guard"].update({
+            "status": "insufficient_evidence",
+            "message": (
+                "120개월 이상의 최신 KRW 자료와 하락·분산 실패 구간이 모두 "
+                "확인돼야 합성 경로 순서 진단을 큰 비중 근거로 사용해요."
+            ),
+        })
+        return result
+
+    rng = random.Random(PATH_RESAMPLE_SEED)
+    block_months = min(PATH_RESAMPLE_BLOCK_MONTHS, len(parsed_rows))
+    start_month = parsed_rows[0][0]
+    dynamic_cagrs: list[float] = []
+    strategic_cagrs: list[float] = []
+    dynamic_drawdowns: list[float] = []
+    dynamic_worst_12m: list[float] = []
+    combined_limit_breaches = 0
+
+    for _ in range(PATH_RESAMPLE_COUNT):
+        sampled_returns: list[dict[str, float]] = []
+        while len(sampled_returns) < len(parsed_rows):
+            block_start = rng.randrange(0, len(parsed_rows) - block_months + 1)
+            sampled_returns.extend(
+                dict(asset_returns)
+                for _, asset_returns in parsed_rows[block_start:block_start + block_months]
+            )
+        sampled_returns = sampled_returns[:len(parsed_rows)]
+        synthetic_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
+        month_key = start_month
+        for asset_returns in sampled_returns:
+            synthetic_rows.append((month_key, asset_returns))
+            month_key = _next_month_key(month_key)
+
+        replay = _evaluate_total_return_market_overlay(
+            synthetic_rows,
+            strategic_weights,
+            evidence_status="analyzed",
+            investable_assets_krw=investable_assets_krw,
+            max_loss_budget_krw=max_loss_budget_krw,
+            tolerance_ceiling_pct=tolerance_ceiling_pct,
+            threshold_pct=threshold_pct,
+            additional_annual_cost_pct=additional_annual_cost_pct,
+            rebalance_cost_bps=rebalance_cost_bps,
+        )
+        dynamic = replay["cost_stressed"]["dynamic_overlay"]
+        strategic = replay["cost_stressed"]["strategic"]
+        dynamic_cagrs.append(dynamic["cagr_pct"])
+        strategic_cagrs.append(strategic["cagr_pct"])
+        dynamic_drawdowns.append(dynamic["max_drawdown_pct"])
+        dynamic_worst_12m.append(dynamic["worst_12m_pct"])
+        loss_amount = investable_assets_krw * dynamic["max_drawdown_pct"] / 100
+        budget_exceeded = max_loss_budget_krw > 0 and loss_amount > max_loss_budget_krw
+        tolerance_exceeded = (
+            tolerance_ceiling_pct is not None
+            and dynamic["max_drawdown_pct"] > tolerance_ceiling_pct
+        )
+        combined_limit_breaches += int(budget_exceeded or tolerance_exceeded)
+
+    p90_drawdown = _percentile(dynamic_drawdowns, PATH_RESAMPLE_MDD_PERCENTILE)
+    p90_loss_amount = (
+        int(round(investable_assets_krw * p90_drawdown / 100))
+        if investable_assets_krw > 0 else None
+    )
+    p90_tolerance_exceeded = (
+        tolerance_ceiling_pct is not None and p90_drawdown > tolerance_ceiling_pct
+    )
+    p90_budget_exceeded = (
+        p90_loss_amount is not None
+        and max_loss_budget_krw > 0
+        and p90_loss_amount > max_loss_budget_krw
+    )
+    if investable_assets_krw <= 0 or max_loss_budget_krw <= 0:
+        guard_status = "needs_inputs"
+        guard_message = "투자 가능 자산과 원화 손실예산이 있어야 합성 경로의 하위 위험을 비교할 수 있어요."
+    elif p90_tolerance_exceeded or p90_budget_exceeded:
+        reasons = []
+        if p90_tolerance_exceeded:
+            reasons.append(
+                f"재표본 경로 MDD 90백분위 {p90_drawdown:.1f}%가 설문 범위 "
+                f"{tolerance_ceiling_pct:.0f}%를 초과"
+            )
+        if p90_budget_exceeded:
+            reasons.append(
+                f"90백분위 평가손실 {p90_loss_amount:,}원이 손실예산 "
+                f"{max_loss_budget_krw:,}원을 초과"
+            )
+        guard_status = "over_resampled_limits"
+        guard_message = ", ".join(reasons) + "했어요. 큰 비중 투입 검토를 보류해요."
+    else:
+        guard_status = "within_resampled_range"
+        guard_message = (
+            f"고정 재표본 {PATH_RESAMPLE_COUNT}개 경로의 MDD 90백분위는 입력한 손실 기준 안이었어요. "
+            "나머지 경로나 미래 손실의 한계를 보장하지 않아요."
+        )
+
+    negative_cagr_paths = sum(1 for value in dynamic_cagrs if value < 0)
+    underperformed_paths = sum(
+        1 for dynamic, strategic in zip(dynamic_cagrs, strategic_cagrs)
+        if dynamic < strategic
+    )
+    return {
+        "status": "evaluated",
+        "path_count": PATH_RESAMPLE_COUNT,
+        "block_months": block_months,
+        "horizon_months": len(parsed_rows),
+        "seed": PATH_RESAMPLE_SEED,
+        "dynamic_cost_stressed": {
+            "cagr_pct": {
+                "p10": round(_percentile(dynamic_cagrs, 10), 4),
+                "median": round(_percentile(dynamic_cagrs, 50), 4),
+                "p90": round(_percentile(dynamic_cagrs, 90), 4),
+            },
+            "max_drawdown_pct": {
+                "median": round(_percentile(dynamic_drawdowns, 50), 4),
+                "p90": round(p90_drawdown, 4),
+                "worst": round(max(dynamic_drawdowns), 4),
+            },
+            "worst_12m_pct": {
+                "p10": round(_percentile(dynamic_worst_12m, 10), 4),
+                "median": round(_percentile(dynamic_worst_12m, 50), 4),
+            },
+            "negative_cagr_paths": negative_cagr_paths,
+            "negative_cagr_paths_pct": round(
+                negative_cagr_paths / PATH_RESAMPLE_COUNT * 100, 4,
+            ),
+            "combined_limit_breach_paths": combined_limit_breaches,
+            "combined_limit_breach_paths_pct": round(
+                combined_limit_breaches / PATH_RESAMPLE_COUNT * 100, 4,
+            ),
+        },
+        "comparison": {
+            "dynamic_underperformed_strategic_paths": underperformed_paths,
+            "dynamic_underperformed_strategic_paths_pct": round(
+                underperformed_paths / PATH_RESAMPLE_COUNT * 100, 4,
+            ),
+        },
+        "policy_guard": {
+            "status": guard_status,
+            "p90_observed_loss_amount_krw": p90_loss_amount,
+            "message": guard_message,
+        },
+        "methodology_note": (
+            f"원본의 주식·채권·금·현금 동시 월수익률을 {block_months}개월 블록으로 묶어 복원 추출한 "
+            f"고정 난수시드 {PATH_RESAMPLE_SEED}의 {PATH_RESAMPLE_COUNT}개 합성 경로예요. 블록 안의 순서와 "
+            "자산군 간 동시 움직임은 보존하지만 블록 경계는 실제 역사와 다를 수 있어요. "
+            f"MDD {PATH_RESAMPLE_MDD_PERCENTILE}백분위는 평가용 제품 문턱이지 미래 손실 상한·발생확률·"
+            "수익 보장이 아니며, 이 결과로 블록 길이·비중·시장 조정 폭을 최적화하지 않아요."
+        ),
+    }
+
+
 def _analyze_historical_goal_paths(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     target_weights: dict[str, float],
@@ -2810,6 +3023,18 @@ def analyze_total_return_history(
         additional_annual_cost_pct=float(additional_annual_cost_pct),
         rebalance_cost_bps=float(rebalance_cost_bps),
     )
+    path_uncertainty = _analyze_resampled_path_uncertainty(
+        parsed_rows,
+        strategic_weights,
+        evidence_status=status,
+        stress_coverage_status=stress_coverage["status"],
+        investable_assets_krw=principal,
+        max_loss_budget_krw=loss_budget,
+        tolerance_ceiling_pct=tolerance_ceiling,
+        threshold_pct=threshold_pct,
+        additional_annual_cost_pct=float(additional_annual_cost_pct),
+        rebalance_cost_bps=float(rebalance_cost_bps),
+    )
 
     peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None
     trough_month = months[drawdown_trough_index - 1] if drawdown_trough_index > 0 else None
@@ -2879,6 +3104,7 @@ def analyze_total_return_history(
         },
         "stress_coverage": stress_coverage,
         "market_overlay_history": market_overlay_history,
+        "path_uncertainty": path_uncertainty,
         "goal_history": goal_history,
         "methodology_note": (
             evaluation_intro

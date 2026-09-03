@@ -750,12 +750,14 @@
   padding: 13px 14px;
 }
 
-.historical-guard.within_observed_history {
+.historical-guard.within_observed_history,
+.historical-guard.within_resampled_range {
   background: var(--accent-dim);
   border-color: #cde4ff;
 }
 
-.historical-guard.over_observed_limits {
+.historical-guard.over_observed_limits,
+.historical-guard.over_resampled_limits {
   background: var(--warn-dim);
   border-color: #f4d19a;
 }
@@ -764,7 +766,8 @@
   font-size: 13px;
 }
 
-.historical-guard.over_observed_limits > strong {
+.historical-guard.over_observed_limits > strong,
+.historical-guard.over_resampled_limits > strong {
   color: var(--warn);
 }
 

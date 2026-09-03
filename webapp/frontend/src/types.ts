@@ -515,7 +515,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -790,6 +790,32 @@ export interface PortfolioHistoricalEvidence {
     policy_guard: {
       status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
       observed_loss_amount_krw: number | null
+      message: string
+    }
+    methodology_note: string
+  }
+  path_uncertainty: {
+    status: "unavailable" | "insufficient_evidence" | "evaluated"
+    path_count: number
+    block_months: number
+    horizon_months: number
+    seed: number
+    dynamic_cost_stressed: {
+      cagr_pct: { p10: number; median: number; p90: number }
+      max_drawdown_pct: { median: number; p90: number; worst: number }
+      worst_12m_pct: { p10: number; median: number }
+      negative_cagr_paths: number
+      negative_cagr_paths_pct: number
+      combined_limit_breach_paths: number
+      combined_limit_breach_paths_pct: number
+    } | null
+    comparison: {
+      dynamic_underperformed_strategic_paths: number
+      dynamic_underperformed_strategic_paths_pct: number
+    } | null
+    policy_guard: {
+      status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_resampled_range" | "over_resampled_limits"
+      p90_observed_loss_amount_krw: number | null
       message: string
     }
     methodology_note: string
