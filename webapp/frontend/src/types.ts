@@ -297,10 +297,27 @@ export interface PortfolioProfile {
   max_loss_tolerance: "up_to_10" | "up_to_25" | "over_25"
   loss_reaction: "sell_all" | "sell_some" | "hold" | "buy_more"
   experience_level: "none" | "under_3y" | "over_3y"
+  monthly_contribution_krw: number
+  monthly_contribution_day: number
   confirmed_risk_level: RiskLevel | null
   classification_overrides: Record<string, AssetClass>
   last_reviewed_at?: string
+  review_history?: PortfolioReviewRecord[]
   updated_at?: string
+}
+
+export interface PortfolioReviewRecord {
+  reviewed_at: string
+  no_impulse_trades: boolean
+  protected_funds_untouched: boolean
+  allocation_based_decisions: boolean
+  rules_followed: boolean
+}
+
+export interface PortfolioReviewChecks {
+  no_impulse_trades: boolean
+  protected_funds_untouched: boolean
+  allocation_based_decisions: boolean
 }
 
 export interface PortfolioAssessment {
@@ -389,6 +406,43 @@ export interface PortfolioAccountAnalysis {
   note?: string
 }
 
+export interface PortfolioContributionPlan {
+  status: "ready" | "setup_needed" | "blocked"
+  monthly_amount_krw: number
+  contribution_day: number
+  allocations_krw: Record<AssetClass, number>
+  method: "target_split" | "underweight_first" | "none"
+  reason: string
+}
+
+export interface PortfolioOperatingRule {
+  id: string
+  title: string
+  when: string
+  action: string
+}
+
+export interface PortfolioOperatingPolicy {
+  title: string
+  investable_asset_boundary: string
+  guarantee_boundary: string
+  loss_contract: {
+    declared_tolerance: string
+    within_tolerance: string
+    beyond_tolerance: string
+  }
+  rules: PortfolioOperatingRule[]
+  ignore_signals: string[]
+  confidence_note: string
+}
+
+export interface PortfolioAdherence {
+  completed_reviews: number
+  followed_reviews: number
+  current_streak: number
+  message: string
+}
+
 export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
@@ -399,6 +453,9 @@ export interface PortfolioPlanResponse {
     next_review_date: string
     is_due: boolean
   }
+  adherence: PortfolioAdherence
+  operating_policy: PortfolioOperatingPolicy
+  contribution_plan: PortfolioContributionPlan
   instruments: PortfolioInstrument[]
   account: PortfolioAccountAnalysis | null
   warnings: string[]

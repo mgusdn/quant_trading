@@ -5,6 +5,7 @@ import type {
   PortfolioPlanResponse,
   PortfolioProfile,
   PortfolioProfileResponse,
+  PortfolioReviewChecks,
   RiskLevel,
 } from "../types"
 
@@ -32,6 +33,8 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   max_loss_tolerance: "up_to_10",
   loss_reaction: "sell_some",
   experience_level: "none",
+  monthly_contribution_krw: 0,
+  monthly_contribution_day: 25,
   confirmed_risk_level: null,
   classification_overrides: {},
 }
@@ -182,6 +185,18 @@ function ProfileForm({
           </select>
         </div>
         <div className="field">
+          <label htmlFor="portfolio-contribution">매달 지속 가능한 투자금</label>
+          <input id="portfolio-contribution" type="number" min={0} step={10000}
+            value={value.monthly_contribution_krw}
+            onChange={(e) => set("monthly_contribution_krw", Number(e.target.value))} />
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-contribution-day">매월 적립일</label>
+          <input id="portfolio-contribution-day" type="number" min={1} max={28}
+            value={value.monthly_contribution_day}
+            onChange={(e) => set("monthly_contribution_day", Number(e.target.value))} />
+        </div>
+        <div className="field">
           <label htmlFor="portfolio-confirmed">확정 위험등급</label>
           <select id="portfolio-confirmed" value={value.confirmed_risk_level ?? ""}
             onChange={(e) => set("confirmed_risk_level", (e.target.value || null) as RiskLevel | null)}>
@@ -216,6 +231,11 @@ export function PortfolioPage() {
   const [loading, setLoading] = useState(true)
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [reviewChecks, setReviewChecks] = useState<PortfolioReviewChecks>({
+    no_impulse_trades: false,
+    protected_funds_untouched: false,
+    allocation_based_decisions: false,
+  })
 
   const loadPlan = async (account = includeAccount) => {
     const next = await api.portfolioPlan(account)
@@ -229,7 +249,11 @@ export function PortfolioPage() {
       .then(async (response) => {
         if (!active) return
         if (response.profile) {
-          setProfile(response.profile)
+          setProfile({
+            ...DEFAULT_PROFILE,
+            ...response.profile,
+            classification_overrides: response.profile.classification_overrides ?? {},
+          })
           setAssessment(response.assessment)
           try {
             const next = await api.portfolioPlan(false)
@@ -279,7 +303,7 @@ export function PortfolioPage() {
     setWorking(true)
     setError(null)
     try {
-      const response = await api.completePortfolioReview()
+      const response = await api.completePortfolioReview(reviewChecks)
       setProfile(response.profile)
       await loadPlan()
     } catch (e) {
@@ -382,6 +406,71 @@ export function PortfolioPage() {
             ))}
           </div>
 
+          <div className="card rulebook-card">
+            <div className="card-title">
+              <span>내 포트폴리오 운용 규칙</span>
+              <span className="hint">수익률이 아니라 반복 가능한 행동 기준</span>
+            </div>
+            <div className="rulebook-boundary">
+              <strong>투자 가능한 큰 비중의 경계</strong>
+              <span>{plan.operating_policy.investable_asset_boundary}</span>
+            </div>
+            <div className="surface-note warning-note" style={{ marginTop: 10 }}>
+              <span className="surface-note-dot" />
+              <span>{plan.operating_policy.guarantee_boundary}</span>
+            </div>
+            <div className="operating-rule-grid">
+              {plan.operating_policy.rules.map((rule, index) => (
+                <div className="operating-rule" key={rule.id}>
+                  <span className="rule-number">{index + 1}</span>
+                  <div>
+                    <strong>{rule.title}</strong>
+                    <small>{rule.when}</small>
+                    <p>{rule.action}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="loss-contract">
+              <div>
+                <span className="eyebrow">나의 손실 대응 계약</span>
+                <strong>선언한 감내 범위 · {plan.operating_policy.loss_contract.declared_tolerance}</strong>
+              </div>
+              <p>{plan.operating_policy.loss_contract.within_tolerance}</p>
+              <p>{plan.operating_policy.loss_contract.beyond_tolerance}</p>
+            </div>
+            <div className="ignore-signals">
+              <strong>이것만으로는 계획을 바꾸지 않아요</strong>
+              <div>{plan.operating_policy.ignore_signals.map((item) => <span key={item}>{item}</span>)}</div>
+            </div>
+            <div className="surface-note" style={{ marginTop: 14 }}>
+              <span className="surface-note-dot" /><span>{plan.operating_policy.confidence_note}</span>
+            </div>
+          </div>
+
+          <div className="card contribution-card">
+            <div className="card-title">
+              <span>꾸준함이 만드는 월 투자 흐름</span>
+              <span className={`badge ${plan.contribution_plan.status === "ready" ? "accent" : "neutral"}`}>
+                매월 {plan.contribution_plan.contribution_day}일
+              </span>
+            </div>
+            <div className="contribution-summary">
+              <div><span>월 적립금</span><strong>{formatWon(plan.contribution_plan.monthly_amount_krw)}</strong></div>
+              <p>{plan.contribution_plan.reason}</p>
+            </div>
+            {plan.contribution_plan.status === "ready" && (
+              <div className="contribution-grid">
+                {ASSET_ORDER.map((asset) => (
+                  <div key={asset}>
+                    <span>{ASSET_LABEL[asset]}</span>
+                    <strong>{formatWon(plan.contribution_plan.allocations_krw[asset])}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="card">
             <div className="card-title">
               <span>최종 목표비중</span>
@@ -421,10 +510,29 @@ export function PortfolioPage() {
                 setWorking(true); setError(null)
                 loadPlan(includeAccount).catch((e) => setError(message(e))).finally(() => setWorking(false))
               }}>현재 상태 다시 계산</button>
-              {plan.review.is_due && (
-                <button className="btn" disabled={working} onClick={completeReview}>분기 점검 완료</button>
-              )}
             </div>
+            <div className="adherence-box">
+              <strong>규칙 이행 기록 {plan.adherence.completed_reviews}회</strong>
+              <span>현재 연속 {plan.adherence.current_streak}회</span>
+              <p>{plan.adherence.message}</p>
+            </div>
+            {plan.review.is_due && (
+              <div className="review-checklist">
+                <strong>이번 분기 기록</strong>
+                <label><input type="checkbox" checked={reviewChecks.no_impulse_trades}
+                  onChange={(e) => setReviewChecks({ ...reviewChecks, no_impulse_trades: e.target.checked })} />
+                  정해진 조건 밖에서 충동 매매하지 않았어요.</label>
+                <label><input type="checkbox" checked={reviewChecks.protected_funds_untouched}
+                  onChange={(e) => setReviewChecks({ ...reviewChecks, protected_funds_untouched: e.target.checked })} />
+                  비상금과 3년 내 사용할 돈을 투자하지 않았어요.</label>
+                <label><input type="checkbox" checked={reviewChecks.allocation_based_decisions}
+                  onChange={(e) => setReviewChecks({ ...reviewChecks, allocation_based_decisions: e.target.checked })} />
+                  뉴스가 아니라 목표비중을 기준으로 판단했어요.</label>
+                <button className="btn" disabled={working} onClick={completeReview}>
+                  {Object.values(reviewChecks).every(Boolean) ? "규칙 준수로 기록" : "이탈 포함해 기록"}
+                </button>
+              </div>
+            )}
 
             {!plan.account && <div className="empty">계좌를 제외한 목표 포트폴리오만 보고 있어요.</div>}
             {plan.account && !plan.account.connected && (

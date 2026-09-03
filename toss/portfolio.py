@@ -418,6 +418,169 @@ def instrument_examples() -> list[dict[str, Any]]:
     return [item.copy() for item in INSTRUMENTS]
 
 
+def _allocate_whole_won(amount: int, weights: dict[str, float]) -> dict[str, int]:
+    raw = {asset: amount * max(weights.get(asset, 0.0), 0.0) for asset in ASSET_CLASSES}
+    total_weight = sum(raw.values())
+    if total_weight <= 0:
+        return {asset: 0 for asset in ASSET_CLASSES}
+    scaled = {asset: raw[asset] / total_weight * amount for asset in ASSET_CLASSES}
+    result = {asset: int(scaled[asset]) for asset in ASSET_CLASSES}
+    remainder = amount - sum(result.values())
+    order = sorted(ASSET_CLASSES, key=lambda asset: scaled[asset] - result[asset], reverse=True)
+    for asset in order[:remainder]:
+        result[asset] += 1
+    return result
+
+
+def build_contribution_plan(
+    monthly_amount_krw: float,
+    contribution_day: int,
+    target_weights: dict[str, float],
+    *,
+    current_values_krw: dict[str, float] | None = None,
+    can_invest: bool = True,
+) -> dict[str, Any]:
+    """새 돈을 매도보다 먼저 부족 자산군에 배분하는 월 적립 규칙을 만든다."""
+    if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
+        raise ValueError("target_weights 는 주식·채권·금·현금 합이 100이어야 해요.")
+    amount = int(round(float(monthly_amount_krw)))
+    if amount < 0:
+        raise ValueError("monthly_contribution_krw 는 0 이상이어야 해요.")
+    if not 1 <= int(contribution_day) <= 28:
+        raise ValueError("monthly_contribution_day 는 1~28 사이여야 해요.")
+
+    if not can_invest:
+        return {
+            "status": "blocked", "monthly_amount_krw": amount,
+            "contribution_day": int(contribution_day),
+            "allocations_krw": {asset: 0 for asset in ASSET_CLASSES},
+            "method": "none",
+            "reason": "투자 준비 항목을 해결하기 전에는 월 적립을 시작하지 않아요.",
+        }
+    if amount == 0:
+        return {
+            "status": "setup_needed", "monthly_amount_krw": 0,
+            "contribution_day": int(contribution_day),
+            "allocations_krw": {asset: 0 for asset in ASSET_CLASSES},
+            "method": "none",
+            "reason": "수익률보다 먼저, 무리 없이 계속 낼 수 있는 월 적립금부터 정하세요.",
+        }
+
+    method = "target_split"
+    reason = "계좌를 연결하지 않아 최종 목표비중대로 새 투자금을 나눴어요."
+    allocation_weights = target_weights
+    if current_values_krw is not None:
+        current = {asset: max(float(current_values_krw.get(asset, 0.0)), 0.0) for asset in ASSET_CLASSES}
+        total_after = sum(current.values()) + amount
+        deficits = {
+            asset: max(total_after * target_weights[asset] / 100 - current[asset], 0.0)
+            for asset in ASSET_CLASSES
+        }
+        if sum(deficits.values()) > 0:
+            allocation_weights = deficits
+            method = "underweight_first"
+            reason = "현재 계좌에서 목표보다 부족한 자산군에 새 투자금을 먼저 배분했어요. 매도는 만들지 않아요."
+
+    allocations = _allocate_whole_won(amount, allocation_weights)
+    return {
+        "status": "ready", "monthly_amount_krw": amount,
+        "contribution_day": int(contribution_day),
+        "allocations_krw": allocations,
+        "method": method, "reason": reason,
+    }
+
+
+def summarize_adherence(review_history: list[dict[str, Any]] | None) -> dict[str, Any]:
+    history = sorted(review_history or [], key=lambda row: str(row.get("reviewed_at", "")))
+    followed = sum(1 for row in history if bool(row.get("rules_followed")))
+    streak = 0
+    for row in reversed(history):
+        if not bool(row.get("rules_followed")):
+            break
+        streak += 1
+    if not history:
+        message = "아직 첫 분기 점검 전이에요. 수익률이 아니라 규칙을 지킨 기록을 쌓아가세요."
+    elif streak:
+        message = f"최근 {streak}회 연속으로 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요."
+    else:
+        message = "최근 점검에서 규칙 이탈이 있었어요. 투자금 확대보다 원인을 먼저 기록하세요."
+    return {
+        "completed_reviews": len(history), "followed_reviews": followed,
+        "current_streak": streak, "message": message,
+    }
+
+
+def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str, Any]:
+    """단기 수익률이 아니라 반복 가능한 행동을 믿도록 개인 운용 규칙을 고정한다."""
+    amount = int(round(float(profile.get("monthly_contribution_krw", 0))))
+    day = int(profile.get("monthly_contribution_day", 25))
+    loss_label = {
+        "up_to_10": "10% 이내", "up_to_25": "25% 이내", "over_25": "25% 초과",
+    }.get(str(profile.get("max_loss_tolerance")), "설문에서 정한 범위")
+    return {
+        "title": "내가 믿을 것은 수익률이 아니라 이 운용 규칙이에요",
+        "investable_asset_boundary": (
+            "큰 비중을 투자한다는 뜻은 총자산 전부가 아니라, 비상금과 3년 안에 쓸 돈을 뺀 "
+            "투자 가능 자산 안에서 목표비중을 지킨다는 뜻이에요."
+        ),
+        "guarantee_boundary": (
+            "주식·채권·금 포트폴리오는 원금이나 연평균 수익률을 보장하지 않아요. "
+            "이 계획이 보장하는 것은 판단 시점과 행동 기준뿐이에요."
+        ),
+        "loss_contract": {
+            "declared_tolerance": loss_label,
+            "within_tolerance": "가격 하락만으로 즉시 전량 매도하지 않고 다음 정기 점검까지 규칙을 유지해요.",
+            "beyond_tolerance": (
+                "실제 손실이 내가 정한 한도를 넘으면 신규 투입을 멈추고, 전량 매도보다 먼저 "
+                "위험등급과 생활자금 상황을 다시 평가해요."
+            ),
+        },
+        "rules": [
+            {
+                "id": "protect", "title": "생활 기반을 투자와 분리",
+                "when": "항상",
+                "action": "비상금·3년 내 사용 자금·부채 상환금은 포트폴리오 밖에 둬요.",
+            },
+            {
+                "id": "contribute", "title": "같은 날, 같은 금액을 적립",
+                "when": f"매월 {day}일",
+                "action": (
+                    f"{amount:,}원을 목표보다 부족한 자산군부터 채워요."
+                    if amount > 0 else "지속 가능한 월 적립금을 정한 뒤 부족 자산군부터 채워요."
+                ),
+            },
+            {
+                "id": "rebalance", "title": "매매는 정해진 조건에서만",
+                "when": "분기 점검일이면서 목표에서 5%p 이상 이탈",
+                "action": "새 투자금과 초과 현금을 먼저 쓰고, 그래도 부족할 때만 매도를 검토해요.",
+            },
+            {
+                "id": "market", "title": "시장 의견은 ±5%p로 제한",
+                "when": "완료된 두 달의 VT 추세가 같은 방향일 때",
+                "action": "주식 비중만 ±5%p 범위에서 조정하고 진행 중인 달에는 반응하지 않아요.",
+            },
+            {
+                "id": "concentration", "title": "한 번의 실패가 계획을 깨지 않게",
+                "when": "개별 종목이 투자 가능 자산의 10%를 넘을 때",
+                "action": "추가 매수를 멈추고 분산 자산군으로 새 돈을 배분해요.",
+            },
+            {
+                "id": "change", "title": "최근 수익률로 규칙을 바꾸지 않기",
+                "when": "목표·투자기간·소득·부채·손실 감내도가 실제로 바뀔 때만",
+                "action": f"{RISK_LABELS[risk_level]} 위험등급을 다시 평가하고 새 계획을 저장해요.",
+            },
+        ],
+        "ignore_signals": [
+            "하루나 한 달의 급등락", "뉴스·커뮤니티의 확신", "다른 사람의 단기 수익률",
+            "손실을 빨리 만회하고 싶은 감정",
+        ],
+        "confidence_note": (
+            "투자 비중을 늘릴 근거는 최근 수익이 아니라 생활자금 분리, 감당 가능한 손실 한도, "
+            "그리고 여러 분기에 걸쳐 규칙을 실제로 지킨 기록이에요."
+        ),
+    }
+
+
 def build_security_type_map(stocks: list[dict[str, Any]]) -> dict[str, str]:
     return {
         str(item.get("symbol")): str(item.get("securityType") or "").upper()

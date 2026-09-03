@@ -331,6 +331,8 @@ def _portfolio_profile(**overrides):
         "max_loss_tolerance": "over_25",
         "loss_reaction": "hold",
         "experience_level": "none",
+        "monthly_contribution_krw": 300_000,
+        "monthly_contribution_day": 25,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -458,6 +460,41 @@ def test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning(
     assert result["overlay"]["max_drawdown_pct"] >= 0
     assert "최적화" in result["assumption"]
     print("✅ portfolio.evaluate_market_overlay: 기본비중 대비 MDD·회전율 별도 비교 + 미래참조 없음 OK")
+
+
+def test_portfolio_contribution_policy_and_adherence_history():
+    target = {"equity": 60.0, "bond": 25.0, "gold": 10.0, "cash": 5.0}
+    split = portfolio.build_contribution_plan(300_001, 25, target)
+    assert split["status"] == "ready"
+    assert sum(split["allocations_krw"].values()) == 300_001
+    assert split["allocations_krw"]["equity"] == 180_001
+
+    underweight = portfolio.build_contribution_plan(
+        10_000, 25, target,
+        current_values_krw={"equity": 90_000, "bond": 0, "gold": 0, "cash": 10_000},
+    )
+    assert underweight["method"] == "underweight_first"
+    assert underweight["allocations_krw"]["equity"] == 0
+    assert sum(underweight["allocations_krw"].values()) == 10_000
+
+    blocked = portfolio.build_contribution_plan(300_000, 25, target, can_invest=False)
+    assert blocked["status"] == "blocked" and sum(blocked["allocations_krw"].values()) == 0
+
+    policy = portfolio.build_operating_policy(_portfolio_profile(), "moderate")
+    assert "보장하지 않" in policy["guarantee_boundary"]
+    assert "총자산 전부가 아니라" in policy["investable_asset_boundary"]
+    assert len(policy["rules"]) == 6
+
+    adherence = portfolio.summarize_adherence([
+        {"reviewed_at": "2026-01-01", "rules_followed": True},
+        {"reviewed_at": "2026-04-01", "rules_followed": False},
+        {"reviewed_at": "2026-07-01", "rules_followed": True},
+    ])
+    assert adherence == {
+        "completed_reviews": 3, "followed_reviews": 2, "current_streak": 1,
+        "message": "최근 1회 연속으로 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
+    }
+    print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
 
 
 def test_portfolio_account_classification_threshold_and_safety_blocks():
@@ -2566,6 +2603,7 @@ if __name__ == "__main__":
     test_portfolio_allocations_sum_to_100_for_every_profile_and_regime()
     test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
+    test_portfolio_contribution_policy_and_adherence_history()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_sma()
     test_ma_crossover_round_trip()

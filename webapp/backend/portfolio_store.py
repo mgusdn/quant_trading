@@ -30,9 +30,29 @@ def save(profile: dict[str, Any], path: Path | str = DEFAULT_PATH) -> dict[str, 
     return profile
 
 
-def mark_reviewed(reviewed_at: str, path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
+def mark_reviewed(
+    reviewed_at: str,
+    path: Path | str = DEFAULT_PATH,
+    adherence: dict[str, bool] | None = None,
+) -> dict[str, Any]:
     profile = load(path)
     if profile is None:
         raise ValueError("먼저 투자 프로필을 저장하세요.")
+    checks = adherence or {
+        "no_impulse_trades": True,
+        "protected_funds_untouched": True,
+        "allocation_based_decisions": True,
+    }
+    record = {
+        "reviewed_at": reviewed_at,
+        **checks,
+        "rules_followed": all(checks.values()),
+    }
+    history = [
+        row for row in profile.get("review_history", [])
+        if str(row.get("reviewed_at")) != reviewed_at
+    ]
+    history.append(record)
+    profile["review_history"] = history[-40:]
     profile["last_reviewed_at"] = reviewed_at
     return save(profile, path)

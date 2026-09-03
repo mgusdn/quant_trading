@@ -704,8 +704,16 @@ class PortfolioProfileRequest(BaseModel):
     max_loss_tolerance: Literal["up_to_10", "up_to_25", "over_25"]
     loss_reaction: Literal["sell_all", "sell_some", "hold", "buy_more"]
     experience_level: Literal["none", "under_3y", "over_3y"]
+    monthly_contribution_krw: float = Field(default=0, ge=0)
+    monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     confirmed_risk_level: RiskLevel | None = None
     classification_overrides: dict[str, AssetClass] = Field(default_factory=dict)
+
+
+class PortfolioReviewRequest(BaseModel):
+    no_impulse_trades: bool = True
+    protected_funds_untouched: bool = True
+    allocation_based_decisions: bool = True
 
 
 def _model_dict(model: BaseModel) -> dict[str, Any]:
@@ -766,8 +774,11 @@ def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
         # "추천 결과 그대로"로 저장해도 실제로 확인한 등급을 프로필에 명시적으로 남긴다.
         payload["confirmed_risk_level"] = assessment["confirmed_risk_level"]
         previous = portfolio_store.load()
-        if previous and previous.get("last_reviewed_at"):
-            payload["last_reviewed_at"] = previous["last_reviewed_at"]
+        if previous:
+            if previous.get("last_reviewed_at"):
+                payload["last_reviewed_at"] = previous["last_reviewed_at"]
+            if previous.get("review_history"):
+                payload["review_history"] = previous["review_history"]
         payload["updated_at"] = datetime.now(timezone.utc).astimezone().isoformat()
         portfolio_store.save(payload)
         return {"profile": payload, "assessment": assessment}
@@ -820,12 +831,29 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     "actionable": False,
                 }
 
+        account_values = None
+        if (account_analysis and account_analysis.get("connected")
+                and not account_analysis.get("unclassified")
+                and not account_analysis.get("excluded_symbols")):
+            account_values = account_analysis.get("values_krw")
+        contribution_plan = portfolio.build_contribution_plan(
+            saved.get("monthly_contribution_krw", 0),
+            saved.get("monthly_contribution_day", 25),
+            allocation["final"],
+            current_values_krw=account_values,
+            can_invest=assessment["status"] == "ready",
+        )
         return {
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
             "allocation": allocation,
             "market_regime": market_regime,
             "review": review,
+            "adherence": portfolio.summarize_adherence(saved.get("review_history")),
+            "operating_policy": portfolio.build_operating_policy(
+                saved, assessment["confirmed_risk_level"],
+            ),
+            "contribution_plan": contribution_plan,
             "instruments": portfolio.instrument_examples() if assessment["status"] == "ready" else [],
             "account": account_analysis,
             "warnings": warnings,
@@ -864,13 +892,15 @@ def api_portfolio_market_refresh() -> dict[str, Any]:
 
 
 @app.post("/api/portfolio-review-completed")
-def api_portfolio_review_completed() -> dict[str, Any]:
+def api_portfolio_review_completed(req: PortfolioReviewRequest | None = None) -> dict[str, Any]:
     try:
         reviewed_at = datetime.now(timezone.utc).astimezone().date().isoformat()
-        saved = portfolio_store.mark_reviewed(reviewed_at)
+        checks = _model_dict(req) if req is not None else None
+        saved = portfolio_store.mark_reviewed(reviewed_at, adherence=checks)
         return {
             "profile": saved,
             "review": portfolio.next_quarterly_review(reviewed_at),
+            "adherence": portfolio.summarize_adherence(saved.get("review_history")),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e

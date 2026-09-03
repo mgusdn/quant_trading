@@ -904,6 +904,8 @@ def _portfolio_profile(**overrides):
         "max_loss_tolerance": "over_25",
         "loss_reaction": "hold",
         "experience_level": "none",
+        "monthly_contribution_krw": 300000,
+        "monthly_contribution_day": 25,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -918,6 +920,17 @@ def test_portfolio_store_round_trip_and_review_date():
         assert portfolio_store.load(path) == saved
         reviewed = portfolio_store.mark_reviewed("2026-09-04", path)
         assert reviewed["last_reviewed_at"] == "2026-09-04"
+        assert reviewed["review_history"][0]["rules_followed"] is True
+        reviewed = portfolio_store.mark_reviewed(
+            "2026-09-04", path,
+            adherence={
+                "no_impulse_trades": False,
+                "protected_funds_untouched": True,
+                "allocation_based_decisions": True,
+            },
+        )
+        assert len(reviewed["review_history"]) == 1
+        assert reviewed["review_history"][0]["rules_followed"] is False
         assert portfolio_store.load(path)["last_reviewed_at"] == "2026-09-04"
     print("✅ portfolio_store: 프로필 저장/조회/분기 점검일 기록 OK")
 
@@ -941,6 +954,11 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
         )
     assert rejected.status_code == 400
     assert "올릴 수 없" in rejected.json()["detail"]
+
+    invalid_contribution = _portfolio_profile(monthly_contribution_krw=-1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_contribution)
+    assert rejected.status_code == 422
     print("✅ /api/portfolio-profile: 저장+판정 및 추천보다 높은 등급 거부 OK")
 
 
@@ -960,6 +978,10 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert body["assessment"]["confirmed_risk_level"] == "moderate"
     assert body["allocation"]["final"] == {"equity": 65.0, "bond": 22.0, "gold": 8.0, "cash": 5.0}
     assert body["account"] is None
+    assert body["contribution_plan"]["monthly_amount_krw"] == 300000
+    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 300000
+    assert body["adherence"]["completed_reviews"] == 0
+    assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
     assert len(body["instruments"]) == 7
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 계좌 없이 목표비중/상품 예시 + 주문 호출 없음 OK")
@@ -1055,12 +1077,22 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     assert refreshed.json()["policy_diagnostics"]["moderate"]["baseline"]["turnover_pct"] == 0
 
     profile = _portfolio_profile()
-    with mock.patch.object(portfolio_store, "mark_reviewed", return_value={**profile, "last_reviewed_at": "2026-09-04"}) as mark:
+    recorded = {
+        **profile,
+        "last_reviewed_at": "2026-09-04",
+        "review_history": [{"reviewed_at": "2026-09-04", "rules_followed": False}],
+    }
+    with mock.patch.object(portfolio_store, "mark_reviewed", return_value=recorded) as mark:
         client = TestClient(appmod.app)
-        reviewed = client.post("/api/portfolio-review-completed")
+        reviewed = client.post("/api/portfolio-review-completed", json={
+            "no_impulse_trades": False,
+            "protected_funds_untouched": True,
+            "allocation_based_decisions": True,
+        })
     assert reviewed.status_code == 200
-    mark.assert_called_once()
+    assert mark.call_args.kwargs["adherence"]["no_impulse_trades"] is False
     assert reviewed.json()["review"]["last_reviewed_at"] is not None
+    assert reviewed.json()["adherence"]["current_streak"] == 0
     print("✅ 포트폴리오 시장 수동 갱신 + 분기 점검 완료 기록 OK")
 
 

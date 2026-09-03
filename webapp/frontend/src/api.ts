@@ -12,6 +12,7 @@ import type {
   PortfolioPlanResponse,
   PortfolioProfile,
   PortfolioProfileResponse,
+  PortfolioReviewChecks,
   RebalancePlanResponse,
   SignalResponse,
   Strategy,
@@ -58,7 +59,7 @@ async function getJson<T>(
   return handleResponse<T>(await fetch(url, { signal }))
 }
 
-async function postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
+async function postJson<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -99,9 +100,13 @@ export const api = {
     postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
       "/api/portfolio-market/refresh", {},
     ),
-  completePortfolioReview: () =>
-    postJson<{ profile: PortfolioProfile; review: PortfolioPlanResponse["review"] }>(
-      "/api/portfolio-review-completed", {},
+  completePortfolioReview: (checks: PortfolioReviewChecks) =>
+    postJson<{
+      profile: PortfolioProfile
+      review: PortfolioPlanResponse["review"]
+      adherence: PortfolioPlanResponse["adherence"]
+    }>(
+      "/api/portfolio-review-completed", checks,
     ),
   // 실제 계좌 보유 비중 vs 목표 비중 리밸런싱 제안(참고용) — 서버가 직접 holdings 를 조회한다.
   rebalancePlan: (targetWeights: Record<string, number>, thresholdPct?: number) =>
