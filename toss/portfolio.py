@@ -29,6 +29,7 @@ GOAL_TARGET_BASES = ("today", "future_nominal")
 ACCOUNT_SCOPE_TOLERANCE_PCT = 5.0
 MAX_EVIDENCE_LAG_MONTHS = 3
 SINGLE_SECURITY_LIMIT_PCT = 10.0
+MATERIAL_EQUITY_DRAWDOWN_PCT = 20.0
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -885,6 +886,12 @@ def build_large_allocation_readiness(
         evidence_integrity.get("message")
         or "실제 관측 자료 여부와 추적 가능한 웹 출처를 확인해야 해요."
     )
+    stress_coverage = historical_evidence.get("stress_coverage", {})
+    stress_coverage_ready = stress_coverage.get("status") == "sufficient"
+    stress_coverage_detail = str(
+        stress_coverage.get("message")
+        or "주식 대형 낙폭·채권 손실·주식·채권 동반 하락 구간을 확인해야 해요."
+    )
     history_guard = historical_evidence.get("historical_guard", {})
     history_status = history_guard.get("status")
     history_ready = history_status == "within_observed_history"
@@ -974,6 +981,11 @@ def build_large_allocation_readiness(
             "detail": integrity_detail,
         },
         {
+            "id": "history_stress_coverage", "label": "하락·분산 실패 구간 포함",
+            "status": "passed" if stress_coverage_ready else "pending",
+            "detail": stress_coverage_detail,
+        },
+        {
             "id": "historical_loss", "label": "관측 손실 한도",
             "status": "passed" if history_ready else ("blocked" if history_blocked else "pending"),
             "detail": history_detail,
@@ -1006,7 +1018,7 @@ def build_large_allocation_readiness(
             criterion["detail"] for criterion in criteria if criterion["status"] != "passed"
         )
     elif (
-        not quality_ready or not integrity_ready or not history_ready
+        not quality_ready or not integrity_ready or not stress_coverage_ready or not history_ready
         or not overlay_ready or not goal_ready
     ):
         status = "evidence_needed"
@@ -1435,6 +1447,20 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "status": "unavailable",
             "observed_loss_amount_krw": None,
             "message": "과거 총수익 증거가 없으므로 큰 비중 투자 근거로 사용하지 않아요.",
+        },
+        "stress_coverage": {
+            "status": "unavailable",
+            "meets_large_allocation_standard": False,
+            "equity_max_drawdown_pct": None,
+            "equity_worst_month_pct": None,
+            "bond_worst_12m_pct": None,
+            "joint_equity_bond_down_months": 0,
+            "criteria": [],
+            "message": "과거 자료에 실제 하락·분산 실패 구간이 포함됐는지 확인하지 못했어요.",
+            "methodology_note": (
+                "주식 20% 낙폭·채권 12개월 손실·주식과 채권의 동반 하락은 "
+                "편안한 구간만 선택한 자료를 걸러내기 위한 제품 내부 문턱이에요."
+            ),
         },
         "market_overlay_history": {
             "status": "unavailable",
@@ -1927,6 +1953,97 @@ def _historical_curve_summary(
         "worst_12m_pct": round(min(rolling_12m), 4) if rolling_12m else None,
         "turnover_pct": round(turnover_pct, 4),
         "rebalance_events": rebalance_events,
+    }
+
+
+def _analyze_historical_stress_coverage(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    *,
+    evidence_status: str,
+) -> dict[str, Any]:
+    """편안한 구간만 골라 올린 자료가 큰 비중 근거로 쓰이지 않게 한다.
+
+    자산군 원본에 주식 자체의 의미 있는 낙폭, 채권 12개월 손실, 주식·채권
+    동반 약세가 모두 존재하는지 본다. 임계값은 안전성을 인증하는 통계 기준이 아니다.
+    """
+    equity_curve = [1.0]
+    for _, asset_returns in parsed_rows:
+        equity_curve.append(equity_curve[-1] * (1 + asset_returns["equity"] / 100))
+    equity_max_drawdown = _max_drawdown_pct(equity_curve)
+    equity_worst_month = min(row[1]["equity"] for row in parsed_rows)
+
+    bond_rolling_12m: list[float] = []
+    for end_index in range(11, len(parsed_rows)):
+        value = 1.0
+        for _, asset_returns in parsed_rows[end_index - 11:end_index + 1]:
+            value *= 1 + asset_returns["bond"] / 100
+        bond_rolling_12m.append((value - 1) * 100)
+    bond_worst_12m = min(bond_rolling_12m) if bond_rolling_12m else None
+    joint_down_months = sum(
+        1 for _, asset_returns in parsed_rows
+        if asset_returns["equity"] < 0 and asset_returns["bond"] < 0
+    )
+
+    criteria = [
+        {
+            "id": "material_equity_drawdown",
+            "label": "주식의 의미 있는 하락",
+            "passed": equity_max_drawdown + 1e-9 >= MATERIAL_EQUITY_DRAWDOWN_PCT,
+            "observed": f"최대낙폭 {equity_max_drawdown:.1f}%",
+            "required": f"원본 자료의 주식 낙폭 {MATERIAL_EQUITY_DRAWDOWN_PCT:.0f}% 이상",
+        },
+        {
+            "id": "bond_loss_window",
+            "label": "채권 약세 구간",
+            "passed": bond_worst_12m is not None and bond_worst_12m < 0,
+            "observed": (
+                f"최악 12개월 {bond_worst_12m:.1f}%"
+                if bond_worst_12m is not None else "12개월 구간 없음"
+            ),
+            "required": "채권 12개월 총수익률 0% 미만 구간 1개 이상",
+        },
+        {
+            "id": "joint_equity_bond_decline",
+            "label": "주식·채권 동반 하락",
+            "passed": joint_down_months >= 1,
+            "observed": f"{joint_down_months}개월",
+            "required": "동시 음수인 월 1개 이상",
+        },
+    ]
+    all_passed = all(criterion["passed"] for criterion in criteria)
+    if evidence_status != "analyzed":
+        status = "insufficient_data"
+        message = "기간·통화·최신성 기준을 먼저 충족해야 스트레스 구간 포함 여부를 근거로 쓸 수 있어요."
+    elif all_passed:
+        status = "sufficient"
+        message = (
+            "주식 대형 낙폭, 채권 12개월 손실, 주식·채권 동반 하락이 모두 포함됐어요. "
+            "더 큰 미래 위기를 포함한다는 뜻은 아니에요."
+        )
+    else:
+        status = "insufficient_stress"
+        missing = ", ".join(
+            criterion["label"] for criterion in criteria if not criterion["passed"]
+        )
+        message = (
+            f"자료에서 다음 스트레스를 확인하지 못했어요: {missing}. "
+            "성과가 좋아도 큰 비중 판단에는 스트레스 구간을 포함한 더 넓은 자료가 필요해요."
+        )
+    return {
+        "status": status,
+        "meets_large_allocation_standard": status == "sufficient",
+        "equity_max_drawdown_pct": round(equity_max_drawdown, 4),
+        "equity_worst_month_pct": round(equity_worst_month, 4),
+        "bond_worst_12m_pct": round(bond_worst_12m, 4) if bond_worst_12m is not None else None,
+        "joint_equity_bond_down_months": joint_down_months,
+        "criteria": criteria,
+        "message": message,
+        "methodology_note": (
+            f"주식 총수익지수의 고점 대비 {MATERIAL_EQUITY_DRAWDOWN_PCT:.0f}% 이상 낙폭, "
+            "채권의 음수 12개월 총수익, 주식·채권이 같이 하락한 월을 모두 요구하는 "
+            "제품 내부 자료 커버리지 문턱이에요. 각 사건의 독립성·발생확률·미래 최대손실을 "
+            "인증하지 않고, 전체 포트폴리오의 안전성이나 수익을 보장하지 않아요."
+        ),
     }
 
 
@@ -2652,6 +2769,9 @@ def analyze_total_return_history(
             f"{maximum_data_lag_months}개월 지연 자료만 사용해요."
         )
     status = "analyzed" if not quality_issues else "limited"
+    stress_coverage = _analyze_historical_stress_coverage(
+        parsed_rows, evidence_status=status,
+    )
 
     observed_loss_amount = int(round(principal * max_drawdown)) if principal > 0 else None
     tolerance_exceeded = tolerance_ceiling is not None and max_drawdown * 100 > tolerance_ceiling
@@ -2757,6 +2877,7 @@ def analyze_total_return_history(
             "observed_loss_amount_krw": observed_loss_amount,
             "message": guard_message,
         },
+        "stress_coverage": stress_coverage,
         "market_overlay_history": market_overlay_history,
         "goal_history": goal_history,
         "methodology_note": (

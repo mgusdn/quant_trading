@@ -515,7 +515,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "historical_loss" | "market_overlay_history" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -702,6 +702,23 @@ export interface PortfolioHistoricalEvidence {
     status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
     observed_loss_amount_krw: number | null
     message: string
+  }
+  stress_coverage: {
+    status: "unavailable" | "insufficient_data" | "insufficient_stress" | "sufficient"
+    meets_large_allocation_standard: boolean
+    equity_max_drawdown_pct: number | null
+    equity_worst_month_pct: number | null
+    bond_worst_12m_pct: number | null
+    joint_equity_bond_down_months: number
+    criteria: Array<{
+      id: "material_equity_drawdown" | "bond_loss_window" | "joint_equity_bond_decline"
+      label: string
+      passed: boolean
+      observed: string
+      required: string
+    }>
+    message: string
+    methodology_note: string
   }
   market_overlay_history: {
     status: "unavailable" | "limited" | "evaluated"

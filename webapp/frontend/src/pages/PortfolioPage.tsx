@@ -1009,6 +1009,32 @@ export function PortfolioPage() {
                     </table>
                   </div>
                 </div>
+                {plan.historical_evidence.stress_coverage.status !== "unavailable" && (
+                  <div className="allocation-comparison-section">
+                    <div className="stability-title">
+                      <strong>하락·분산 실패 구간 포함 여부</strong>
+                      <span className={`badge ${plan.historical_evidence.stress_coverage.status === "sufficient" ? "accent" : "warning"}`}>
+                        {plan.historical_evidence.stress_coverage.status === "sufficient" ? "문턱 통과" : "구간 보완 필요"}
+                      </span>
+                    </div>
+                    <p>{plan.historical_evidence.stress_coverage.message}</p>
+                    <div className="readiness-criteria">
+                      {plan.historical_evidence.stress_coverage.criteria.map((criterion) => (
+                        <div className={`readiness-criterion ${criterion.passed ? "passed" : "pending"}`} key={criterion.id}>
+                          <div>
+                            <strong>{criterion.label}</strong>
+                            <span>{criterion.passed ? "포함" : "미포함"}</span>
+                          </div>
+                          <p>{criterion.observed}</p>
+                          <small className="hint">기준: {criterion.required}</small>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="hint allocation-comparison-note">
+                      {plan.historical_evidence.stress_coverage.methodology_note}
+                    </div>
+                  </div>
+                )}
                 {plan.historical_evidence.market_overlay_history.strategic
                   && plan.historical_evidence.market_overlay_history.dynamic_overlay && (
                     <div className="allocation-comparison-section">

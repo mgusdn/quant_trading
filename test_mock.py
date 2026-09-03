@@ -785,6 +785,8 @@ def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=9):
             year, month = year + 1, 1
         else:
             month += 1
+    if count > 54:
+        rows[54].update({"equity": -25.0, "bond": -5.0, "gold": 8.0, "cash": 0.1})
     return rows
 
 
@@ -857,6 +859,8 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert result["historical_guard"]["status"] == "over_observed_limits"
     assert result["historical_guard"]["observed_loss_amount_krw"] == 2_000_000
     assert "손실예산 1,500,000원을 초과" in result["historical_guard"]["message"]
+    assert result["stress_coverage"]["status"] == "sufficient"
+    assert result["stress_coverage"]["meets_large_allocation_standard"] is True
     overlay = result["market_overlay_history"]
     assert overlay["status"] == "evaluated"
     assert overlay["signal_observation_months"] == 109
@@ -886,6 +890,9 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert monotonic["metrics"]["max_drawdown_pct"] == 0.0
     assert monotonic["metrics"]["longest_underwater_months"] == 0
     assert monotonic["historical_guard"]["status"] == "within_observed_history"
+    assert monotonic["stress_coverage"]["status"] == "insufficient_stress"
+    assert monotonic["stress_coverage"]["meets_large_allocation_standard"] is False
+    assert all(not row["passed"] for row in monotonic["stress_coverage"]["criteria"])
     for row in monotonic["metrics"]["rolling_horizons"]:
         assert row["negative_windows"] == 0
         assert math.isclose(row["worst_annualized_return_pct"], 12.6825, abs_tol=1e-4)
@@ -1433,7 +1440,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         assessment, stress, history, three_reviews,
     )
     assert practice["status"] == "practice_period"
-    assert practice["checks_passed"] == 7
+    assert practice["checks_passed"] == 8
     assert practice["current_review_streak"] == 3
 
     four_reviews = portfolio.summarize_adherence([
@@ -1448,9 +1455,36 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
     assert eligible["status"] == "eligible_for_review"
     assert eligible["can_consider_large_allocation"] is True
-    assert eligible["checks_passed"] == eligible["checks_total"] == 8
+    assert eligible["checks_passed"] == eligible["checks_total"] == 9
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    calm_rows = _portfolio_observed_like_rows()
+    calm_rows[54].update({"equity": 4.0, "bond": -0.2, "gold": 1.0, "cash": 0.2})
+    calm_history = portfolio.analyze_total_return_history(
+        calm_rows, portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="하락장이 빠진 관측형 검증",
+        source_url="https://www.portfoliovisualizer.com/",
+        asset_sources=_portfolio_asset_sources(calm_rows), require_source_snapshots=True,
+        evidence_kind="observed", includes_distributions=True, return_currency="KRW",
+        strategic_weights=portfolio.BASE_ALLOCATIONS["aggressive"],
+        investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+        declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+        goal_target_krw=20_000_000, goal_monthly_contribution_krw=300_000,
+        goal_horizon_months=60,
+    )
+    assert calm_history["evidence_integrity"]["status"] == "source_matched_observed"
+    assert calm_history["historical_guard"]["status"] == "within_observed_history"
+    assert calm_history["stress_coverage"]["status"] == "insufficient_stress"
+    calm_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, calm_history, four_reviews,
+    )
+    assert calm_gate["status"] == "evidence_needed"
+    assert calm_gate["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "history_stress_coverage" and row["status"] == "pending"
+        for row in calm_gate["criteria"]
+    )
 
     suspicious_rows = _portfolio_total_return_rows()
     suspicious_history = portfolio.analyze_total_return_history(
