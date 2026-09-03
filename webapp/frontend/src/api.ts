@@ -2,6 +2,8 @@ import type {
   AccountHistoryResponse,
   AccountItem,
   BacktestResponse,
+  BriefFetchResponse,
+  BriefResponse,
   CompareAllResponse,
   HoldingsResponse,
   OptimizeRobustGridResponse,
@@ -138,4 +140,9 @@ export const api = {
     postJson<WatchlistResponse>("/api/watchlist", item),
   removeFromWatchlist: (symbol: string) =>
     deleteJson<WatchlistResponse>(`/api/watchlist/${encodeURIComponent(symbol)}`),
+
+  brief: (): Promise<BriefResponse> => getJson<BriefResponse>("/api/brief"),
+
+  briefFetch: (symbols: string[]): Promise<BriefFetchResponse> =>
+    postJson<BriefFetchResponse>("/api/brief/fetch", { symbols }),
 }

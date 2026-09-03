@@ -280,3 +280,29 @@ export interface RebalancePlanResponse {
   excluded_symbols?: string[]
   note?: string
 }
+
+/** 오늘 브리핑 표의 행 하나 — /api/brief 응답. */
+export interface BriefRow {
+  symbol: string
+  name: string | null
+  held: boolean
+  quantity: string | null
+  profit_loss_rate: number | null
+  action: "BUY" | "SELL" | "HOLD" | "MIXED" | null
+  verdict: "buy" | "sell" | "watch" | "risk" | "unknown"
+  risk_label: string | null
+  max_drawdown_pct: number | null
+  error: string | null
+}
+
+export interface BriefResponse {
+  generated_at: string
+  rows: BriefRow[]
+  missing_symbols: string[]
+  account_error: string | null
+}
+
+export interface BriefFetchResponse {
+  fetched: Record<string, number>
+  failed: string[]
+}
