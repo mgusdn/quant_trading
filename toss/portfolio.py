@@ -23,6 +23,7 @@ GOAL_COST_HEADROOM_CAP_PCT = 20.0
 MIN_DISTINCT_RISKY_RETURNS = 6
 GOAL_TARGET_BASES = ("today", "future_nominal")
 ACCOUNT_SCOPE_TOLERANCE_PCT = 5.0
+MAX_EVIDENCE_LAG_MONTHS = 3
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -1278,6 +1279,10 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "includes_distributions": None,
         "period_from": None,
         "period_to": None,
+        "latest_completed_month": None,
+        "data_lag_months": None,
+        "maximum_data_lag_months": MAX_EVIDENCE_LAG_MONTHS,
+        "is_stale": False,
         "observation_months": 0,
         "minimum_months": 120,
         "quality_issues": [
@@ -1683,6 +1688,7 @@ def analyze_total_return_history(
     goal_horizon_months: int = 0,
     minimum_goal_windows: int = 12,
     minimum_months: int = 120,
+    maximum_data_lag_months: int = MAX_EVIDENCE_LAG_MONTHS,
     threshold_pct: float = 5.0,
     as_of: date | None = None,
 ) -> dict[str, Any]:
@@ -1704,6 +1710,8 @@ def analyze_total_return_history(
         raise ValueError("return_currency 는 KRW 또는 USD 여야 해요.")
     if minimum_months < 12:
         raise ValueError("minimum_months 는 12 이상이어야 해요.")
+    if not 0 <= maximum_data_lag_months <= 24:
+        raise ValueError("maximum_data_lag_months 는 0~24 사이여야 해요.")
     if minimum_goal_windows < 1:
         raise ValueError("minimum_goal_windows 는 1 이상이어야 해요.")
     if threshold_pct < 0:
@@ -1729,6 +1737,7 @@ def analyze_total_return_history(
 
     today = as_of or date.today()
     latest_completed = (today.year - 1, 12) if today.month == 1 else (today.year, today.month - 1)
+    latest_completed_label = f"{latest_completed[0]:04d}-{latest_completed[1]:02d}"
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
     for row in rows:
         month_key = _parse_month(row.get("month"))
@@ -1762,6 +1771,13 @@ def analyze_total_return_history(
             raise ValueError(
                 f"월별 데이터가 연속적이지 않아요. {expected[0]:04d}-{expected[1]:02d} 데이터가 필요해요."
             )
+
+    last_month_key = parsed_rows[-1][0]
+    data_lag_months = (
+        (latest_completed[0] - last_month_key[0]) * 12
+        + latest_completed[1] - last_month_key[1]
+    )
+    is_stale = data_lag_months > maximum_data_lag_months
 
     evidence_integrity = _assess_evidence_integrity(
         parsed_rows,
@@ -1877,6 +1893,12 @@ def analyze_total_return_history(
         )
     if currency != "KRW":
         quality_issues.append("USD 수익률은 원화 생활기준의 환율 변동을 포함하지 않아요.")
+    if is_stale:
+        quality_issues.append(
+            f"자료가 {months[-1]}에서 끝나 최신 완료월 {latest_completed_label}보다 "
+            f"{data_lag_months}개월 오래됐어요. 큰 비중 판단에는 최대 "
+            f"{maximum_data_lag_months}개월 지연 자료만 사용해요."
+        )
     status = "analyzed" if not quality_issues else "limited"
 
     observed_loss_amount = int(round(principal * max_drawdown)) if principal > 0 else None
@@ -1886,7 +1908,7 @@ def analyze_total_return_history(
     )
     if status != "analyzed":
         guard_status = "insufficient_evidence"
-        guard_message = "기간 또는 통화 기준이 부족해 큰 비중 투자 판단에 사용하지 않아요."
+        guard_message = "기간·통화 또는 최신성 기준이 부족해 큰 비중 투자 판단에 사용하지 않아요."
     elif principal <= 0 or loss_budget <= 0:
         guard_status = "needs_inputs"
         guard_message = "투자 가능 자산과 원화 손실예산을 입력해야 과거 낙폭을 원화 기준과 비교할 수 있어요."
@@ -1936,6 +1958,10 @@ def analyze_total_return_history(
         "includes_distributions": True,
         "period_from": months[0],
         "period_to": months[-1],
+        "latest_completed_month": latest_completed_label,
+        "data_lag_months": data_lag_months,
+        "maximum_data_lag_months": maximum_data_lag_months,
+        "is_stale": is_stale,
         "observation_months": len(monthly_returns),
         "minimum_months": minimum_months,
         "quality_issues": quality_issues,
@@ -1971,6 +1997,8 @@ def analyze_total_return_history(
             "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 과거 시점별 시장 조정 신호를 "
             "재현한 동적 백테스트는 아니에요. "
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
+            f"큰 비중 근거에는 최신 완료월보다 최대 {maximum_data_lag_months}개월 늦은 자료까지만 "
+            "사용하며 이 최신성 문턱은 수익 보장 기준이 아닌 갱신 누락 방지 규칙이에요. "
             "자료 형태 검사는 원자료 진위를 인증하지 않으며, 과거 성과는 미래 수익이나 "
             "최대손실을 보장하지 않아요."
         ),

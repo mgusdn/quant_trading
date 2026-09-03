@@ -788,7 +788,9 @@ export function PortfolioPage() {
             <div className="card-title">
               <span>과거 총수익 증거</span>
               <span className={`badge ${plan.historical_evidence.data_quality === "sufficient" ? "accent" : "warning"}`}>
-                {plan.historical_evidence.data_quality === "sufficient" ? "120개월 이상 · 원화" : "검증 자료 보완 필요"}
+                {plan.historical_evidence.data_quality === "sufficient"
+                  ? "120개월 이상 · 원화 · 최신"
+                  : plan.historical_evidence.is_stale ? "자료 오래됨" : "검증 자료 보완 필요"}
               </span>
             </div>
             {plan.historical_evidence.source_name && (
@@ -796,6 +798,8 @@ export function PortfolioPage() {
                 <strong>{plan.historical_evidence.source_name}</strong>
                 <span>{plan.historical_evidence.period_from}–{plan.historical_evidence.period_to}
                   · {plan.historical_evidence.observation_months}개월 · {plan.historical_evidence.return_currency}
+                  {plan.historical_evidence.data_lag_months !== null
+                    && ` · 최신 완료월 대비 ${plan.historical_evidence.data_lag_months}개월 지연`}
                   {plan.historical_evidence.source_url && plan.historical_evidence.evidence_integrity.source_url_valid && (
                     <> · <a href={plan.historical_evidence.source_url} target="_blank" rel="noreferrer">원자료 출처</a></>
                   )}</span>

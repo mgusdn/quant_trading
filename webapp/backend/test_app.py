@@ -919,9 +919,21 @@ def _portfolio_profile(**overrides):
     return result
 
 
-def _portfolio_evidence_rows(count=120, *, value=1.0, start_year=2016, start_month=1):
+def _portfolio_evidence_start(count: int) -> tuple[int, int]:
+    latest_completed = date.today().replace(day=1) - timedelta(days=1)
+    start_index = latest_completed.year * 12 + latest_completed.month - count
+    year, zero_based_month = divmod(start_index, 12)
+    return year, zero_based_month + 1
+
+
+def _portfolio_evidence_rows(
+    count=120, *, value=1.0, start_year=None, start_month=None,
+):
     rows = []
-    year, month = start_year, start_month
+    year, month = (
+        _portfolio_evidence_start(count)
+        if start_year is None else (start_year, start_month or 1)
+    )
     for _ in range(count):
         rows.append({
             "month": f"{year:04d}-{month:02d}",
@@ -934,7 +946,9 @@ def _portfolio_evidence_rows(count=120, *, value=1.0, start_year=2016, start_mon
     return rows
 
 
-def _portfolio_observed_like_evidence_rows(count=132, *, start_year=2015, start_month=1):
+def _portfolio_observed_like_evidence_rows(
+    count=132, *, start_year=None, start_month=None,
+):
     patterns = {
         "equity": [4, -2, 5, 1, 3, -1, 4, 0.5, 2, 3.5, -2.5, 2],
         "bond": [0.6, 0.2, -0.4, 0.5, 0.1, 0.3, -0.2, 0.4, 0.2, 0.5, -0.1, 0.3],
@@ -942,7 +956,10 @@ def _portfolio_observed_like_evidence_rows(count=132, *, start_year=2015, start_
         "cash": [0.15, 0.18, 0.2, 0.22, 0.25, 0.23, 0.2, 0.18, 0.16, 0.17, 0.19, 0.21],
     }
     rows = []
-    year, month = start_year, start_month
+    year, month = (
+        _portfolio_evidence_start(count)
+        if start_year is None else (start_year, start_month or 1)
+    )
     for index in range(count):
         rows.append({
             "month": f"{year:04d}-{month:02d}",
@@ -1026,7 +1043,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         "evidence_kind": "observed",
         "return_currency": "KRW",
         "includes_distributions": True,
-        "rows": _portfolio_observed_like_evidence_rows(120, start_year=2016),
+        "rows": _portfolio_observed_like_evidence_rows(120),
     }
     captured = {}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -1062,6 +1079,23 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         response = TestClient(appmod.app).put("/api/portfolio-evidence", json=invalid_kind)
     assert response.status_code == 422
 
+    stale_payload = {
+        **payload,
+        "rows": _portfolio_observed_like_evidence_rows(120, start_year=2010),
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
+         mock.patch.object(appmod, "_load_market_regime", return_value={
+             "regime": "neutral", "data_as_of": None, "is_stale": True,
+             "reason": "테스트", "policy_note": "테스트", "evidence": [],
+         }):
+        response = TestClient(appmod.app).put("/api/portfolio-evidence", json=stale_payload)
+    assert response.status_code == 200, response.text
+    stale_body = response.json()["evidence"]
+    assert stale_body["status"] == "limited" and stale_body["is_stale"] is True
+    assert stale_body["historical_guard"]["status"] == "insufficient_evidence"
+    assert any("최신 완료월" in issue for issue in stale_body["quality_issues"])
+
     legacy_payload = dict(payload)
     legacy_payload.pop("evidence_kind")
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -1087,7 +1121,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 200
     assert response.json()["evidence"]["status"] == "missing"
     clear.assert_called_once()
-    print("✅ /api/portfolio-evidence: 총수익 확인·120개월·오프라인 저장 API OK")
+    print("✅ /api/portfolio-evidence: 총수익 확인·120개월·최신성·오프라인 저장 API OK")
 
 
 def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
@@ -1597,7 +1631,7 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
 
 def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
-    evidence_rows = _portfolio_observed_like_evidence_rows(120, start_year=2016)
+    evidence_rows = _portfolio_observed_like_evidence_rows(120)
     for asset in portfolio.ASSET_CLASSES:
         evidence_rows[60][asset] = -50.0
     evidence = {

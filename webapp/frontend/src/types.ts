@@ -598,6 +598,10 @@ export interface PortfolioHistoricalEvidence {
   includes_distributions: boolean | null
   period_from: string | null
   period_to: string | null
+  latest_completed_month: string | null
+  data_lag_months: number | null
+  maximum_data_lag_months: number
+  is_stale: boolean
   observation_months: number
   minimum_months: number
   quality_issues: string[]

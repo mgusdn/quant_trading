@@ -744,7 +744,7 @@ def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
     print("✅ portfolio.build_stress_test: 고정 충격·원화 손실·보장 불가 경계 OK")
 
 
-def _portfolio_total_return_rows(count=120, *, start_year=2016, start_month=1, value=1.0):
+def _portfolio_total_return_rows(count=120, *, start_year=2016, start_month=9, value=1.0):
     rows = []
     year, month = start_year, start_month
     for _ in range(count):
@@ -759,7 +759,7 @@ def _portfolio_total_return_rows(count=120, *, start_year=2016, start_month=1, v
     return rows
 
 
-def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=1):
+def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=9):
     patterns = {
         "equity": [4, -2, 5, 1, 3, -1, 4, 0.5, 2, 3.5, -2.5, 2],
         "bond": [0.6, 0.2, -0.4, 0.5, 0.1, 0.3, -0.2, 0.4, 0.2, 0.5, -0.1, 0.3],
@@ -798,11 +798,13 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert result["status"] == "analyzed" and result["data_quality"] == "sufficient"
     assert result["evaluation_basis"] == "provided_target"
     assert result["evaluated_weights"] == portfolio.BASE_ALLOCATIONS["moderate"]
-    assert result["period_from"] == "2016-01" and result["period_to"] == "2025-12"
+    assert result["period_from"] == "2016-09" and result["period_to"] == "2026-08"
+    assert result["latest_completed_month"] == "2026-08"
+    assert result["data_lag_months"] == 0 and result["is_stale"] is False
     assert result["observation_months"] == 120
     assert metrics["max_drawdown_pct"] == 20.0
-    assert metrics["max_drawdown_peak_month"] == "2020-12"
-    assert metrics["max_drawdown_trough_month"] == "2021-01"
+    assert metrics["max_drawdown_peak_month"] == "2021-08"
+    assert metrics["max_drawdown_trough_month"] == "2021-09"
     assert metrics["worst_month_pct"] == -20.0
     assert metrics["rolling_12m_windows"] == 109
     assert metrics["negative_12m_windows"] > 0
@@ -876,6 +878,24 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
     )
     assert usd["status"] == "limited" and any("환율" in issue for issue in usd["quality_issues"])
 
+    freshness_boundary = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(120, start_year=2016, start_month=6),
+        portfolio.BASE_ALLOCATIONS["moderate"], source_name="최신성 경계",
+        includes_distributions=True, return_currency="KRW", as_of=date(2026, 9, 4),
+    )
+    assert freshness_boundary["status"] == "analyzed"
+    assert freshness_boundary["data_lag_months"] == 3
+    assert freshness_boundary["is_stale"] is False
+    stale = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(120, start_year=2016, start_month=5),
+        portfolio.BASE_ALLOCATIONS["moderate"], source_name="오래된 자료",
+        includes_distributions=True, return_currency="KRW", as_of=date(2026, 9, 4),
+    )
+    assert stale["status"] == "limited" and stale["is_stale"] is True
+    assert stale["data_lag_months"] == 4
+    assert stale["historical_guard"]["status"] == "insufficient_evidence"
+    assert any("최신 완료월" in issue and "4개월" in issue for issue in stale["quality_issues"])
+
     cases = [
         (_portfolio_total_return_rows(11), {"includes_distributions": True}, "최소 12개"),
         (_portfolio_total_return_rows(12), {"includes_distributions": False}, "총수익률"),
@@ -901,7 +921,17 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
             raise AssertionError(f"잘못된 총수익 자료를 거부해야 해요: {expected}")
         except ValueError as error:
             assert expected in str(error), error
-    print("✅ portfolio.analyze_total_return_history: 120개월·원화 품질·분기 5%p·입력 검증 OK")
+    try:
+        portfolio.analyze_total_return_history(
+            _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+            source_name="잘못된 최신성", includes_distributions=True,
+            return_currency="KRW", maximum_data_lag_months=25,
+            as_of=date(2026, 9, 4),
+        )
+        raise AssertionError("최신성 허용 범위 24개월 초과는 거부해야 해요")
+    except ValueError as error:
+        assert "0~24" in str(error)
+    print("✅ portfolio.analyze_total_return_history: 120개월·원화·최신성·분기 5%p 검증 OK")
 
 
 def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data():
@@ -912,13 +942,13 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
         "as_of": date(2026, 9, 4),
     }
     unverified = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016),
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
         portfolio.BASE_ALLOCATIONS["moderate"], **base_options,
     )
     assert unverified["evidence_integrity"]["status"] == "unverified"
 
     hypothetical = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016),
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="hypothetical", **base_options,
     )
     assert hypothetical["data_quality"] == "sufficient"
@@ -926,7 +956,7 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     assert "분석 연습" in hypothetical["evidence_integrity"]["message"]
 
     no_url = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016),
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed", **base_options,
     )
     assert no_url["evidence_integrity"]["status"] == "unverified"
@@ -940,7 +970,7 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     assert copied["evidence_integrity"]["meets_large_allocation_standard"] is False
 
     observed = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016),
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
         source_url="https://example.com/returns", **base_options,
     )
@@ -983,7 +1013,7 @@ def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_start
     assert reached["max_annual_cost_drag_pct"] == 0
 
     robust = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(132, start_year=2015, value=1.2),
+        _portfolio_total_return_rows(132, start_year=2015, start_month=9, value=1.2),
         portfolio.BASE_ALLOCATIONS["moderate"],
         source_name="합성 비용여유", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, goal_target_krw=100_000_000,
@@ -999,7 +1029,7 @@ def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_start
     assert "실제 비용 추정치가 아니라" in robust["methodology_note"]
 
     missed = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(132, start_year=2015, value=0.0),
+        _portfolio_total_return_rows(132, start_year=2015, start_month=9, value=0.0),
         portfolio.BASE_ALLOCATIONS["moderate"],
         source_name="합성 미달경로", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, goal_target_krw=20_000_000,
@@ -1211,7 +1241,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
 
     missed_goal_history = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(132, start_year=2015, value=0.0),
+        _portfolio_total_return_rows(132, start_year=2015, start_month=9, value=0.0),
         portfolio.BASE_ALLOCATIONS["aggressive"],
         source_name="합성 목표미달", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
@@ -1228,7 +1258,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
 
     fragile_goal_history = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(132, start_year=2015, value=0.0),
+        _portfolio_total_return_rows(132, start_year=2015, start_month=9, value=0.0),
         portfolio.BASE_ALLOCATIONS["aggressive"],
         source_name="합성 비용취약", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
