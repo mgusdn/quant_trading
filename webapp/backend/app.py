@@ -786,6 +786,9 @@ def _portfolio_evidence_analysis(
             investable_assets_krw=saved_profile.get("investable_assets_krw", 0),
             max_loss_budget_krw=saved_profile.get("max_loss_budget_krw", 0),
             declared_loss_tolerance=saved_profile.get("max_loss_tolerance"),
+            goal_target_krw=saved_profile.get("target_amount_krw", 0),
+            goal_monthly_contribution_krw=saved_profile.get("monthly_contribution_krw", 0),
+            goal_horizon_months=int(saved_profile.get("horizon_years") or 0) * 12,
         )
         result["allocation_comparison"] = portfolio.compare_base_allocation_history(
             raw.get("rows", []),
@@ -882,6 +885,9 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             investable_assets_krw=saved.get("investable_assets_krw", 0),
             max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
             declared_loss_tolerance=saved.get("max_loss_tolerance"),
+            goal_target_krw=saved.get("target_amount_krw", 0),
+            goal_monthly_contribution_krw=saved.get("monthly_contribution_krw", 0),
+            goal_horizon_months=int(saved.get("horizon_years") or 0) * 12,
         )
         analysis["allocation_comparison"] = portfolio.compare_base_allocation_history(
             payload["rows"],

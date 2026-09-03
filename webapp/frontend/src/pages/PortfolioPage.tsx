@@ -43,6 +43,14 @@ const GOAL_FUNDING_LABEL = {
   return_required: "시장수익 의존",
   outside_model: "계획 재설정",
 }
+const GOAL_HISTORY_LABEL = {
+  unavailable: "자료 필요",
+  setup_needed: "목표 설정 필요",
+  currency_mismatch: "원화 자료 필요",
+  insufficient_horizon: "기간 부족",
+  few_windows: "시작월 부족",
+  evaluated: "목표 경로 검사됨",
+}
 
 const DEFAULT_PROFILE: PortfolioProfile = {
   schema_version: 1,
@@ -69,8 +77,8 @@ function message(error: unknown): string {
   return error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error)
 }
 
-function formatWon(value: number | undefined): string {
-  return value === undefined ? "—" : `${Math.round(value).toLocaleString("ko-KR")}원`
+function formatWon(value: number | null | undefined): string {
+  return value === null || value === undefined ? "—" : `${Math.round(value).toLocaleString("ko-KR")}원`
 }
 
 function formatReturnPct(value: number | null): string {
@@ -767,6 +775,35 @@ export function PortfolioPage() {
                     </table>
                   </div>
                 </div>
+                {plan.historical_evidence.goal_history.status !== "unavailable" && (
+                  <div className="goal-history-section">
+                    <div className="stability-title">
+                      <strong>목표기간 과거 경로 검사</strong>
+                      <span className={`badge ${plan.historical_evidence.goal_history.status === "evaluated"
+                        && plan.historical_evidence.goal_history.all_observed_paths_hit ? "accent" : "warning"}`}>
+                        {GOAL_HISTORY_LABEL[plan.historical_evidence.goal_history.status]}
+                      </span>
+                    </div>
+                    <p>{plan.historical_evidence.goal_history.message}</p>
+                    {plan.historical_evidence.goal_history.window_count > 0 && (
+                      <div className="goal-history-grid">
+                        <div><span>검사 목표금액</span><strong>{formatWon(plan.historical_evidence.goal_history.goal_target_krw)}</strong></div>
+                        <div><span>전체 목표기간</span><strong>{plan.historical_evidence.goal_history.goal_horizon_months}개월</strong></div>
+                        <div><span>과거 시작월 경로</span><strong>{plan.historical_evidence.goal_history.window_count}개</strong></div>
+                        <div><span>관측 도달 경로</span><strong>{plan.historical_evidence.goal_history.target_hit_windows}/{plan.historical_evidence.goal_history.window_count}</strong></div>
+                        <div><span>최악 종료금액</span><strong>{formatWon(plan.historical_evidence.goal_history.worst_final_amount_krw)}</strong></div>
+                        <div><span>최악 부족액</span><strong>{formatWon(plan.historical_evidence.goal_history.worst_shortfall_krw)}</strong></div>
+                      </div>
+                    )}
+                    {plan.historical_evidence.goal_history.first_window_from && (
+                      <div className="hint goal-history-period">
+                        첫 경로 {plan.historical_evidence.goal_history.first_window_from}–{plan.historical_evidence.goal_history.first_window_to}
+                        {" · "}마지막 경로 {plan.historical_evidence.goal_history.last_window_from}–{plan.historical_evidence.goal_history.last_window_to}
+                      </div>
+                    )}
+                    <div className="hint goal-history-note">{plan.historical_evidence.goal_history.methodology_note}</div>
+                  </div>
+                )}
                 {plan.historical_evidence.allocation_comparison.length > 0 && (
                   <div className="allocation-comparison-section">
                     <div className="stability-title">

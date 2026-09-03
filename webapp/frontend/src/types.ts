@@ -530,6 +530,32 @@ export interface PortfolioTotalReturnRow {
   cash: number
 }
 
+export interface PortfolioHistoricalGoalPaths {
+  status: "unavailable" | "setup_needed" | "currency_mismatch" | "insufficient_horizon" | "few_windows" | "evaluated"
+  goal_target_krw: number
+  starting_amount_krw: number
+  monthly_contribution_krw: number
+  goal_horizon_months: number
+  available_months: number
+  minimum_windows: number
+  window_count: number
+  target_hit_windows: number
+  missed_windows: number
+  target_hit_windows_pct: number | null
+  all_observed_paths_hit: boolean
+  worst_final_amount_krw: number | null
+  p10_final_amount_krw: number | null
+  median_final_amount_krw: number | null
+  best_final_amount_krw: number | null
+  worst_shortfall_krw: number | null
+  first_window_from: string | null
+  first_window_to: string | null
+  last_window_from: string | null
+  last_window_to: string | null
+  message: string
+  methodology_note: string
+}
+
 export interface PortfolioHistoricalEvidence {
   status: "missing" | "invalid" | "limited" | "analyzed"
   data_quality: "missing" | "invalid" | "limited" | "sufficient"
@@ -578,6 +604,7 @@ export interface PortfolioHistoricalEvidence {
     observed_loss_amount_krw: number | null
     message: string
   }
+  goal_history: PortfolioHistoricalGoalPaths
   allocation_comparison: Array<{
     risk_level: RiskLevel
     selected: boolean

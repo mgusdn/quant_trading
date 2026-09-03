@@ -826,6 +826,95 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
     print("✅ portfolio.analyze_total_return_history: 120개월·원화 품질·분기 5%p·입력 검증 OK")
 
 
+def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts():
+    options = {
+        "source_name": "합성 목표경로",
+        "includes_distributions": True,
+        "return_currency": "KRW",
+        "investable_assets_krw": 0,
+        "goal_target_krw": 1_200_000,
+        "goal_monthly_contribution_krw": 100_000,
+        "goal_horizon_months": 12,
+        "as_of": date(2026, 9, 4),
+    }
+    reached = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(24, start_year=2024, value=0.0),
+        portfolio.BASE_ALLOCATIONS["moderate"], minimum_months=12, **options,
+    )["goal_history"]
+    assert reached["status"] == "evaluated"
+    assert reached["window_count"] == 13
+    assert reached["target_hit_windows"] == 13
+    assert reached["missed_windows"] == 0
+    assert reached["all_observed_paths_hit"] is True
+    assert reached["worst_final_amount_krw"] == 1_200_000
+    assert reached["worst_shortfall_krw"] == 0
+
+    missed = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(132, start_year=2015, value=0.0),
+        portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="합성 미달경로", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, goal_target_krw=20_000_000,
+        goal_horizon_months=120, as_of=date(2026, 9, 4),
+    )["goal_history"]
+    assert missed["status"] == "evaluated"
+    assert missed["window_count"] == missed["missed_windows"] == 13
+    assert missed["target_hit_windows_pct"] == 0
+    assert missed["worst_shortfall_krw"] == 10_000_000
+    assert "위험등급 상향" in missed["methodology_note"]
+    assert "미래 달성확률" in missed["methodology_note"]
+
+    few = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="단일 경로", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, goal_target_krw=20_000_000,
+        goal_horizon_months=120, as_of=date(2026, 9, 4),
+    )["goal_history"]
+    assert few["status"] == "few_windows" and few["window_count"] == 1
+
+    insufficient = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="기간 부족", includes_distributions=True, return_currency="KRW",
+        goal_target_krw=20_000_000, goal_horizon_months=240,
+        as_of=date(2026, 9, 4),
+    )["goal_history"]
+    assert insufficient["status"] == "insufficient_horizon"
+    assert insufficient["window_count"] == 0
+
+    currency_mismatch = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="달러 경로", includes_distributions=True, return_currency="USD",
+        goal_target_krw=20_000_000, goal_horizon_months=12,
+        as_of=date(2026, 9, 4),
+    )["goal_history"]
+    assert currency_mismatch["status"] == "currency_mismatch"
+
+    invalid_goal_options = (
+        {"goal_target_krw": -1},
+        {"goal_monthly_contribution_krw": -1},
+        {"goal_horizon_months": -1},
+    )
+    for invalid in invalid_goal_options:
+        try:
+            portfolio.analyze_total_return_history(
+                _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+                source_name="잘못된 목표", includes_distributions=True,
+                return_currency="KRW", as_of=date(2026, 9, 4), **invalid,
+            )
+            raise AssertionError("음수 목표 계획 값은 거부해야 해요")
+        except ValueError as error:
+            assert "0 이상" in str(error)
+    try:
+        portfolio.analyze_total_return_history(
+            _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+            source_name="잘못된 시작월 수", includes_distributions=True,
+            return_currency="KRW", minimum_goal_windows=0, as_of=date(2026, 9, 4),
+        )
+        raise AssertionError("최소 시작월 수 0은 거부해야 해요")
+    except ValueError as error:
+        assert "1 이상" in str(error)
+    print("✅ portfolio goal history: 전체 목표기간·12개 시작월·미달 경로 우선 검증 OK")
+
+
 def test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results():
     rows = _portfolio_total_return_rows(value=0.0)
     for row in rows:
@@ -911,6 +1000,8 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         source_name="합성 검증", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+        goal_target_krw=20_000_000, goal_monthly_contribution_krw=300_000,
+        goal_horizon_months=60,
     )
     three_reviews = portfolio.summarize_adherence([
         {"reviewed_at": f"2026-0{month}-01", "rules_followed": True}
@@ -920,7 +1011,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         assessment, stress, history, three_reviews,
     )
     assert practice["status"] == "practice_period"
-    assert practice["checks_passed"] == 4
+    assert practice["checks_passed"] == 5
     assert practice["current_review_streak"] == 3
 
     four_reviews = portfolio.summarize_adherence([
@@ -935,9 +1026,26 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
     assert eligible["status"] == "eligible_for_review"
     assert eligible["can_consider_large_allocation"] is True
-    assert eligible["checks_passed"] == eligible["checks_total"] == 5
+    assert eligible["checks_passed"] == eligible["checks_total"] == 6
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    missed_goal_history = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(132, start_year=2015, value=0.0),
+        portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="합성 목표미달", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+        declared_loss_tolerance="over_25", goal_target_krw=20_000_000,
+        goal_horizon_months=120, as_of=date(2026, 9, 4),
+    )
+    goal_blocked = portfolio.build_large_allocation_readiness(
+        assessment, stress, missed_goal_history, four_reviews,
+    )
+    assert goal_blocked["status"] == "blocked"
+    assert any(
+        row["id"] == "goal_paths" and row["status"] == "blocked"
+        for row in goal_blocked["criteria"]
+    )
 
     stale_review = portfolio.build_large_allocation_readiness(
         assessment, stress, history, four_reviews, {"is_due": True},
@@ -3094,6 +3202,7 @@ if __name__ == "__main__":
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
+    test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts()
     test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
     test_portfolio_account_classification_threshold_and_safety_blocks()

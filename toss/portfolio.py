@@ -783,6 +783,16 @@ def build_large_allocation_readiness(
     history_blocked = history_status == "over_observed_limits"
     history_detail = str(history_guard.get("message") or "과거 손실과 내 손실 기준을 비교해야 해요.")
 
+    goal_history = historical_evidence.get("goal_history", {})
+    goal_history_status = goal_history.get("status")
+    goal_paths_evaluated = goal_history_status == "evaluated"
+    goal_ready = goal_paths_evaluated and bool(goal_history.get("all_observed_paths_hit"))
+    goal_blocked = goal_paths_evaluated and not goal_ready
+    goal_detail = str(
+        goal_history.get("message")
+        or "목표금액·기간·월 적립금을 과거의 서로 다른 시작월 경로에 놓아 검사해야 해요."
+    )
+
     current_streak = int(adherence.get("quarterly_streak", adherence.get("current_streak")) or 0)
     review_fresh = not bool(review_schedule and review_schedule.get("is_due"))
     baseline_pending = int(adherence.get("policy_records") or 0) == 0
@@ -838,6 +848,11 @@ def build_large_allocation_readiness(
             "detail": history_detail,
         },
         {
+            "id": "goal_paths", "label": "목표기간 전체 경로",
+            "status": "passed" if goal_ready else ("blocked" if goal_blocked else "pending"),
+            "detail": goal_detail,
+        },
+        {
             "id": "behavior_record", "label": "분기 규칙 준수 기록",
             "status": "passed" if behavior_ready else "pending",
             "detail": behavior_detail,
@@ -845,13 +860,13 @@ def build_large_allocation_readiness(
     ]
     checks_passed = sum(1 for criterion in criteria if criterion["status"] == "passed")
 
-    if not assessment_ready or not stress_ready or history_blocked:
+    if not assessment_ready or not stress_ready or history_blocked or goal_blocked:
         status = "blocked"
         headline = "큰 비중 투입을 검토할 단계가 아니에요"
         next_action = next(
             criterion["detail"] for criterion in criteria if criterion["status"] != "passed"
         )
-    elif not quality_ready or not history_ready:
+    elif not quality_ready or not history_ready or not goal_ready:
         status = "evidence_needed"
         headline = "큰 비중 판단에 필요한 손실 증거가 부족해요"
         next_action = next(
@@ -1139,6 +1154,34 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "observed_loss_amount_krw": None,
             "message": "과거 총수익 증거가 없으므로 큰 비중 투자 근거로 사용하지 않아요.",
         },
+        "goal_history": {
+            "status": "unavailable",
+            "goal_target_krw": 0,
+            "starting_amount_krw": 0,
+            "monthly_contribution_krw": 0,
+            "goal_horizon_months": 0,
+            "available_months": 0,
+            "minimum_windows": 12,
+            "window_count": 0,
+            "target_hit_windows": 0,
+            "missed_windows": 0,
+            "target_hit_windows_pct": None,
+            "all_observed_paths_hit": False,
+            "worst_final_amount_krw": None,
+            "p10_final_amount_krw": None,
+            "median_final_amount_krw": None,
+            "best_final_amount_krw": None,
+            "worst_shortfall_krw": None,
+            "first_window_from": None,
+            "first_window_to": None,
+            "last_window_from": None,
+            "last_window_to": None,
+            "message": "과거 총수익 자료가 있어야 목표기간 전체 경로를 검사할 수 있어요.",
+            "methodology_note": (
+                "관측 경로는 미래 달성확률이나 수익 보장이 아니며, 미달 시 위험등급보다 "
+                "적립금·기간·목표금액을 먼저 조정해요."
+            ),
+        },
         "allocation_comparison": [],
         "comparison_note": ALLOCATION_COMPARISON_NOTE,
         "methodology_note": (
@@ -1180,6 +1223,157 @@ def _percentile(values: list[float], percentile: float) -> float:
     return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
 
 
+def _analyze_historical_goal_paths(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    target_weights: dict[str, float],
+    *,
+    return_currency: str,
+    starting_amount_krw: int,
+    monthly_contribution_krw: int,
+    target_amount_krw: int,
+    horizon_months: int,
+    threshold_pct: float,
+    minimum_windows: int,
+) -> dict[str, Any]:
+    """같은 목표 계획을 서로 다른 과거 시작월에 놓아 목표 미달 경로를 드러낸다."""
+    common = {
+        "goal_target_krw": target_amount_krw,
+        "starting_amount_krw": starting_amount_krw,
+        "monthly_contribution_krw": monthly_contribution_krw,
+        "goal_horizon_months": horizon_months,
+        "available_months": len(parsed_rows),
+        "minimum_windows": minimum_windows,
+        "window_count": 0,
+        "target_hit_windows": 0,
+        "missed_windows": 0,
+        "target_hit_windows_pct": None,
+        "all_observed_paths_hit": False,
+        "worst_final_amount_krw": None,
+        "p10_final_amount_krw": None,
+        "median_final_amount_krw": None,
+        "best_final_amount_krw": None,
+        "worst_shortfall_krw": None,
+        "first_window_from": None,
+        "first_window_to": None,
+        "last_window_from": None,
+        "last_window_to": None,
+        "methodology_note": (
+            "각 과거 시작월에 같은 초기금·월말 적립금·기본비중을 적용하고, 부족 자산군 우선 적립과 "
+            "분기 5%p 리밸런싱을 가정한 명목 원화 경로예요. 서로 겹치는 경로는 독립 표본이 아니며 "
+            "세금·비용·물가·시장 조정은 제외했어요. 관측 도달률은 미래 달성확률이나 수익 보장이 아니고, "
+            "미달 시 위험등급 상향보다 적립금·기간·목표금액을 먼저 조정해야 해요."
+        ),
+    }
+    if target_amount_krw <= 0 or horizon_months <= 0:
+        return {
+            **common,
+            "status": "setup_needed",
+            "message": "목표금액과 투자기간을 정해야 과거 시작월별 목표 경로를 검사할 수 있어요.",
+        }
+    if return_currency != "KRW":
+        return {
+            **common,
+            "status": "currency_mismatch",
+            "message": "USD 수익률은 원화 목표금액과 직접 비교하지 않아요. 환율을 포함한 KRW 총수익 자료가 필요해요.",
+        }
+    available_windows = len(parsed_rows) - horizon_months + 1
+    if available_windows <= 0:
+        return {
+            **common,
+            "status": "insufficient_horizon",
+            "message": (
+                f"목표기간 {horizon_months}개월 전체를 포함한 과거 경로가 없어요. "
+                f"현재 자료는 {len(parsed_rows)}개월이에요."
+            ),
+        }
+
+    final_amounts: list[float] = []
+    for start_index in range(available_windows):
+        balances = {
+            asset: starting_amount_krw * target_weights[asset] / 100
+            for asset in ASSET_CLASSES
+        }
+        for month_key, asset_returns in parsed_rows[start_index:start_index + horizon_months]:
+            for asset in ASSET_CLASSES:
+                balances[asset] *= 1 + asset_returns[asset] / 100
+
+            if monthly_contribution_krw > 0:
+                total_after_contribution = sum(balances.values()) + monthly_contribution_krw
+                deficits = {
+                    asset: max(
+                        total_after_contribution * target_weights[asset] / 100 - balances[asset],
+                        0.0,
+                    )
+                    for asset in ASSET_CLASSES
+                }
+                total_deficit = sum(deficits.values())
+                allocation_basis = (
+                    deficits if total_deficit > 0 else
+                    {asset: target_weights[asset] for asset in ASSET_CLASSES}
+                )
+                basis_total = sum(allocation_basis.values())
+                for asset in ASSET_CLASSES:
+                    balances[asset] += (
+                        monthly_contribution_krw * allocation_basis[asset] / basis_total
+                    )
+
+            total = sum(balances.values())
+            current_weights = {
+                asset: balances[asset] / total * 100 if total > 0 else target_weights[asset]
+                for asset in ASSET_CLASSES
+            }
+            if month_key[1] in {3, 6, 9, 12} and any(
+                abs(current_weights[asset] - target_weights[asset]) + 1e-9 >= threshold_pct
+                for asset in ASSET_CLASSES
+            ):
+                balances = {
+                    asset: total * target_weights[asset] / 100
+                    for asset in ASSET_CLASSES
+                }
+        final_amounts.append(sum(balances.values()))
+
+    hit_windows = sum(1 for value in final_amounts if value >= target_amount_krw)
+    missed_windows = len(final_amounts) - hit_windows
+    rounded_finals = [int(round(value)) for value in final_amounts]
+    status = "evaluated" if len(final_amounts) >= minimum_windows else "few_windows"
+    if status == "few_windows":
+        message = (
+            f"목표기간 전체 경로가 {len(final_amounts)}개뿐이에요. 큰 비중 검토에는 서로 다른 "
+            f"시작월 경로가 최소 {minimum_windows}개 필요해요."
+        )
+    elif missed_windows:
+        message = (
+            f"과거 시작월 {len(final_amounts)}개 중 {missed_windows}개에서 목표금액에 미달했어요. "
+            "위험을 높이기보다 적립금·기간·목표금액을 먼저 다시 정하세요."
+        )
+    else:
+        message = (
+            f"과거 시작월 {len(final_amounts)}개에서는 모두 목표금액에 도달했어요. "
+            "겹치는 과거 경로일 뿐 미래 달성확률이나 보장은 아니에요."
+        )
+    first_end = horizon_months - 1
+    last_start = len(parsed_rows) - horizon_months
+    return {
+        **common,
+        "status": status,
+        "window_count": len(final_amounts),
+        "target_hit_windows": hit_windows,
+        "missed_windows": missed_windows,
+        "target_hit_windows_pct": round(hit_windows / len(final_amounts) * 100, 4),
+        "all_observed_paths_hit": missed_windows == 0,
+        "worst_final_amount_krw": min(rounded_finals),
+        "p10_final_amount_krw": int(round(_percentile(final_amounts, 10))),
+        "median_final_amount_krw": int(round(median(final_amounts))),
+        "best_final_amount_krw": max(rounded_finals),
+        "worst_shortfall_krw": max(target_amount_krw - min(rounded_finals), 0),
+        "first_window_from": f"{parsed_rows[0][0][0]:04d}-{parsed_rows[0][0][1]:02d}",
+        "first_window_to": f"{parsed_rows[first_end][0][0]:04d}-{parsed_rows[first_end][0][1]:02d}",
+        "last_window_from": f"{parsed_rows[last_start][0][0]:04d}-{parsed_rows[last_start][0][1]:02d}",
+        "last_window_to": f"{parsed_rows[-1][0][0]:04d}-{parsed_rows[-1][0][1]:02d}",
+        "message": message,
+    }
+
+
 def analyze_total_return_history(
     rows: list[dict[str, Any]],
     target_weights: dict[str, float],
@@ -1190,6 +1384,10 @@ def analyze_total_return_history(
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
     declared_loss_tolerance: str | None = None,
+    goal_target_krw: float = 0,
+    goal_monthly_contribution_krw: float = 0,
+    goal_horizon_months: int = 0,
+    minimum_goal_windows: int = 12,
     minimum_months: int = 120,
     threshold_pct: float = 5.0,
     as_of: date | None = None,
@@ -1212,6 +1410,8 @@ def analyze_total_return_history(
         raise ValueError("return_currency 는 KRW 또는 USD 여야 해요.")
     if minimum_months < 12:
         raise ValueError("minimum_months 는 12 이상이어야 해요.")
+    if minimum_goal_windows < 1:
+        raise ValueError("minimum_goal_windows 는 1 이상이어야 해요.")
     if threshold_pct < 0:
         raise ValueError("threshold_pct 는 0 이상이어야 해요.")
     if len(rows) < 12:
@@ -1221,8 +1421,11 @@ def analyze_total_return_history(
 
     principal = int(round(float(investable_assets_krw)))
     loss_budget = int(round(float(max_loss_budget_krw)))
-    if principal < 0 or loss_budget < 0:
-        raise ValueError("투자 가능 자산과 원화 손실예산은 0 이상이어야 해요.")
+    goal_target = int(round(float(goal_target_krw)))
+    goal_monthly = int(round(float(goal_monthly_contribution_krw)))
+    goal_horizon = int(goal_horizon_months)
+    if principal < 0 or loss_budget < 0 or goal_target < 0 or goal_monthly < 0 or goal_horizon < 0:
+        raise ValueError("투자 가능 자산·손실예산·목표 계획 값은 0 이상이어야 해요.")
     tolerance_ceilings = {"up_to_10": 10.0, "up_to_25": 25.0, "over_25": None}
     if declared_loss_tolerance not in (None, *tolerance_ceilings):
         raise ValueError("declared_loss_tolerance 값이 올바르지 않아요.")
@@ -1402,6 +1605,16 @@ def analyze_total_return_history(
 
     peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None
     trough_month = months[drawdown_trough_index - 1] if drawdown_trough_index > 0 else None
+    goal_history = _analyze_historical_goal_paths(
+        parsed_rows, target_weights,
+        return_currency=currency,
+        starting_amount_krw=principal,
+        monthly_contribution_krw=goal_monthly,
+        target_amount_krw=goal_target,
+        horizon_months=goal_horizon,
+        threshold_pct=threshold_pct,
+        minimum_windows=minimum_goal_windows,
+    )
     return {
         "status": status,
         "data_quality": "sufficient" if status == "analyzed" else "limited",
@@ -1437,6 +1650,7 @@ def analyze_total_return_history(
             "observed_loss_amount_krw": observed_loss_amount,
             "message": guard_message,
         },
+        "goal_history": goal_history,
         "methodology_note": (
             "사용자가 총수익이라고 확인한 월별 자료로 기본비중을 시작해 분기 말 5%p 이탈 때만 "
             "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 시장 조정 규칙은 적용하지 않아요. "

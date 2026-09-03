@@ -917,9 +917,9 @@ def _portfolio_profile(**overrides):
     return result
 
 
-def _portfolio_evidence_rows(count=120, *, value=1.0):
+def _portfolio_evidence_rows(count=120, *, value=1.0, start_year=2016, start_month=1):
     rows = []
-    year, month = 2016, 1
+    year, month = start_year, start_month
     for _ in range(count):
         rows.append({
             "month": f"{year:04d}-{month:02d}",
@@ -1018,6 +1018,8 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert [
         row["risk_level"] for row in evidence_body["allocation_comparison"] if row["selected"]
     ] == ["aggressive"]
+    assert evidence_body["goal_history"]["status"] == "insufficient_horizon"
+    assert evidence_body["goal_history"]["goal_horizon_months"] == 300
     assert "자동 선택" in evidence_body["comparison_note"]
     assert captured["includes_distributions"] is True and "saved_at" in captured
     fetch.assert_not_called()
@@ -1263,6 +1265,7 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
 def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews():
     profile = _portfolio_profile(
         experience_level="over_3y", max_loss_budget_krw=4_000_000,
+        horizon_years=10,
     )
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "aggressive")
     profile["review_history"] = [{
@@ -1276,7 +1279,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
         "source_name": "합성 안정 경로", "return_currency": "KRW",
-        "includes_distributions": True, "rows": _portfolio_evidence_rows(),
+        "includes_distributions": True,
+        "rows": _portfolio_evidence_rows(132, start_year=2015),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     regime = {
@@ -1297,10 +1301,12 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 5
+    assert gate["checks_passed"] == gate["checks_total"] == 6
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
+    assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
+    assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 충분한 증거·4회 준수 후에만 큰 비중 별도 검토 게이트 OK")
@@ -1309,6 +1315,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
 def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_baseline():
     profile = _portfolio_profile(
         experience_level="over_3y", max_loss_budget_krw=4_000_000,
+        horizon_years=10,
     )
     old_profile = {**profile, "monthly_contribution_krw": 200_000}
     old_fingerprint = portfolio.operating_policy_fingerprint(old_profile, "aggressive")
@@ -1322,7 +1329,8 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
         "source_name": "합성 안정 경로", "return_currency": "KRW",
-        "includes_distributions": True, "rows": _portfolio_evidence_rows(),
+        "includes_distributions": True,
+        "rows": _portfolio_evidence_rows(132, start_year=2015),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     regime = {
