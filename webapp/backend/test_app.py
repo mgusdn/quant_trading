@@ -795,6 +795,11 @@ def test_brief_build_rows_merges_and_sorts():
         # 정렬은 판단 우선순위가 1순위.
         orders = [brief.VERDICT_ORDER[r["verdict"]] for r in rows]
         assert orders == sorted(orders), orders
+
+        # 같은 판단 내에서 보유가 관심보다 앞에 온다 (not held 타이브레이크).
+        both_idx = rows.index(next(r for r in rows if r["symbol"] == "BOTH"))
+        watch_idx = rows.index(next(r for r in rows if r["symbol"] == "WATCH"))
+        assert both_idx < watch_idx, f"BOTH(보유)가 WATCH(관심)보다 뒤에 있음: {both_idx} vs {watch_idx}"
     print("✅ brief.build_rows: 보유∪관심 병합·손익·정렬·missing OK")
 
 
