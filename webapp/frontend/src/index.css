@@ -249,6 +249,49 @@
   font-size: 12px;
 }
 
+.stress-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.stress-scenario {
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 15px;
+}
+
+.stress-scenario.worst {
+  background: var(--warn-dim);
+  border-color: #f4d19a;
+}
+
+.stress-scenario > span {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.stress-scenario > strong {
+  color: var(--fall);
+  font-size: 23px;
+}
+
+.stress-scenario > small {
+  color: var(--text-faint);
+  line-height: 1.45;
+  min-height: 35px;
+}
+
+.stress-scenario > b {
+  color: var(--text);
+  font-size: 13px;
+  margin-top: 4px;
+}
+
 .adherence-box {
   background: var(--accent-dim);
   border-radius: var(--radius-lg);
@@ -494,6 +537,14 @@
 
   .contribution-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stress-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .stress-scenario > small {
+    min-height: 0;
   }
 }
 

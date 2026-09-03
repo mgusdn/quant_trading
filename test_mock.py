@@ -333,6 +333,7 @@ def _portfolio_profile(**overrides):
         "experience_level": "none",
         "monthly_contribution_krw": 300_000,
         "monthly_contribution_day": 25,
+        "investable_assets_krw": 10_000_000,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -495,6 +496,41 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "message": "최근 1회 연속으로 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
     }
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
+
+
+def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
+    target = {"equity": 60.0, "bond": 25.0, "gold": 10.0, "cash": 5.0}
+    result = portfolio.build_stress_test(10_000_000, target)
+    scenarios = {row["id"]: row for row in result["scenarios"]}
+
+    assert len(scenarios) == 3
+    assert scenarios["equity_correction"]["portfolio_return_pct"] == -12.0
+    assert scenarios["equity_correction"]["loss_amount_krw"] == 1_200_000
+    assert scenarios["inflation_rate_shock"]["portfolio_return_pct"] == -11.2
+    assert scenarios["inflation_rate_shock"]["loss_amount_krw"] == 1_120_000
+    assert scenarios["diversification_failure"]["portfolio_return_pct"] == -25.75
+    assert scenarios["diversification_failure"]["loss_amount_krw"] == 2_575_000
+    assert scenarios["diversification_failure"]["remaining_amount_krw"] == 7_425_000
+    assert result["worst_scenario_id"] == "diversification_failure"
+    assert "발생확률" in result["method_note"] and "실제 손실은 더 클 수" in result["method_note"]
+
+    no_amount = portfolio.build_stress_test(0, target)
+    assert all(row["loss_amount_krw"] is None for row in no_amount["scenarios"])
+    assert "입력하면" in no_amount["decision_prompt"]
+
+    try:
+        portfolio.build_stress_test(-1, target)
+        raise AssertionError("음수 투자 가능 자산은 거부해야 해요")
+    except ValueError as error:
+        assert "0 이상" in str(error)
+
+    for risk in portfolio.RISK_LEVELS:
+        for regime in portfolio.REGIME_TILTS:
+            allocation = portfolio.target_allocation(risk, regime)["final"]
+            stress = portfolio.build_stress_test(1_000_000, allocation)
+            assert all(row["loss_amount_krw"] >= 0 for row in stress["scenarios"])
+            assert all(row["remaining_amount_krw"] >= 0 for row in stress["scenarios"])
+    print("✅ portfolio.build_stress_test: 고정 충격·원화 손실·보장 불가 경계 OK")
 
 
 def test_portfolio_account_classification_threshold_and_safety_blocks():
@@ -2604,6 +2640,7 @@ if __name__ == "__main__":
     test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
     test_portfolio_contribution_policy_and_adherence_history()
+    test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_sma()
     test_ma_crossover_round_trip()

@@ -706,6 +706,7 @@ class PortfolioProfileRequest(BaseModel):
     experience_level: Literal["none", "under_3y", "over_3y"]
     monthly_contribution_krw: float = Field(default=0, ge=0)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
+    investable_assets_krw: float = Field(default=0, ge=0)
     confirmed_risk_level: RiskLevel | None = None
     classification_overrides: dict[str, AssetClass] = Field(default_factory=dict)
 
@@ -854,6 +855,9 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 saved, assessment["confirmed_risk_level"],
             ),
             "contribution_plan": contribution_plan,
+            "stress_test": portfolio.build_stress_test(
+                saved.get("investable_assets_krw", 0), allocation["final"],
+            ),
             "instruments": portfolio.instrument_examples() if assessment["status"] == "ready" else [],
             "account": account_analysis,
             "warnings": warnings,

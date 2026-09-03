@@ -35,6 +35,7 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   experience_level: "none",
   monthly_contribution_krw: 0,
   monthly_contribution_day: 25,
+  investable_assets_krw: 0,
   confirmed_risk_level: null,
   classification_overrides: {},
 }
@@ -189,6 +190,13 @@ function ProfileForm({
           <input id="portfolio-contribution" type="number" min={0} step={10000}
             value={value.monthly_contribution_krw}
             onChange={(e) => set("monthly_contribution_krw", Number(e.target.value))} />
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-investable-assets">투자 가능 자산</label>
+          <input id="portfolio-investable-assets" type="number" min={0} step={100000}
+            value={value.investable_assets_krw}
+            onChange={(e) => set("investable_assets_krw", Number(e.target.value))} />
+          <small className="hint">비상금과 3년 내 사용할 돈을 제외한 금액</small>
         </div>
         <div className="field">
           <label htmlFor="portfolio-contribution-day">매월 적립일</label>
@@ -469,6 +477,30 @@ export function PortfolioPage() {
                 ))}
               </div>
             )}
+          </div>
+
+          <div className="card stress-card">
+            <div className="card-title">
+              <span>이 비중을 끝까지 지킬 수 있는지 확인</span>
+              <span className="hint">예측이 아닌 고정 충격 테스트</span>
+            </div>
+            <div className="stress-grid">
+              {plan.stress_test.scenarios.map((scenario) => (
+                <div className={`stress-scenario ${scenario.id === plan.stress_test.worst_scenario_id ? "worst" : ""}`}
+                  key={scenario.id}>
+                  <span>{scenario.name}</span>
+                  <strong>{scenario.portfolio_return_pct.toFixed(1)}%</strong>
+                  <small>{scenario.description}</small>
+                  {scenario.loss_amount_krw !== null && (
+                    <b>충격 시 평가손실 {formatWon(scenario.loss_amount_krw)}</b>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="surface-note" style={{ marginTop: 14 }}>
+              <span className="surface-note-dot" /><span>{plan.stress_test.decision_prompt}</span>
+            </div>
+            <div className="hint" style={{ marginTop: 9 }}>{plan.stress_test.method_note}</div>
           </div>
 
           <div className="card">

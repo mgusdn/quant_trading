@@ -299,6 +299,7 @@ export interface PortfolioProfile {
   experience_level: "none" | "under_3y" | "over_3y"
   monthly_contribution_krw: number
   monthly_contribution_day: number
+  investable_assets_krw: number
   confirmed_risk_level: RiskLevel | null
   classification_overrides: Record<string, AssetClass>
   last_reviewed_at?: string
@@ -443,6 +444,24 @@ export interface PortfolioAdherence {
   message: string
 }
 
+export interface PortfolioStressScenario {
+  id: string
+  name: string
+  description: string
+  shocks_pct: Record<AssetClass, number>
+  portfolio_return_pct: number
+  loss_amount_krw: number | null
+  remaining_amount_krw: number | null
+}
+
+export interface PortfolioStressTest {
+  investable_assets_krw: number
+  scenarios: PortfolioStressScenario[]
+  worst_scenario_id: string
+  decision_prompt: string
+  method_note: string
+}
+
 export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
@@ -456,6 +475,7 @@ export interface PortfolioPlanResponse {
   adherence: PortfolioAdherence
   operating_policy: PortfolioOperatingPolicy
   contribution_plan: PortfolioContributionPlan
+  stress_test: PortfolioStressTest
   instruments: PortfolioInstrument[]
   account: PortfolioAccountAnalysis | null
   warnings: string[]

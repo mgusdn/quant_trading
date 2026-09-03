@@ -581,6 +581,70 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     }
 
 
+def build_stress_test(investable_assets_krw: float, target_weights: dict[str, float]) -> dict[str, Any]:
+    """예측 확률 없이 고정 충격을 적용해 포트폴리오 손실을 원화로 체감하게 한다."""
+    if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
+        raise ValueError("target_weights 는 주식·채권·금·현금 합이 100이어야 해요.")
+    principal = int(round(float(investable_assets_krw)))
+    if principal < 0:
+        raise ValueError("investable_assets_krw 는 0 이상이어야 해요.")
+
+    definitions = [
+        {
+            "id": "equity_correction",
+            "name": "주식 조정",
+            "description": "주식만 20% 하락하고 다른 자산은 제자리인 단순 충격",
+            "shocks_pct": {"equity": -20.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        },
+        {
+            "id": "inflation_rate_shock",
+            "name": "인플레이션·금리 충격",
+            "description": "주식과 채권이 함께 하락하고 금이 일부 완충하는 충격",
+            "shocks_pct": {"equity": -15.0, "bond": -12.0, "gold": 8.0, "cash": 0.0},
+        },
+        {
+            "id": "diversification_failure",
+            "name": "분산효과 약화",
+            "description": "주식·채권·금이 동시에 하락하는 강한 충격",
+            "shocks_pct": {"equity": -35.0, "bond": -15.0, "gold": -10.0, "cash": 0.0},
+        },
+    ]
+    scenarios = []
+    for definition in definitions:
+        portfolio_return = sum(
+            target_weights[asset] / 100 * definition["shocks_pct"][asset]
+            for asset in ASSET_CLASSES
+        )
+        loss_amount = int(round(principal * abs(min(portfolio_return, 0.0)) / 100)) if principal else None
+        scenarios.append({
+            **definition,
+            "portfolio_return_pct": portfolio_return,
+            "loss_amount_krw": loss_amount,
+            "remaining_amount_krw": principal - loss_amount if loss_amount is not None else None,
+        })
+    worst = min(scenarios, key=lambda row: row["portfolio_return_pct"])
+    if principal:
+        decision_prompt = (
+            f"가장 강한 고정 충격에서는 약 {worst['loss_amount_krw']:,}원의 평가손실이 생겨요. "
+            "이 금액을 생활비로 꺼내지 않고 계획 기간 동안 유지할 수 있을 때만 투자 비중 확대를 검토하세요."
+        )
+    else:
+        decision_prompt = (
+            "비상금과 3년 내 사용할 돈을 뺀 투자 가능 자산을 입력하면, "
+            "같은 충격이 원화로 얼마인지 계산해요."
+        )
+    return {
+        "investable_assets_krw": principal,
+        "scenarios": scenarios,
+        "worst_scenario_id": worst["id"],
+        "decision_prompt": decision_prompt,
+        "method_note": (
+            "세 시나리오는 미래 예측·발생확률·최대손실 보장이 아닌 고정 충격 검사예요. "
+            "실제 손실은 더 클 수 있고 배당·세금·수수료·환율은 포함하지 않아요."
+        ),
+    }
+
+
 def build_security_type_map(stocks: list[dict[str, Any]]) -> dict[str, str]:
     return {
         str(item.get("symbol")): str(item.get("securityType") or "").upper()

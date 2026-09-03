@@ -906,6 +906,7 @@ def _portfolio_profile(**overrides):
         "experience_level": "none",
         "monthly_contribution_krw": 300000,
         "monthly_contribution_day": 25,
+        "investable_assets_krw": 10000000,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -959,7 +960,12 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_contribution)
     assert rejected.status_code == 422
-    print("✅ /api/portfolio-profile: 저장+판정 및 추천보다 높은 등급 거부 OK")
+
+    invalid_assets = _portfolio_profile(investable_assets_krw=-1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_assets)
+    assert rejected.status_code == 422
+    print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·음수 금액 거부 OK")
 
 
 def test_portfolio_plan_without_account_returns_target_and_no_orders():
@@ -982,6 +988,12 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert sum(body["contribution_plan"]["allocations_krw"].values()) == 300000
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
+    stress = {row["id"]: row for row in body["stress_test"]["scenarios"]}
+    assert body["stress_test"]["investable_assets_krw"] == 10000000
+    assert stress["diversification_failure"]["portfolio_return_pct"] == -26.85
+    assert stress["diversification_failure"]["loss_amount_krw"] == 2685000
+    assert body["stress_test"]["worst_scenario_id"] == "diversification_failure"
+    assert "최대손실 보장" in body["stress_test"]["method_note"]
     assert len(body["instruments"]) == 7
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 계좌 없이 목표비중/상품 예시 + 주문 호출 없음 OK")

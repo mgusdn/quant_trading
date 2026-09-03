@@ -45,6 +45,14 @@ npm run dev                       # http://localhost:5173
 [Investor.gov 투자 사기 예방 안내](https://www.investor.gov/protect-your-investments/fraud/protect-your-money)도
 함께 참고했습니다.
 
+설문에 투자 가능 자산을 입력하면 최종 목표비중에 세 가지 고정 충격(주식 조정, 주식·채권 동반
+하락, 분산효과 약화)을 적용해 비중 손실률과 원화 평가손실을 보여줍니다. 이는 예측이나 발생확률,
+최대손실 보장이 아니며 실제 손실은 더 클 수 있습니다. 배당·세금·수수료·환율이 빠진 토스 원시
+종가만으로 안정적인 과거 CAGR을 제시하면 오해를 만들 수 있어, 총수익 데이터가 마련되기 전에는
+고정 충격 검사만 제공합니다. 백테스트는 가상의 과거 성과이고 과거 성과가 미래 결과를 예측하지
+않는다는 [Investor.gov 성과표시 안내](https://www.investor.gov/introduction-investing/general-resources/news-alerts/alerts-bulletins/investor-bulletins-47)를
+방법론 경계로 삼았습니다.
+
 시장 조정은 캐시된 `VT` 일봉의 마지막 두 완료 월을 각 10개월 이동평균과 비교해 주식 비중을
 최대 ±5%p만 조정합니다. 진행 중인 달이나 오래된 데이터는 사용하지 않으며, 네트워크 갱신은
 `시장 데이터 업데이트` 버튼을 눌렀을 때만 일어납니다. 이 규칙은 후행하며 횡보장에서 휩쏘가
