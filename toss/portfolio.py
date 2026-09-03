@@ -35,6 +35,7 @@ PATH_RESAMPLE_COUNT = 300
 PATH_RESAMPLE_BLOCK_MONTHS = 12
 PATH_RESAMPLE_SEED = 20260904
 PATH_RESAMPLE_MDD_PERCENTILE = 90
+PATH_RESAMPLE_GOAL_PERCENTILE = 10
 PATH_DOMINANCE_BLOCK_PCT = 50.0
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 
@@ -939,24 +940,32 @@ def build_large_allocation_readiness(
     path_uncertainty = historical_evidence.get("path_uncertainty", {})
     path_guard = path_uncertainty.get("policy_guard", {})
     path_relative_guard = path_uncertainty.get("relative_policy_guard", {})
+    path_goal_guard = path_uncertainty.get("goal_guard", {})
     path_guard_status = path_guard.get("status")
     path_relative_status = path_relative_guard.get("status")
+    path_goal_status = path_goal_guard.get("status")
     path_ready = (
         path_uncertainty.get("status") == "evaluated"
         and path_guard_status == "within_resampled_range"
         and path_relative_status == "not_dominated_across_resamples"
+        and path_goal_status == "within_resampled_goal"
     )
     path_blocked = (
         path_guard_status == "over_resampled_limits"
         or path_relative_status == "dominated_across_resamples"
+        or path_goal_status == "below_resampled_goal"
     )
     path_detail = str(
         (
-            path_relative_guard.get("message")
-            if path_relative_status == "dominated_across_resamples"
+            path_goal_guard.get("message")
+            if path_goal_status == "below_resampled_goal"
             else path_guard.get("message")
+            if path_guard_status != "within_resampled_range"
+            else path_relative_guard.get("message")
+            if path_relative_status != "not_dominated_across_resamples"
+            else path_goal_guard.get("message")
         )
-        or "12개월 블록 재표본 경로에서 손실 기준을 확인해야 해요."
+        or "12개월 블록 재표본 경로에서 손실 기준과 목표 종료금액을 확인해야 해요."
     )
 
     goal_history = historical_evidence.get("goal_history", {})
@@ -1586,6 +1595,21 @@ def missing_total_return_evidence() -> dict[str, Any]:
                 "status": "unavailable",
                 "dominance_limit_pct": PATH_DOMINANCE_BLOCK_PCT,
                 "message": "재표본 경로에서 기본비중과 시장 조정의 비용 후 수익·낙폭을 함께 비교해야 해요.",
+            },
+            "goal_guard": {
+                "status": "unavailable",
+                "target_amount_krw": 0,
+                "starting_amount_krw": 0,
+                "monthly_contribution_krw": 0,
+                "goal_horizon_months": 0,
+                "threshold_percentile": PATH_RESAMPLE_GOAL_PERCENTILE,
+                "target_hit_paths": 0,
+                "target_hit_paths_pct": None,
+                "p10_final_amount_krw": None,
+                "median_final_amount_krw": None,
+                "worst_final_amount_krw": None,
+                "worst_shortfall_krw": None,
+                "message": "목표금액·기간·월 적립금을 입력해야 재표본 목표 경로를 검사할 수 있어요.",
             },
             "methodology_note": (
                 "12개월 블록을 복원 추출해 경로 순서 민감도를 보는 합성 진단이며 "
@@ -2447,6 +2471,7 @@ def _evaluate_total_return_market_overlay(
     additional_annual_cost_pct: float,
     rebalance_cost_bps: float,
     signal_prices: list[float] | None = None,
+    include_monthly_returns: bool = False,
 ) -> dict[str, Any]:
     """다자산 총수익 경로에서 시장 조정 정책을 월 순서대로 재생한다.
 
@@ -2731,7 +2756,7 @@ def _evaluate_total_return_market_overlay(
         if signal_basis == "vt_month_end_price"
         else "별도 VT 가격이 없어 대신 사용한 주식 총수익지수"
     )
-    return {
+    result = {
         "status": "evaluated" if evidence_status == "analyzed" else "limited",
         "observation_months": len(parsed_rows),
         "signal_observation_months": max(len(parsed_rows) - 11, 0),
@@ -2803,6 +2828,9 @@ def _evaluate_total_return_market_overlay(
             "미래 성과를 보장하지 않아요."
         ),
     }
+    if include_monthly_returns:
+        result["_cost_stressed_dynamic_monthly_returns"] = cost_overlay_returns
+    return result
 
 
 def _analyze_resampled_path_uncertainty(
@@ -2818,8 +2846,24 @@ def _analyze_resampled_path_uncertainty(
     additional_annual_cost_pct: float,
     rebalance_cost_bps: float,
     signal_prices: list[float] | None,
+    goal_target_krw: int,
+    goal_monthly_contribution_krw: int,
+    goal_horizon_months: int,
 ) -> dict[str, Any]:
     """12개월 동시 자산 블록을 복원 추출해 월 순서 민감도를 본다."""
+    goal_guard_common = {
+        "target_amount_krw": goal_target_krw,
+        "starting_amount_krw": investable_assets_krw,
+        "monthly_contribution_krw": goal_monthly_contribution_krw,
+        "goal_horizon_months": goal_horizon_months,
+        "threshold_percentile": PATH_RESAMPLE_GOAL_PERCENTILE,
+        "target_hit_paths": 0,
+        "target_hit_paths_pct": None,
+        "p10_final_amount_krw": None,
+        "median_final_amount_krw": None,
+        "worst_final_amount_krw": None,
+        "worst_shortfall_krw": None,
+    }
     if strategic_weights is None:
         result = missing_total_return_evidence()["path_uncertainty"]
         result["horizon_months"] = len(parsed_rows)
@@ -2829,6 +2873,11 @@ def _analyze_resampled_path_uncertainty(
         )
         result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 경로 순서 민감도를 계산할 수 있어요."
         result["relative_policy_guard"]["message"] = "위험등급의 기본비중이 있어야 시장 조정의 상대 열위를 계산할 수 있어요."
+        result["goal_guard"] = {
+            **goal_guard_common,
+            "status": "unavailable",
+            "message": "위험등급의 기본비중이 있어야 재표본 목표 경로를 계산할 수 있어요.",
+        }
         return result
     if evidence_status != "analyzed" or stress_coverage_status != "sufficient":
         result = missing_total_return_evidence()["path_uncertainty"]
@@ -2848,7 +2897,28 @@ def _analyze_resampled_path_uncertainty(
             "status": "insufficient_evidence",
             "message": "충분한 하락 구간이 있는 자료가 있어야 재표본 상대 열위를 큰 비중 근거로 사용해요.",
         })
+        result["goal_guard"] = {
+            **goal_guard_common,
+            "status": "insufficient_evidence",
+            "message": "충분한 관측자료가 있어야 재표본 경로의 목표 종료금액을 검사할 수 있어요.",
+        }
         return result
+
+    if goal_target_krw <= 0 or goal_horizon_months <= 0:
+        goal_setup_status = "setup_needed"
+        goal_setup_message = "목표금액과 투자기간을 입력해야 재표본 목표 경로를 검사할 수 있어요."
+        goal_can_evaluate = False
+    elif len(parsed_rows) < goal_horizon_months:
+        goal_setup_status = "insufficient_horizon"
+        goal_setup_message = (
+            f"목표기간 {goal_horizon_months}개월보다 관측자료 {len(parsed_rows)}개월이 짧아 "
+            "재표본 목표 경로를 계산하지 않았어요."
+        )
+        goal_can_evaluate = False
+    else:
+        goal_setup_status = "evaluated"
+        goal_setup_message = ""
+        goal_can_evaluate = True
 
     rng = random.Random(PATH_RESAMPLE_SEED)
     block_months = min(PATH_RESAMPLE_BLOCK_MONTHS, len(parsed_rows))
@@ -2867,6 +2937,7 @@ def _analyze_resampled_path_uncertainty(
     dynamic_drawdowns: list[float] = []
     strategic_drawdowns: list[float] = []
     dynamic_worst_12m: list[float] = []
+    goal_final_amounts: list[float] = []
     combined_limit_breaches = 0
 
     for _ in range(PATH_RESAMPLE_COUNT):
@@ -2908,6 +2979,7 @@ def _analyze_resampled_path_uncertainty(
             additional_annual_cost_pct=additional_annual_cost_pct,
             rebalance_cost_bps=rebalance_cost_bps,
             signal_prices=synthetic_signal_prices,
+            include_monthly_returns=goal_can_evaluate,
         )
         dynamic = replay["cost_stressed"]["dynamic_overlay"]
         strategic = replay["cost_stressed"]["strategic"]
@@ -2923,6 +2995,13 @@ def _analyze_resampled_path_uncertainty(
             and dynamic["max_drawdown_pct"] > tolerance_ceiling_pct
         )
         combined_limit_breaches += int(budget_exceeded or tolerance_exceeded)
+        if goal_can_evaluate:
+            goal_value = float(investable_assets_krw)
+            dynamic_monthly_returns = replay["_cost_stressed_dynamic_monthly_returns"]
+            for monthly_return in dynamic_monthly_returns[:goal_horizon_months]:
+                goal_value *= 1 + monthly_return
+                goal_value += goal_monthly_contribution_krw
+            goal_final_amounts.append(goal_value)
 
     p90_drawdown = _percentile(dynamic_drawdowns, PATH_RESAMPLE_MDD_PERCENTILE)
     p90_loss_amount = (
@@ -2991,6 +3070,51 @@ def _analyze_resampled_path_uncertainty(
             f"{dominated_paths}/{PATH_RESAMPLE_COUNT}개({dominated_paths_pct:.1f}%)였어요. "
             "절반 미만이라는 제품 문턱일 뿐 상대 우월성이나 미래 재현을 입증하지 않아요."
         )
+    if goal_can_evaluate:
+        target_hit_paths = sum(
+            1 for value in goal_final_amounts if value >= goal_target_krw
+        )
+        p10_goal_final = int(round(_percentile(
+            goal_final_amounts, PATH_RESAMPLE_GOAL_PERCENTILE,
+        )))
+        median_goal_final = int(round(median(goal_final_amounts)))
+        worst_goal_final = int(round(min(goal_final_amounts)))
+        goal_threshold_passed = p10_goal_final >= goal_target_krw
+        goal_guard_status = (
+            "within_resampled_goal" if goal_threshold_passed
+            else "below_resampled_goal"
+        )
+        if goal_threshold_passed:
+            goal_guard_message = (
+                f"비용 차감 재표본 종료금액 하위 {PATH_RESAMPLE_GOAL_PERCENTILE}% 값 "
+                f"{p10_goal_final:,}원이 목표 {goal_target_krw:,}원 이상이었어요. "
+                "고정 합성경로에 둔 제품 문턱이며 미래 달성확률이나 보장이 아니에요."
+            )
+        else:
+            goal_guard_message = (
+                f"비용 차감 재표본 종료금액 하위 {PATH_RESAMPLE_GOAL_PERCENTILE}% 값 "
+                f"{p10_goal_final:,}원이 목표 {goal_target_krw:,}원보다 낮아요. "
+                "위험을 높이기보다 적립금·기간·목표금액을 먼저 조정하세요."
+            )
+        goal_guard = {
+            **goal_guard_common,
+            "status": goal_guard_status,
+            "target_hit_paths": target_hit_paths,
+            "target_hit_paths_pct": round(
+                target_hit_paths / PATH_RESAMPLE_COUNT * 100, 4,
+            ),
+            "p10_final_amount_krw": p10_goal_final,
+            "median_final_amount_krw": median_goal_final,
+            "worst_final_amount_krw": worst_goal_final,
+            "worst_shortfall_krw": max(goal_target_krw - worst_goal_final, 0),
+            "message": goal_guard_message,
+        }
+    else:
+        goal_guard = {
+            **goal_guard_common,
+            "status": goal_setup_status,
+            "message": goal_setup_message,
+        }
     return {
         "status": "evaluated",
         "path_count": PATH_RESAMPLE_COUNT,
@@ -3054,6 +3178,7 @@ def _analyze_resampled_path_uncertainty(
             "dominance_limit_pct": PATH_DOMINANCE_BLOCK_PCT,
             "message": relative_guard_message,
         },
+        "goal_guard": goal_guard,
         "methodology_note": (
             f"원본의 주식·채권·금·현금 동시 월수익률을 {block_months}개월 블록으로 묶어 복원 추출한 "
             f"고정 난수시드 {PATH_RESAMPLE_SEED}의 {PATH_RESAMPLE_COUNT}개 합성 경로예요. 블록 안의 순서와 "
@@ -3061,7 +3186,10 @@ def _analyze_resampled_path_uncertainty(
             f"MDD {PATH_RESAMPLE_MDD_PERCENTILE}백분위는 평가용 제품 문턱이지 미래 손실 상한·발생확률·"
             f"수익 보장이 아니며, 비용 후 CAGR와 최대낙폭이 동시에 기본비중보다 나쁜 경로가 "
             f"{PATH_DOMINANCE_BLOCK_PCT:.0f}% 이상인지도 별도 제품 문턱으로 봐요. 이 결과로 블록 "
-            "길이·비중·시장 조정 폭을 최적화하지 않아요."
+            f"길이·비중·시장 조정 폭을 최적화하지 않아요. 목표 경로는 같은 비용 후 동적 월수익에 "
+            f"초기금과 월말 적립금을 적용하고 종료금액 하위 {PATH_RESAMPLE_GOAL_PERCENTILE}%를 보지만, "
+            "적립금 자체의 매수비용·세금은 포함하지 않았고 경로 수 대비 목표 도달 개수를 "
+            "달성확률로 해석하지 않아요."
         ),
     }
 
@@ -3592,6 +3720,9 @@ def analyze_total_return_history(
         additional_annual_cost_pct=float(additional_annual_cost_pct),
         rebalance_cost_bps=float(rebalance_cost_bps),
         signal_prices=market_signal_values,
+        goal_target_krw=goal_target,
+        goal_monthly_contribution_krw=goal_monthly,
+        goal_horizon_months=goal_horizon,
     )
 
     peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None

@@ -1293,6 +1293,12 @@ export function PortfolioPage() {
                         <div><span>손실기준 초과 경로</span><strong>{plan.historical_evidence.path_uncertainty.dynamic_cost_stressed.combined_limit_breach_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
                         <div><span>기본비중 대비 동적 열위</span><strong>{plan.historical_evidence.path_uncertainty.comparison.dynamic_underperformed_strategic_paths_pct.toFixed(1)}%</strong></div>
                         <div><span>수익·MDD 동시 열위</span><strong>{plan.historical_evidence.path_uncertainty.comparison.dynamic_dominated_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
+                        {plan.historical_evidence.path_uncertainty.goal_guard.p10_final_amount_krw !== null && (<>
+                          <div><span>재표본 목표금액</span><strong>{formatWon(plan.historical_evidence.path_uncertainty.goal_guard.target_amount_krw)}</strong></div>
+                          <div><span>종료금액 하위 {plan.historical_evidence.path_uncertainty.goal_guard.threshold_percentile}%</span><strong>{formatWon(plan.historical_evidence.path_uncertainty.goal_guard.p10_final_amount_krw)}</strong></div>
+                          <div><span>목표 도달 합성경로</span><strong>{plan.historical_evidence.path_uncertainty.goal_guard.target_hit_paths}/{plan.historical_evidence.path_uncertainty.path_count}</strong></div>
+                          <div><span>가장 큰 목표 부족액</span><strong>{formatWon(plan.historical_evidence.path_uncertainty.goal_guard.worst_shortfall_krw)}</strong></div>
+                        </>)}
                       </div>
                       <div className={`historical-guard ${plan.historical_evidence.path_uncertainty.policy_guard.status}`}>
                         <strong>{plan.historical_evidence.path_uncertainty.policy_guard.status === "within_resampled_range"
@@ -1308,6 +1314,12 @@ export function PortfolioPage() {
                           ? "재표본 동시 열위 절반 미만" : plan.historical_evidence.path_uncertainty.relative_policy_guard.status === "dominated_across_resamples"
                             ? "재표본 동시 열위 절반 이상" : "상대 성과 근거 필요"}</strong>
                         <span>{plan.historical_evidence.path_uncertainty.relative_policy_guard.message}</span>
+                      </div>
+                      <div className={`historical-guard ${plan.historical_evidence.path_uncertainty.goal_guard.status}`}>
+                        <strong>{plan.historical_evidence.path_uncertainty.goal_guard.status === "within_resampled_goal"
+                          ? "재표본 목표 문턱 통과" : plan.historical_evidence.path_uncertainty.goal_guard.status === "below_resampled_goal"
+                            ? "재표본 목표 문턱 미달" : "재표본 목표 근거 필요"}</strong>
+                        <span>{plan.historical_evidence.path_uncertainty.goal_guard.message}</span>
                       </div>
                       <div className="hint allocation-comparison-note">
                         {plan.historical_evidence.path_uncertainty.methodology_note}

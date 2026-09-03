@@ -1142,6 +1142,8 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert uncertainty["relative_policy_guard"]["status"] == "not_dominated_across_resamples"
     assert uncertainty["comparison"]["dynamic_dominated_paths"] <= 300
     assert uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["p90"] <= uncertainty["dynamic_cost_stressed"]["max_drawdown_pct"]["worst"]
+    assert uncertainty["goal_guard"]["status"] == "insufficient_horizon"
+    assert uncertainty["goal_guard"]["target_amount_krw"] == 100_000_000
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",
     ]
@@ -1788,7 +1790,7 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
 def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews():
     profile = _portfolio_profile(
         experience_level="over_3y", max_loss_budget_krw=4_000_000,
-        horizon_years=10,
+        horizon_years=10, target_amount_krw=90_000_000,
     )
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "aggressive")
     profile["review_history"] = [{
@@ -1838,8 +1840,31 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
     assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
+    assert response.json()["historical_evidence"]["path_uncertainty"]["goal_guard"]["status"] == "within_resampled_goal"
     assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "source_matched_observed"
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    higher_goal_profile = {**profile, "target_amount_krw": 100_000_000}
+    with mock.patch.object(portfolio_store, "load", return_value=higher_goal_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        higher_goal_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert higher_goal_response.status_code == 200, higher_goal_response.text
+    higher_goal_body = higher_goal_response.json()
+    assert higher_goal_body["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
+    assert higher_goal_body["historical_evidence"]["path_uncertainty"]["goal_guard"]["status"] == "below_resampled_goal"
+    assert higher_goal_body["large_allocation_readiness"]["status"] == "blocked"
+    assert any(
+        row["id"] == "path_uncertainty" and row["status"] == "blocked"
+        for row in higher_goal_body["large_allocation_readiness"]["criteria"]
+    )
     create_order.assert_not_called()
 
     concentrated_holdings = {"items": [
@@ -1887,7 +1912,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
 def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_baseline():
     profile = _portfolio_profile(
         experience_level="over_3y", max_loss_budget_krw=4_000_000,
-        horizon_years=10,
+        horizon_years=10, target_amount_krw=90_000_000,
     )
     old_profile = {**profile, "monthly_contribution_krw": 200_000}
     old_fingerprint = portfolio.operating_policy_fingerprint(old_profile, "aggressive")

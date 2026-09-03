@@ -885,6 +885,21 @@ export interface PortfolioHistoricalEvidence {
       dominance_limit_pct: number
       message: string
     }
+    goal_guard: {
+      status: "unavailable" | "insufficient_evidence" | "setup_needed" | "insufficient_horizon" | "within_resampled_goal" | "below_resampled_goal"
+      target_amount_krw: number
+      starting_amount_krw: number
+      monthly_contribution_krw: number
+      goal_horizon_months: number
+      threshold_percentile: number
+      target_hit_paths: number
+      target_hit_paths_pct: number | null
+      p10_final_amount_krw: number | null
+      median_final_amount_krw: number | null
+      worst_final_amount_krw: number | null
+      worst_shortfall_krw: number | null
+      message: string
+    }
     methodology_note: string
   }
   goal_history: PortfolioHistoricalGoalPaths

@@ -752,6 +752,7 @@
 
 .historical-guard.within_observed_history,
 .historical-guard.within_resampled_range,
+.historical-guard.within_resampled_goal,
 .historical-guard.tradeoff_or_better,
 .historical-guard.not_dominated_across_resamples {
   background: var(--accent-dim);
@@ -760,6 +761,7 @@
 
 .historical-guard.over_observed_limits,
 .historical-guard.over_resampled_limits,
+.historical-guard.below_resampled_goal,
 .historical-guard.dominated_by_strategic,
 .historical-guard.dominated_across_resamples {
   background: var(--warn-dim);
@@ -772,6 +774,7 @@
 
 .historical-guard.over_observed_limits > strong,
 .historical-guard.over_resampled_limits > strong,
+.historical-guard.below_resampled_goal > strong,
 .historical-guard.dominated_by_strategic > strong,
 .historical-guard.dominated_across_resamples > strong {
   color: var(--warn);

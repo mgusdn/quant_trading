@@ -937,6 +937,7 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     def analyze(
         source_rows, *, annual_cost=1.0, rebalance_cost=25.0,
         loss_budget=4_000_000, market_signal_source=None,
+        goal_target=0, goal_monthly=0, goal_horizon=0,
     ):
         return portfolio.analyze_total_return_history(
             source_rows, strategic,
@@ -948,6 +949,9 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
             declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
             additional_annual_cost_pct=annual_cost,
             rebalance_cost_bps=rebalance_cost,
+            goal_target_krw=goal_target,
+            goal_monthly_contribution_krw=goal_monthly,
+            goal_horizon_months=goal_horizon,
         )
 
     result = analyze(rows)
@@ -1003,6 +1007,19 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert uncertainty["relative_policy_guard"]["status"] == "not_dominated_across_resamples"
     assert uncertainty["comparison"]["dynamic_dominated_paths"] <= uncertainty["comparison"]["dynamic_underperformed_strategic_paths"]
     assert analyze(rows)["path_uncertainty"] == uncertainty
+
+    attainable_goal = analyze(
+        rows, goal_target=20_000_000, goal_monthly=300_000, goal_horizon=60,
+    )["path_uncertainty"]["goal_guard"]
+    assert attainable_goal["status"] == "within_resampled_goal"
+    assert attainable_goal["p10_final_amount_krw"] >= attainable_goal["target_amount_krw"]
+    assert attainable_goal["target_hit_paths"] <= portfolio.PATH_RESAMPLE_COUNT
+    unattainable_goal = analyze(
+        rows, goal_target=100_000_000, goal_monthly=300_000, goal_horizon=60,
+    )["path_uncertainty"]["goal_guard"]
+    assert unattainable_goal["status"] == "below_resampled_goal"
+    assert unattainable_goal["p10_final_amount_krw"] < unattainable_goal["target_amount_krw"]
+    assert unattainable_goal["worst_shortfall_krw"] > 0
 
     signal_source = _portfolio_market_signal_source(rows)
     signal_result = analyze(rows, market_signal_source=signal_source)
@@ -1763,6 +1780,20 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "path_uncertainty" and row["status"] == "blocked"
         for row in path_dominated_gate["criteria"]
+    )
+
+    path_goal_shortfall_history = json.loads(json.dumps(history))
+    path_goal_shortfall_history["path_uncertainty"]["goal_guard"].update({
+        "status": "below_resampled_goal",
+        "message": "재표본 종료금액 하위 10%가 목표금액보다 낮아요.",
+    })
+    path_goal_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, path_goal_shortfall_history, four_reviews,
+    )
+    assert path_goal_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "path_uncertainty" and row["status"] == "blocked"
+        for row in path_goal_gate["criteria"]
     )
 
     missed_goal_history = portfolio.analyze_total_return_history(
