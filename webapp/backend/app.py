@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 import account_history_store  # noqa: E402
 import brief  # noqa: E402
+import portfolio_evidence_store  # noqa: E402
 import portfolio_store  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, account, backtest, cache, market, notify_telegram, order, portfolio, rebalance, tax  # noqa: E402
@@ -718,6 +719,21 @@ class PortfolioReviewRequest(BaseModel):
     allocation_based_decisions: bool = True
 
 
+class PortfolioTotalReturnRow(BaseModel):
+    month: str = Field(min_length=7, max_length=7)
+    equity: float
+    bond: float
+    gold: float
+    cash: float
+
+
+class PortfolioEvidenceRequest(BaseModel):
+    source_name: str = Field(min_length=1, max_length=120)
+    return_currency: Literal["KRW", "USD"]
+    includes_distributions: Literal[True]
+    rows: list[PortfolioTotalReturnRow]
+
+
 def _model_dict(model: BaseModel) -> dict[str, Any]:
     """Pydantic v1/v2 어느 쪽에서도 같은 dict 를 얻는다."""
     if hasattr(model, "model_dump"):
@@ -751,6 +767,41 @@ def _load_security_types() -> dict[str, str]:
     except (ValueError, RuntimeError, OSError):
         return {}
     return portfolio.build_security_type_map(stocks)
+
+
+def _portfolio_evidence_analysis(
+    saved_profile: dict[str, Any], target_weights: dict[str, float],
+) -> dict[str, Any]:
+    raw: dict[str, Any] | None = None
+    try:
+        raw = portfolio_evidence_store.load()
+        if raw is None:
+            return portfolio.missing_total_return_evidence()
+        result = portfolio.analyze_total_return_history(
+            raw.get("rows", []), target_weights,
+            source_name=raw.get("source_name", ""),
+            includes_distributions=raw.get("includes_distributions") is True,
+            return_currency=raw.get("return_currency", ""),
+            investable_assets_krw=saved_profile.get("investable_assets_krw", 0),
+            max_loss_budget_krw=saved_profile.get("max_loss_budget_krw", 0),
+            declared_loss_tolerance=saved_profile.get("max_loss_tolerance"),
+        )
+        result["saved_at"] = raw.get("saved_at")
+        return result
+    except (ValueError, TypeError, KeyError) as error:
+        result = portfolio.missing_total_return_evidence()
+        result.update({
+            "status": "invalid",
+            "data_quality": "invalid",
+            "quality_issues": [f"저장된 총수익 데이터를 검증할 수 없어요: {error}"],
+        })
+        result["historical_guard"] = {
+            "status": "unavailable",
+            "observed_loss_amount_krw": None,
+            "message": "잘못된 과거 데이터는 큰 비중 투자 근거로 사용하지 않아요.",
+        }
+        result["saved_at"] = raw.get("saved_at") if isinstance(raw, dict) else None
+        return result
 
 
 @app.get("/api/portfolio-profile")
@@ -788,6 +839,54 @@ def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
         raise api_error(e) from e
 
 
+@app.get("/api/portfolio-evidence")
+def api_portfolio_evidence() -> dict[str, Any]:
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        weights = portfolio.BASE_ALLOCATIONS[assessment["confirmed_risk_level"]]
+        return {"evidence": _portfolio_evidence_analysis(saved, weights)}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.put("/api/portfolio-evidence")
+def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]:
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        weights = portfolio.BASE_ALLOCATIONS[assessment["confirmed_risk_level"]]
+        payload = _model_dict(req)
+        analysis = portfolio.analyze_total_return_history(
+            payload["rows"], weights,
+            source_name=payload["source_name"],
+            includes_distributions=payload["includes_distributions"],
+            return_currency=payload["return_currency"],
+            investable_assets_krw=saved.get("investable_assets_krw", 0),
+            max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
+            declared_loss_tolerance=saved.get("max_loss_tolerance"),
+        )
+        payload["saved_at"] = datetime.now(timezone.utc).astimezone().isoformat()
+        portfolio_evidence_store.save(payload)
+        analysis["saved_at"] = payload["saved_at"]
+        return {"evidence": analysis}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.delete("/api/portfolio-evidence")
+def api_portfolio_evidence_clear() -> dict[str, Any]:
+    try:
+        portfolio_evidence_store.clear()
+        return {"evidence": portfolio.missing_total_return_evidence()}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
 @app.get("/api/portfolio-plan")
 def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
     """저장된 설문과 캐시된 시장 데이터로 목표비중을 만들고, 계좌 연결 시 차이를 계산한다."""
@@ -807,11 +906,18 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             declared_loss_tolerance=saved.get("max_loss_tolerance"),
             can_invest=assessment["status"] == "ready",
         )
-        capital_ready = stress_test["capital_guard"]["status"] == "within_limits"
+        historical_evidence = _portfolio_evidence_analysis(saved, allocation["strategic"])
+        fixed_shock_ready = stress_test["capital_guard"]["status"] == "within_limits"
+        historical_conflict = (
+            historical_evidence["historical_guard"]["status"] == "over_observed_limits"
+        )
+        capital_ready = fixed_shock_ready and not historical_conflict
         if assessment["status"] != "ready":
             capital_pause_reason = "투자 준비 항목을 해결하기 전에는 신규 투입과 리밸런싱 금액 제안을 만들지 않아요."
-        elif not capital_ready:
+        elif not fixed_shock_ready:
             capital_pause_reason = stress_test["capital_guard"]["message"]
+        elif historical_conflict:
+            capital_pause_reason = historical_evidence["historical_guard"]["message"]
         else:
             capital_pause_reason = None
         warnings: list[str] = []
@@ -866,6 +972,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         )
         if stress_test["capital_guard"]["status"] == "over_limits":
             warnings.append(stress_test["capital_guard"]["message"])
+        if historical_conflict:
+            warnings.append(historical_evidence["historical_guard"]["message"])
         return {
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
@@ -878,6 +986,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             ),
             "contribution_plan": contribution_plan,
             "stress_test": stress_test,
+            "historical_evidence": historical_evidence,
             "instruments": portfolio.instrument_examples() if assessment["status"] == "ready" else [],
             "account": account_analysis,
             "warnings": warnings,

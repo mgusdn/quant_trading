@@ -10,9 +10,11 @@ import type {
   OptimizeRobustResponse,
   PreviewOrder,
   PortfolioPlanResponse,
+  PortfolioHistoricalEvidence,
   PortfolioProfile,
   PortfolioProfileResponse,
   PortfolioReviewChecks,
+  PortfolioTotalReturnRow,
   RebalancePlanResponse,
   SignalResponse,
   Strategy,
@@ -100,6 +102,14 @@ export const api = {
     postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
       "/api/portfolio-market/refresh", {},
     ),
+  savePortfolioEvidence: (value: {
+    source_name: string
+    return_currency: "KRW" | "USD"
+    includes_distributions: true
+    rows: PortfolioTotalReturnRow[]
+  }) => putJson<{ evidence: PortfolioHistoricalEvidence }>("/api/portfolio-evidence", value),
+  clearPortfolioEvidence: () =>
+    deleteJson<{ evidence: PortfolioHistoricalEvidence }>("/api/portfolio-evidence"),
   completePortfolioReview: (checks: PortfolioReviewChecks) =>
     postJson<{
       profile: PortfolioProfile

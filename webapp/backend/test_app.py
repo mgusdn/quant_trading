@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import account_history_store  # noqa: E402
 import app as appmod  # noqa: E402
+import portfolio_evidence_store  # noqa: E402
 import portfolio_store  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, account, cache, market, order, portfolio  # noqa: E402
@@ -915,6 +916,21 @@ def _portfolio_profile(**overrides):
     return result
 
 
+def _portfolio_evidence_rows(count=120, *, value=1.0):
+    rows = []
+    year, month = 2016, 1
+    for _ in range(count):
+        rows.append({
+            "month": f"{year:04d}-{month:02d}",
+            "equity": value, "bond": value, "gold": value, "cash": value,
+        })
+        if month == 12:
+            year, month = year + 1, 1
+        else:
+            month += 1
+    return rows
+
+
 def test_portfolio_store_round_trip_and_review_date():
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "profile.json"
@@ -935,6 +951,73 @@ def test_portfolio_store_round_trip_and_review_date():
         assert reviewed["review_history"][0]["rules_followed"] is False
         assert portfolio_store.load(path)["last_reviewed_at"] == "2026-09-04"
     print("✅ portfolio_store: 프로필 저장/조회/분기 점검일 기록 OK")
+
+
+def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "evidence.json"
+        payload = {
+            "source_name": "합성 자료", "return_currency": "KRW",
+            "includes_distributions": True, "rows": _portfolio_evidence_rows(12),
+        }
+        assert portfolio_evidence_store.load(path) is None
+        assert portfolio_evidence_store.save(payload, path) == payload
+        assert portfolio_evidence_store.load(path) == payload
+        path.write_text('{"rows": "not-a-list"}', encoding="utf-8")
+        try:
+            portfolio_evidence_store.load(path)
+            raise AssertionError("잘못된 총수익 저장 형식을 거부해야 해요")
+        except ValueError as error:
+            assert "올바르지" in str(error)
+        assert portfolio_evidence_store.clear(path) is True
+        assert portfolio_evidence_store.clear(path) is False
+    print("✅ portfolio_evidence_store: 총수익 자료 로컬 저장·삭제·오류 검증 OK")
+
+
+def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
+    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
+    payload = {
+        "source_name": "합성 월별 총수익률",
+        "return_currency": "KRW",
+        "includes_distributions": True,
+        "rows": _portfolio_evidence_rows(),
+    }
+    captured = {}
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "save",
+                           side_effect=lambda value: captured.update(value) or value), \
+         mock.patch.object(market, "get_all_candles") as fetch:
+        client = TestClient(appmod.app)
+        response = client.put("/api/portfolio-evidence", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["evidence"]["data_quality"] == "sufficient"
+    assert captured["includes_distributions"] is True and "saved_at" in captured
+    fetch.assert_not_called()
+
+    rejected = dict(payload)
+    rejected["includes_distributions"] = False
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put("/api/portfolio-evidence", json=rejected)
+    assert response.status_code == 422
+
+    too_short = {**payload, "rows": payload["rows"][:11]}
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put("/api/portfolio-evidence", json=too_short)
+    assert response.status_code == 400 and "최소 12개" in response.json()["detail"]
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load",
+                           side_effect=ValueError("손상된 저장 파일")):
+        response = TestClient(appmod.app).get("/api/portfolio-evidence")
+    assert response.status_code == 200
+    assert response.json()["evidence"]["status"] == "invalid"
+
+    with mock.patch.object(portfolio_evidence_store, "clear", return_value=True) as clear:
+        response = TestClient(appmod.app).delete("/api/portfolio-evidence")
+    assert response.status_code == 200
+    assert response.json()["evidence"]["status"] == "missing"
+    clear.assert_called_once()
+    print("✅ /api/portfolio-evidence: 총수익 확인·120개월·오프라인 저장 API OK")
 
 
 def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
@@ -981,6 +1064,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
         "reason": "테스트 위험선호", "policy_note": "테스트 정책", "evidence": [],
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(order, "create_market_order") as create_order:
         client = TestClient(appmod.app)
@@ -1018,6 +1102,7 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime):
         response = TestClient(appmod.app).get(
             "/api/portfolio-plan", params={"include_account": False},
@@ -1048,6 +1133,7 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
         return 10000 if currency == "KRW" else 0
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -1079,6 +1165,7 @@ def test_portfolio_plan_loss_guard_blocks_account_amount_suggestions():
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -1111,6 +1198,7 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
         {"symbol": "AAPL", "name": "Apple", "quantity": "100", "lastPrice": "1000", "currency": "KRW"},
     ]}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -1128,6 +1216,49 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
     assert body["stress_test"]["capital_guard"]["status"] == "blocked"
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 투자 준비 단계에서는 ETF·금액 제안 모두 차단 OK")
+
+
+def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions():
+    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
+    evidence_rows = _portfolio_evidence_rows()
+    for asset in portfolio.ASSET_CLASSES:
+        evidence_rows[60][asset] = -50.0
+    evidence = {
+        "source_name": "합성 손실 경로", "return_currency": "KRW",
+        "includes_distributions": True, "rows": evidence_rows,
+        "saved_at": "2026-09-04T10:00:00+09:00",
+    }
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    holdings = {"items": [
+        {"symbol": "AAPL", "name": "Apple", "quantity": "8",
+         "lastPrice": "10000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "1",
+         "lastPrice": "10000", "currency": "KRW"},
+    ]}
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", return_value=0), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
+    assert body["historical_evidence"]["historical_guard"]["status"] == "over_observed_limits"
+    assert body["historical_evidence"]["historical_guard"]["observed_loss_amount_krw"] == 5_000_000
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert body["account"]["actionable"] is False and body["account"]["suggestions"] == []
+    assert "관측 평가손실" in body["account"]["note"]
+    assert any("관측 평가손실" in warning for warning in body["warnings"])
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 과거 관측 손실 초과 시 적립·계좌 금액 제안 차단 OK")
 
 
 def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date():
@@ -1221,11 +1352,14 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_collects_missing_symbols()
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_store_round_trip_and_review_date()
+    test_portfolio_evidence_store_round_trip_clear_and_invalid_file()
+    test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data()
     test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level()
     test_portfolio_plan_without_account_returns_target_and_no_orders()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_connected_account_classifies_and_suggests()
     test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
+    test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     print("\n모든 웹 백엔드 테스트 통과 🎉")

@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import math
 from calendar import monthrange
 from datetime import date, datetime
+from statistics import pstdev
 from typing import Any
 
 
@@ -736,6 +738,279 @@ def build_stress_test(
             "세 시나리오는 미래 예측·발생확률·최대손실 보장이 아닌 고정 충격 검사예요. "
             "실제 손실은 더 클 수 있고 배당·세금·수수료·환율은 포함하지 않아요. "
             "손실예산으로 역산한 원금도 추천금액이나 안전한도가 아니에요."
+        ),
+    }
+
+
+def missing_total_return_evidence() -> dict[str, Any]:
+    """총수익 데이터가 아직 없을 때도 API가 고정된 응답 형태를 유지하게 한다."""
+    return {
+        "status": "missing",
+        "data_quality": "missing",
+        "source_name": None,
+        "saved_at": None,
+        "return_currency": None,
+        "includes_distributions": None,
+        "period_from": None,
+        "period_to": None,
+        "observation_months": 0,
+        "minimum_months": 120,
+        "quality_issues": [
+            "배당·분배금 재투자를 포함한 월별 총수익률 CSV가 없어 장기 변동성과 낙폭을 검증하지 않았어요."
+        ],
+        "metrics": None,
+        "historical_guard": {
+            "status": "unavailable",
+            "observed_loss_amount_krw": None,
+            "message": "과거 총수익 증거가 없으므로 큰 비중 투자 근거로 사용하지 않아요.",
+        },
+        "methodology_note": (
+            "토스 원시 종가는 분배금을 빠뜨릴 수 있어 대신 사용하지 않아요. "
+            "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
+        ),
+    }
+
+
+def _parse_month(value: Any) -> tuple[int, int]:
+    raw = str(value or "")
+    if len(raw) != 7 or raw[4] != "-":
+        raise ValueError(f"month 는 YYYY-MM 형식이어야 해요: {raw or '빈 값'}")
+    try:
+        parsed = date.fromisoformat(f"{raw}-01")
+    except ValueError as exc:
+        raise ValueError(f"month 값이 올바르지 않아요: {raw}") from exc
+    return parsed.year, parsed.month
+
+
+def _next_month_key(value: tuple[int, int]) -> tuple[int, int]:
+    year, month = value
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def analyze_total_return_history(
+    rows: list[dict[str, Any]],
+    target_weights: dict[str, float],
+    *,
+    source_name: str,
+    includes_distributions: bool,
+    return_currency: str,
+    investable_assets_krw: float = 0,
+    max_loss_budget_krw: float = 0,
+    declared_loss_tolerance: str | None = None,
+    minimum_months: int = 120,
+    threshold_pct: float = 5.0,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """사용자 제공 월별 총수익률로 고정 기본비중의 과거 위험만 기술한다.
+
+    매월 자산별 총수익을 반영하고 분기 말에 5%p 이상 이탈했을 때만 목표비중으로
+    되돌린다. 이 결과로 파라미터나 비중을 최적화하지 않는다.
+    """
+    if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
+        raise ValueError("target_weights 는 주식·채권·금·현금 합이 100이어야 해요.")
+    if any(float(value) < 0 for value in target_weights.values()):
+        raise ValueError("target_weights 에 음수 비중을 사용할 수 없어요.")
+    if not str(source_name).strip():
+        raise ValueError("총수익 데이터 출처 이름을 입력하세요.")
+    if includes_distributions is not True:
+        raise ValueError("배당·이자·분배금 재투자를 포함한 총수익률 데이터만 사용할 수 있어요.")
+    currency = str(return_currency).upper()
+    if currency not in {"KRW", "USD"}:
+        raise ValueError("return_currency 는 KRW 또는 USD 여야 해요.")
+    if minimum_months < 12:
+        raise ValueError("minimum_months 는 12 이상이어야 해요.")
+    if threshold_pct < 0:
+        raise ValueError("threshold_pct 는 0 이상이어야 해요.")
+    if len(rows) < 12:
+        raise ValueError(f"월별 총수익률이 최소 12개 필요해요. 현재 {len(rows)}개예요.")
+    if len(rows) > 1200:
+        raise ValueError(f"월별 총수익률은 최대 1200개까지 저장해요. 현재 {len(rows)}개예요.")
+
+    principal = int(round(float(investable_assets_krw)))
+    loss_budget = int(round(float(max_loss_budget_krw)))
+    if principal < 0 or loss_budget < 0:
+        raise ValueError("투자 가능 자산과 원화 손실예산은 0 이상이어야 해요.")
+    tolerance_ceilings = {"up_to_10": 10.0, "up_to_25": 25.0, "over_25": None}
+    if declared_loss_tolerance not in (None, *tolerance_ceilings):
+        raise ValueError("declared_loss_tolerance 값이 올바르지 않아요.")
+    tolerance_ceiling = tolerance_ceilings.get(declared_loss_tolerance)
+
+    today = as_of or date.today()
+    latest_completed = (today.year - 1, 12) if today.month == 1 else (today.year, today.month - 1)
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
+    for row in rows:
+        month_key = _parse_month(row.get("month"))
+        if month_key > latest_completed:
+            raise ValueError(
+                f"완료되지 않은 현재 월이나 미래 월은 사용할 수 없어요: {month_key[0]:04d}-{month_key[1]:02d}"
+            )
+        returns: dict[str, float] = {}
+        for asset in ASSET_CLASSES:
+            try:
+                value = float(row[asset])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{month_key[0]:04d}-{month_key[1]:02d}의 {ASSET_LABELS[asset]} 총수익률이 필요해요."
+                ) from exc
+            if not math.isfinite(value) or value <= -100.0:
+                raise ValueError(
+                    f"{month_key[0]:04d}-{month_key[1]:02d}의 {ASSET_LABELS[asset]} 총수익률이 올바르지 않아요."
+                )
+            returns[asset] = value
+        parsed_rows.append((month_key, returns))
+    parsed_rows.sort(key=lambda item: item[0])
+
+    for index in range(1, len(parsed_rows)):
+        previous = parsed_rows[index - 1][0]
+        current = parsed_rows[index][0]
+        if current == previous:
+            raise ValueError(f"같은 월이 중복됐어요: {current[0]:04d}-{current[1]:02d}")
+        expected = _next_month_key(previous)
+        if current != expected:
+            raise ValueError(
+                f"월별 데이터가 연속적이지 않아요. {expected[0]:04d}-{expected[1]:02d} 데이터가 필요해요."
+            )
+
+    balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
+    curve = [1.0]
+    monthly_returns: list[float] = []
+    months: list[str] = []
+    rebalance_events = 0
+    for month_key, asset_returns in parsed_rows:
+        before = sum(balances.values())
+        for asset in ASSET_CLASSES:
+            balances[asset] *= 1 + asset_returns[asset] / 100
+        after = sum(balances.values())
+        if after <= 0:
+            raise ValueError("총수익률 조합으로 포트폴리오 가치가 0 이하가 됐어요.")
+        monthly_returns.append(after / before - 1)
+        curve.append(after)
+        months.append(f"{month_key[0]:04d}-{month_key[1]:02d}")
+
+        current_weights = {asset: balances[asset] / after * 100 for asset in ASSET_CLASSES}
+        if month_key[1] in {3, 6, 9, 12} and any(
+            abs(current_weights[asset] - target_weights[asset]) + 1e-9 >= threshold_pct
+            for asset in ASSET_CLASSES
+        ):
+            balances = {asset: after * target_weights[asset] / 100 for asset in ASSET_CLASSES}
+            rebalance_events += 1
+
+    peak_value = curve[0]
+    peak_index = 0
+    max_drawdown = 0.0
+    drawdown_peak_index = 0
+    drawdown_trough_index = 0
+    longest_underwater = 0
+    underwater_peak_index: int | None = None
+    for index, value in enumerate(curve[1:], start=1):
+        if value >= peak_value:
+            if underwater_peak_index is not None:
+                longest_underwater = max(longest_underwater, index - underwater_peak_index)
+            peak_value = value
+            peak_index = index
+            underwater_peak_index = None
+        else:
+            if underwater_peak_index is None:
+                underwater_peak_index = peak_index
+            drawdown = (peak_value - value) / peak_value
+            if drawdown > max_drawdown:
+                max_drawdown = drawdown
+                drawdown_peak_index = peak_index
+                drawdown_trough_index = index
+    current_underwater = (
+        len(monthly_returns) - underwater_peak_index
+        if underwater_peak_index is not None else 0
+    )
+    longest_underwater = max(longest_underwater, current_underwater)
+
+    rolling_12m = [
+        (curve[index] / curve[index - 12] - 1) * 100
+        for index in range(12, len(curve))
+    ]
+    worst_12m = min(rolling_12m)
+    worst_12m_end_index = rolling_12m.index(worst_12m) + 11
+    negative_12m = sum(1 for value in rolling_12m if value < 0)
+    years = len(monthly_returns) / 12
+    total_return = (curve[-1] - 1) * 100
+    cagr = ((curve[-1] ** (1 / years)) - 1) * 100
+    volatility = pstdev(monthly_returns) * math.sqrt(12) * 100 if len(monthly_returns) > 1 else 0.0
+    worst_month = min(monthly_returns) * 100
+
+    quality_issues: list[str] = []
+    if len(monthly_returns) < minimum_months:
+        quality_issues.append(
+            f"정책상 최소 {minimum_months}개월이 필요하지만 현재 {len(monthly_returns)}개월이에요."
+        )
+    if currency != "KRW":
+        quality_issues.append("USD 수익률은 원화 생활기준의 환율 변동을 포함하지 않아요.")
+    status = "analyzed" if not quality_issues else "limited"
+
+    observed_loss_amount = int(round(principal * max_drawdown)) if principal > 0 else None
+    tolerance_exceeded = tolerance_ceiling is not None and max_drawdown * 100 > tolerance_ceiling
+    budget_exceeded = (
+        observed_loss_amount is not None and loss_budget > 0 and observed_loss_amount > loss_budget
+    )
+    if status != "analyzed":
+        guard_status = "insufficient_evidence"
+        guard_message = "기간 또는 통화 기준이 부족해 큰 비중 투자 판단에 사용하지 않아요."
+    elif principal <= 0 or loss_budget <= 0:
+        guard_status = "needs_inputs"
+        guard_message = "투자 가능 자산과 원화 손실예산을 입력해야 과거 낙폭을 원화 기준과 비교할 수 있어요."
+    elif tolerance_exceeded or budget_exceeded:
+        guard_status = "over_observed_limits"
+        reasons = []
+        if tolerance_exceeded:
+            reasons.append(f"관측 최대낙폭 {max_drawdown * 100:.1f}%가 설문 범위 {tolerance_ceiling:.0f}%를 초과")
+        if budget_exceeded:
+            reasons.append(f"관측 평가손실 {observed_loss_amount:,}원이 손실예산 {loss_budget:,}원을 초과")
+        guard_message = ", ".join(reasons) + "했어요. 신규 투입과 금액 제안을 보류해요."
+    else:
+        guard_status = "within_observed_history"
+        guard_message = (
+            "입력한 과거 관측 구간에서는 손실 기준 안이었어요. "
+            "앞으로도 같은 범위에 머문다는 뜻이나 투자 확대 권고는 아니에요."
+        )
+
+    peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None
+    trough_month = months[drawdown_trough_index - 1] if drawdown_trough_index > 0 else None
+    return {
+        "status": status,
+        "data_quality": "sufficient" if status == "analyzed" else "limited",
+        "source_name": str(source_name).strip(),
+        "return_currency": currency,
+        "includes_distributions": True,
+        "period_from": months[0],
+        "period_to": months[-1],
+        "observation_months": len(monthly_returns),
+        "minimum_months": minimum_months,
+        "quality_issues": quality_issues,
+        "metrics": {
+            "total_return_pct": round(total_return, 4),
+            "cagr_pct": round(cagr, 4),
+            "annualized_volatility_pct": round(volatility, 4),
+            "max_drawdown_pct": round(max_drawdown * 100, 4),
+            "max_drawdown_peak_month": peak_month,
+            "max_drawdown_trough_month": trough_month,
+            "worst_month_pct": round(worst_month, 4),
+            "worst_12m_pct": round(worst_12m, 4),
+            "worst_12m_from": months[worst_12m_end_index - 11],
+            "worst_12m_to": months[worst_12m_end_index],
+            "negative_12m_windows": negative_12m,
+            "rolling_12m_windows": len(rolling_12m),
+            "negative_12m_windows_pct": round(negative_12m / len(rolling_12m) * 100, 4),
+            "longest_underwater_months": longest_underwater,
+            "current_underwater_months": current_underwater,
+            "rebalance_events": rebalance_events,
+        },
+        "historical_guard": {
+            "status": guard_status,
+            "observed_loss_amount_krw": observed_loss_amount,
+            "message": guard_message,
+        },
+        "methodology_note": (
+            "사용자가 총수익이라고 확인한 월별 자료로 기본비중을 시작해 분기 말 5%p 이탈 때만 "
+            "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 시장 조정 규칙은 적용하지 않아요. "
+            "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
         ),
     }
 

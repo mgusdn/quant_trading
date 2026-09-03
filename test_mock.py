@@ -582,6 +582,128 @@ def test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee():
     print("✅ portfolio.build_stress_test: 고정 충격·원화 손실·보장 불가 경계 OK")
 
 
+def _portfolio_total_return_rows(count=120, *, start_year=2016, start_month=1, value=1.0):
+    rows = []
+    year, month = start_year, start_month
+    for _ in range(count):
+        rows.append({
+            "month": f"{year:04d}-{month:02d}",
+            "equity": value, "bond": value, "gold": value, "cash": value,
+        })
+        if month == 12:
+            year, month = year + 1, 1
+        else:
+            month += 1
+    return rows
+
+
+def test_portfolio_total_return_history_describes_observed_risk_and_guards_capital():
+    rows = _portfolio_total_return_rows()
+    for asset in portfolio.ASSET_CLASSES:
+        rows[60][asset] = -20.0
+    result = portfolio.analyze_total_return_history(
+        rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="합성 월별 총수익률",
+        includes_distributions=True,
+        return_currency="KRW",
+        investable_assets_krw=10_000_000,
+        max_loss_budget_krw=1_500_000,
+        declared_loss_tolerance="up_to_25",
+        as_of=date(2026, 9, 4),
+    )
+    metrics = result["metrics"]
+    assert result["status"] == "analyzed" and result["data_quality"] == "sufficient"
+    assert result["period_from"] == "2016-01" and result["period_to"] == "2025-12"
+    assert result["observation_months"] == 120
+    assert metrics["max_drawdown_pct"] == 20.0
+    assert metrics["max_drawdown_peak_month"] == "2020-12"
+    assert metrics["max_drawdown_trough_month"] == "2021-01"
+    assert metrics["worst_month_pct"] == -20.0
+    assert metrics["rolling_12m_windows"] == 109
+    assert metrics["negative_12m_windows"] > 0
+    assert metrics["longest_underwater_months"] > 0
+    assert metrics["rebalance_events"] == 0
+    assert result["historical_guard"]["status"] == "over_observed_limits"
+    assert result["historical_guard"]["observed_loss_amount_krw"] == 2_000_000
+    assert "손실예산 1,500,000원을 초과" in result["historical_guard"]["message"]
+    assert "미래 수익이나 최대손실을 보장하지 않" in result["methodology_note"]
+
+    low_tolerance = portfolio.analyze_total_return_history(
+        rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="합성 월별 총수익률", includes_distributions=True,
+        return_currency="KRW", investable_assets_krw=10_000_000,
+        max_loss_budget_krw=3_000_000, declared_loss_tolerance="up_to_10",
+        as_of=date(2026, 9, 4),
+    )
+    assert low_tolerance["historical_guard"]["status"] == "over_observed_limits"
+    assert "설문 범위 10%" in low_tolerance["historical_guard"]["message"]
+
+    monotonic = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="합성 상승 경로", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=1_000_000,
+        declared_loss_tolerance="up_to_10", as_of=date(2026, 9, 4),
+    )
+    assert monotonic["metrics"]["max_drawdown_pct"] == 0.0
+    assert monotonic["metrics"]["longest_underwater_months"] == 0
+    assert monotonic["historical_guard"]["status"] == "within_observed_history"
+    print("✅ portfolio.analyze_total_return_history: 총수익 경로·MDD·원화 손실 가드 OK")
+
+
+def test_portfolio_total_return_history_quality_rebalancing_and_validation():
+    divergent = _portfolio_total_return_rows(12, start_year=2025, value=0.0)
+    # 중간형 60% 주식이 딱 65%가 되는 수익률: 5%p 경계에서도 분기 재조정.
+    divergent[2]["equity"] = 23.8095238095238
+    rebalanced = portfolio.analyze_total_return_history(
+        divergent, portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="합성 이탈 경로", includes_distributions=True, return_currency="KRW",
+        minimum_months=12, as_of=date(2026, 9, 4),
+    )
+    assert rebalanced["metrics"]["rebalance_events"] == 1
+
+    limited = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(24, start_year=2024),
+        portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="짧은 기간", includes_distributions=True, return_currency="KRW",
+        as_of=date(2026, 9, 4),
+    )
+    assert limited["status"] == "limited"
+    assert limited["historical_guard"]["status"] == "insufficient_evidence"
+    usd = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="달러 기준", includes_distributions=True, return_currency="USD",
+        as_of=date(2026, 9, 4),
+    )
+    assert usd["status"] == "limited" and any("환율" in issue for issue in usd["quality_issues"])
+
+    cases = [
+        (_portfolio_total_return_rows(11), {"includes_distributions": True}, "최소 12개"),
+        (_portfolio_total_return_rows(12), {"includes_distributions": False}, "총수익률"),
+    ]
+    current_month = _portfolio_total_return_rows(12, start_year=2025, start_month=10)
+    cases.append((current_month, {"includes_distributions": True}, "현재 월"))
+    gap = _portfolio_total_return_rows(13, start_year=2025, start_month=8)
+    gap.pop(5)
+    cases.append((gap, {"includes_distributions": True}, "연속적이지"))
+    duplicate = _portfolio_total_return_rows(12, start_year=2025, start_month=9)
+    duplicate.append(dict(duplicate[-1]))
+    cases.append((duplicate, {"includes_distributions": True}, "중복"))
+    invalid_loss = _portfolio_total_return_rows(12, start_year=2025, start_month=9)
+    invalid_loss[0]["gold"] = -100.0
+    cases.append((invalid_loss, {"includes_distributions": True}, "올바르지"))
+    for rows, options, expected in cases:
+        try:
+            portfolio.analyze_total_return_history(
+                rows, portfolio.BASE_ALLOCATIONS["moderate"],
+                source_name="검증", return_currency="KRW", as_of=date(2026, 9, 4),
+                **options,
+            )
+            raise AssertionError(f"잘못된 총수익 자료를 거부해야 해요: {expected}")
+        except ValueError as error:
+            assert expected in str(error), error
+    print("✅ portfolio.analyze_total_return_history: 120개월·원화 품질·분기 5%p·입력 검증 OK")
+
+
 def test_portfolio_account_classification_threshold_and_safety_blocks():
     target = {"equity": 50.0, "bond": 25.0, "gold": 15.0, "cash": 10.0}
     holdings = [
@@ -2692,6 +2814,8 @@ if __name__ == "__main__":
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
     test_portfolio_contribution_policy_and_adherence_history()
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
+    test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
+    test_portfolio_total_return_history_quality_rebalancing_and_validation()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_sma()
     test_ma_crossover_round_trip()

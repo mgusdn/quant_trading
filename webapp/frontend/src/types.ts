@@ -475,6 +475,52 @@ export interface PortfolioStressTest {
   method_note: string
 }
 
+export interface PortfolioTotalReturnRow {
+  month: string
+  equity: number
+  bond: number
+  gold: number
+  cash: number
+}
+
+export interface PortfolioHistoricalEvidence {
+  status: "missing" | "invalid" | "limited" | "analyzed"
+  data_quality: "missing" | "invalid" | "limited" | "sufficient"
+  source_name: string | null
+  saved_at: string | null
+  return_currency: "KRW" | "USD" | null
+  includes_distributions: boolean | null
+  period_from: string | null
+  period_to: string | null
+  observation_months: number
+  minimum_months: number
+  quality_issues: string[]
+  metrics: {
+    total_return_pct: number
+    cagr_pct: number
+    annualized_volatility_pct: number
+    max_drawdown_pct: number
+    max_drawdown_peak_month: string | null
+    max_drawdown_trough_month: string | null
+    worst_month_pct: number
+    worst_12m_pct: number
+    worst_12m_from: string
+    worst_12m_to: string
+    negative_12m_windows: number
+    rolling_12m_windows: number
+    negative_12m_windows_pct: number
+    longest_underwater_months: number
+    current_underwater_months: number
+    rebalance_events: number
+  } | null
+  historical_guard: {
+    status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
+    observed_loss_amount_krw: number | null
+    message: string
+  }
+  methodology_note: string
+}
+
 export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
@@ -489,6 +535,7 @@ export interface PortfolioPlanResponse {
   operating_policy: PortfolioOperatingPolicy
   contribution_plan: PortfolioContributionPlan
   stress_test: PortfolioStressTest
+  historical_evidence: PortfolioHistoricalEvidence
   instruments: PortfolioInstrument[]
   account: PortfolioAccountAnalysis | null
   warnings: string[]

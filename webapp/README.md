@@ -4,8 +4,9 @@
 
 - **읽기 전용**: 실제 주문 기능이나 주문 버튼은 없어요. 포트폴리오는 자산군별 참고금액만 계산해요.
 - **로컬 전용**: 인증 없이 `localhost`에서만 열려요. 외부(다른 기기·인터넷)에서는 접근 안 돼요.
-- **개인정보 로컬 저장**: 설문·분류·마지막 점검일은 Git에서 제외된
-  `data/portfolio_profile.json`에만 저장해요.
+- **개인정보 로컬 저장**: 설문·분류·마지막 점검일은 `data/portfolio_profile.json`,
+  사용자가 확인한 총수익률 증거는 `data/portfolio_evidence.json`에 저장해요. 두 파일은
+  모두 Git에서 제외됩니다.
 
 ## 실행 (터미널 2개)
 
@@ -47,11 +48,37 @@ npm run dev                       # http://localhost:5173
 
 설문에 투자 가능 자산을 입력하면 최종 목표비중에 세 가지 고정 충격(주식 조정, 주식·채권 동반
 하락, 분산효과 약화)을 적용해 비중 손실률과 원화 평가손실을 보여줍니다. 이는 예측이나 발생확률,
-최대손실 보장이 아니며 실제 손실은 더 클 수 있습니다. 배당·세금·수수료·환율이 빠진 토스 원시
-종가만으로 안정적인 과거 CAGR을 제시하면 오해를 만들 수 있어, 총수익 데이터가 마련되기 전에는
-고정 충격 검사만 제공합니다. 백테스트는 가상의 과거 성과이고 과거 성과가 미래 결과를 예측하지
-않는다는 [Investor.gov 성과표시 안내](https://www.investor.gov/introduction-investing/general-resources/news-alerts/alerts-bulletins/investor-bulletins-47)를
-방법론 경계로 삼았습니다.
+최대손실 보장이 아니며 실제 손실은 더 클 수 있습니다.
+
+### 과거 총수익 증거 CSV
+
+배당·이자·분배금 재투자를 포함한 자산군별 월 수익률이 있다면 `내 포트폴리오 > 과거 총수익
+증거`에 CSV로 넣을 수 있습니다. ETF의 가격과 NAV는 분배 후 낮아질 수 있어 가격만으로는 수익을
+완전히 표현하지 못하며, 총수익이 더 적합한 성과 지표라는
+[Investor.gov 펀드 분배 안내](https://www.investor.gov/introduction-investing/general-resources/news-alerts/alerts-bulletins/investor-bulletins/fund-distributions-investor-bulletin)를
+기준으로 토스 원시 종가는 이 검증에 사용하지 않습니다.
+
+```csv
+month,equity,bond,gold,cash
+2016-01,1.2,0.4,-2.1,0.1
+2016-02,-3.4,0.7,4.2,0.1
+```
+
+- `month`는 `YYYY-MM`, 수익률은 `%` 단위이고 중복·빈 달 없이 연속해야 합니다. 현재 진행 중인 달과
+  미래 달은 거부합니다.
+- 12개월부터 기술 통계를 계산하지만, **120개월 이상이고 KRW 총수익률**일 때만 제품 내부의
+  `검증 자료 충분`으로 표시합니다. 120개월은 일정 길이의 상승·하락 국면을 보기 위한 **제품 정책**이지
+  안전성을 인증하는 법적·통계적 기준은 아닙니다. USD 자료는 원화 생활자의 환율 위험이 빠져 제한 자료로
+  표시합니다.
+- 확정한 기본비중으로 시작해 분기 말 5%p 이탈에서만 되돌린 가상 경로의 CAGR, 연환산 변동성,
+  최대낙폭, 최악의 12개월, 12개월 손실 구간 비율, 회복 대기기간을 계산합니다. 세금·거래비용과
+  시장 국면 조정은 반영하지 않으며, 이 결과로 비중이나 파라미터를 최적화하지 않습니다.
+- 충분한 자료에서 관측한 MDD를 투자 가능 자산의 원화 손실로 환산했을 때 설문 손실률 또는
+  손실예산을 넘으면 신규 적립과 계좌 리밸런싱 금액 제안을 보류합니다.
+
+백테스트와 이 CSV 분석은 가상의 과거 성과일 뿐입니다. 과거 성과가 미래 결과를 예측하지 않는다는
+[Investor.gov 성과표시 안내](https://www.investor.gov/introduction-investing/general-resources/news-alerts/alerts-bulletins/investor-bulletins-47)를
+방법론 경계로 삼았습니다. 좋은 과거 결과도 수익, 원금, 미래 최대손실을 보장하지 않습니다.
 
 `견딜 수 있는 원화 평가손실`도 사용자가 직접 정합니다. 가장 강한 고정 충격의 평가손실이 이
 손실예산을 넘으면 화면은 `전체 투입 보류`로 표시하고, 위험등급 하향이나 투자 원금 축소를 먼저
@@ -84,6 +111,9 @@ npm run dev                       # http://localhost:5173
 | `GET` | `/api/portfolio-profile` | 저장된 설문과 판정 조회 |
 | `PUT` | `/api/portfolio-profile` | 설문·확정 등급·분류 저장 및 재판정 |
 | `GET` | `/api/portfolio-plan?include_account=true` | 목표비중, 시장 국면, 상품 예시, 선택적 계좌 분석 |
+| `GET` | `/api/portfolio-evidence` | 저장된 총수익률 증거와 과거 위험 지표 조회 |
+| `PUT` | `/api/portfolio-evidence` | 사용자가 확인한 월별 총수익률 검증·로컬 저장 |
+| `DELETE` | `/api/portfolio-evidence` | 로컬 총수익률 증거 삭제 |
 | `POST` | `/api/portfolio-market/refresh` | 사용자 요청으로만 `VT` 일봉 캐시 갱신 |
 | `POST` | `/api/portfolio-review-completed` | 마지막 분기 점검일 기록 |
 

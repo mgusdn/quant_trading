@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ApiError, api } from "../api"
 import type {
   AssetClass,
@@ -6,6 +6,7 @@ import type {
   PortfolioProfile,
   PortfolioProfileResponse,
   PortfolioReviewChecks,
+  PortfolioTotalReturnRow,
   RiskLevel,
 } from "../types"
 
@@ -47,6 +48,27 @@ function message(error: unknown): string {
 
 function formatWon(value: number | undefined): string {
   return value === undefined ? "—" : `${Math.round(value).toLocaleString("ko-KR")}원`
+}
+
+function parseTotalReturnCsv(text: string): PortfolioTotalReturnRow[] {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((line) => line.trim())
+  if (lines.length < 2) throw new Error("CSV에 헤더와 월별 데이터가 필요해요.")
+  const headers = lines[0].split(",").map((value) => value.trim().toLowerCase())
+  const required = ["month", "equity", "bond", "gold", "cash"]
+  if (headers.length !== required.length || required.some((value, index) => headers[index] !== value)) {
+    throw new Error("CSV 첫 줄은 month,equity,bond,gold,cash 순서여야 해요.")
+  }
+  return lines.slice(1).map((line, index) => {
+    const cells = line.split(",").map((value) => value.trim())
+    if (cells.length !== required.length) throw new Error(`CSV ${index + 2}번째 줄의 열 개수를 확인하세요.`)
+    const values = cells.slice(1).map(Number)
+    if (values.some((value) => !Number.isFinite(value))) {
+      throw new Error(`CSV ${index + 2}번째 줄의 수익률은 숫자여야 해요.`)
+    }
+    return {
+      month: cells[0], equity: values[0], bond: values[1], gold: values[2], cash: values[3],
+    }
+  })
 }
 
 function AllocationTable({ plan }: { plan: PortfolioPlanResponse }) {
@@ -252,11 +274,18 @@ export function PortfolioPage() {
     protected_funds_untouched: false,
     allocation_based_decisions: false,
   })
+  const [evidenceFile, setEvidenceFile] = useState<File | null>(null)
+  const [evidenceSource, setEvidenceSource] = useState("")
+  const [evidenceCurrency, setEvidenceCurrency] = useState<"KRW" | "USD">("KRW")
+  const [evidenceConfirmed, setEvidenceConfirmed] = useState(false)
+  const evidenceFileInput = useRef<HTMLInputElement>(null)
 
   const loadPlan = async (account = includeAccount) => {
     const next = await api.portfolioPlan(account)
     setPlan(next)
     setAssessment(next.assessment)
+    setEvidenceSource(next.historical_evidence.source_name ?? "")
+    setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
   }
 
   useEffect(() => {
@@ -273,7 +302,11 @@ export function PortfolioPage() {
           setAssessment(response.assessment)
           try {
             const next = await api.portfolioPlan(false)
-            if (active) setPlan(next)
+            if (active) {
+              setPlan(next)
+              setEvidenceSource(next.historical_evidence.source_name ?? "")
+              setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
+            }
           } catch (e) {
             if (active) setError(message(e))
           }
@@ -341,6 +374,46 @@ export function PortfolioPage() {
       const saved = await api.savePortfolioProfile(next)
       if (saved.profile) setProfile(saved.profile)
       await loadPlan(true)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const saveEvidence = async () => {
+    if (!evidenceFile || !evidenceSource.trim() || !evidenceConfirmed) return
+    setWorking(true)
+    setError(null)
+    try {
+      const rows = parseTotalReturnCsv(await evidenceFile.text())
+      await api.savePortfolioEvidence({
+        source_name: evidenceSource.trim(),
+        return_currency: evidenceCurrency,
+        includes_distributions: true,
+        rows,
+      })
+      setEvidenceFile(null)
+      setEvidenceConfirmed(false)
+      if (evidenceFileInput.current) evidenceFileInput.current.value = ""
+      await loadPlan()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const clearEvidence = async () => {
+    if (!window.confirm("저장된 총수익 검증 데이터를 지울까요?")) return
+    setWorking(true)
+    setError(null)
+    try {
+      await api.clearPortfolioEvidence()
+      setEvidenceFile(null)
+      setEvidenceConfirmed(false)
+      if (evidenceFileInput.current) evidenceFileInput.current.value = ""
+      await loadPlan()
     } catch (e) {
       setError(message(e))
     } finally {
@@ -533,6 +606,83 @@ export function PortfolioPage() {
               <span className="surface-note-dot" /><span>{plan.stress_test.decision_prompt}</span>
             </div>
             <div className="hint" style={{ marginTop: 9 }}>{plan.stress_test.method_note}</div>
+          </div>
+
+          <div className="card evidence-card">
+            <div className="card-title">
+              <span>과거 총수익 증거</span>
+              <span className={`badge ${plan.historical_evidence.data_quality === "sufficient" ? "accent" : "warning"}`}>
+                {plan.historical_evidence.data_quality === "sufficient" ? "120개월 이상 · 원화" : "검증 자료 보완 필요"}
+              </span>
+            </div>
+            {plan.historical_evidence.source_name && (
+              <div className="evidence-source">
+                <strong>{plan.historical_evidence.source_name}</strong>
+                <span>{plan.historical_evidence.period_from}–{plan.historical_evidence.period_to}
+                  · {plan.historical_evidence.observation_months}개월 · {plan.historical_evidence.return_currency}</span>
+              </div>
+            )}
+            {plan.historical_evidence.metrics && (
+              <div className="evidence-metrics">
+                <div><span>관측 CAGR</span><strong>{plan.historical_evidence.metrics.cagr_pct.toFixed(1)}%</strong></div>
+                <div><span>연환산 변동성</span><strong>{plan.historical_evidence.metrics.annualized_volatility_pct.toFixed(1)}%</strong></div>
+                <div><span>관측 최대낙폭</span><strong>{plan.historical_evidence.metrics.max_drawdown_pct === 0
+                  ? "0.0%" : `-${plan.historical_evidence.metrics.max_drawdown_pct.toFixed(1)}%`}</strong></div>
+                <div><span>최악의 12개월</span><strong>{plan.historical_evidence.metrics.worst_12m_pct.toFixed(1)}%</strong></div>
+                <div><span>12개월 손실 구간</span><strong>{plan.historical_evidence.metrics.negative_12m_windows_pct.toFixed(1)}%</strong></div>
+                <div><span>최장 회복 대기</span><strong>{plan.historical_evidence.metrics.longest_underwater_months}개월</strong></div>
+              </div>
+            )}
+            <div className={`historical-guard ${plan.historical_evidence.historical_guard.status}`}>
+              <strong>{plan.historical_evidence.historical_guard.status === "over_observed_limits"
+                ? "관측 손실 기준 초과" : plan.historical_evidence.historical_guard.status === "within_observed_history"
+                  ? "과거 관측 구간 안" : "큰 비중 판단 근거 부족"}</strong>
+              <span>{plan.historical_evidence.historical_guard.message}</span>
+              {plan.historical_evidence.historical_guard.observed_loss_amount_krw !== null && (
+                <b>투자 가능 자산 기준 관측 평가손실 {formatWon(plan.historical_evidence.historical_guard.observed_loss_amount_krw)}</b>
+              )}
+            </div>
+            {plan.historical_evidence.quality_issues.map((issue) => (
+              <div className="surface-note warning-note" key={issue} style={{ marginTop: 8 }}>
+                <span className="surface-note-dot" /><span>{issue}</span>
+              </div>
+            ))}
+            <div className="evidence-upload">
+              <div className="field">
+                <label htmlFor="evidence-source">데이터 출처 이름</label>
+                <input id="evidence-source" value={evidenceSource} placeholder="예: 공식 펀드 월별 총수익 자료"
+                  onChange={(event) => setEvidenceSource(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="evidence-currency">수익률 통화</label>
+                <select id="evidence-currency" value={evidenceCurrency}
+                  onChange={(event) => setEvidenceCurrency(event.target.value as "KRW" | "USD")}>
+                  <option value="KRW">KRW · 환율 포함 원화 수익률</option>
+                  <option value="USD">USD · 원화 환율 미포함</option>
+                </select>
+              </div>
+              <div className="field evidence-file">
+                <label htmlFor="evidence-file">월별 총수익률 CSV</label>
+                <input ref={evidenceFileInput} id="evidence-file" type="file" accept=".csv,text/csv"
+                  onChange={(event) => setEvidenceFile(event.target.files?.[0] ?? null)} />
+              </div>
+            </div>
+            <label className="portfolio-check">
+              <input type="checkbox" checked={evidenceConfirmed}
+                onChange={(event) => setEvidenceConfirmed(event.target.checked)} />
+              <span>이 자료는 가격 등락뿐 아니라 배당·이자·분배금 재투자를 포함한 월별 총수익률입니다.</span>
+            </label>
+            <div className="hint" style={{ marginTop: 8 }}>
+              CSV 형식: month,equity,bond,gold,cash · 월은 YYYY-MM, 수익률은 1.2 또는 -3.4처럼 % 단위
+            </div>
+            <div className="btn-row" style={{ marginTop: 12 }}>
+              <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceConfirmed}
+                onClick={saveEvidence}>CSV 검증하고 저장</button>
+              {plan.historical_evidence.status !== "missing" && (
+                <button className="btn btn-secondary" disabled={working} onClick={clearEvidence}>검증 데이터 지우기</button>
+              )}
+            </div>
+            <div className="hint" style={{ marginTop: 10 }}>{plan.historical_evidence.methodology_note}</div>
           </div>
 
           <div className="card">
