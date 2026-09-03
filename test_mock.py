@@ -1003,11 +1003,41 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     assert integrity["asset_sources_complete"] is True
     assert integrity["meets_large_allocation_standard"] is True
     assert len(observed["dataset_sha256"]) == 64
+    assert observed["evidence_integrity"]["fingerprint_status"] == "not_required"
     assert all(
         integrity["unique_return_counts"][asset] >= portfolio.MIN_DISTINCT_RISKY_RETURNS
         for asset in ("equity", "bond", "gold")
     )
     assert "독립 인증한 것은 아니" in integrity["message"]
+
+    sealed = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        asset_sources=_portfolio_asset_sources(),
+        stored_dataset_sha256=observed["dataset_sha256"],
+        require_stored_fingerprint=True, **base_options,
+    )
+    assert sealed["evidence_integrity"]["status"] == "documented_observed"
+    assert sealed["evidence_integrity"]["fingerprint_status"] == "match"
+
+    unsealed = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        asset_sources=_portfolio_asset_sources(), require_stored_fingerprint=True,
+        **base_options,
+    )
+    assert unsealed["evidence_integrity"]["status"] == "unsealed_observed"
+    assert unsealed["evidence_integrity"]["meets_large_allocation_standard"] is False
+
+    mismatched = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        asset_sources=_portfolio_asset_sources(), stored_dataset_sha256="0" * 64,
+        require_stored_fingerprint=True, **base_options,
+    )
+    assert mismatched["evidence_integrity"]["status"] == "fingerprint_mismatch"
+    assert mismatched["evidence_integrity"]["fingerprint_status"] == "mismatch"
+    assert mismatched["evidence_integrity"]["meets_large_allocation_standard"] is False
 
     invalid_sources = _portfolio_asset_sources()
     invalid_sources["cash"] = {
@@ -1311,6 +1341,22 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "evidence_integrity" and row["status"] == "blocked"
         for row in suspicious_gate["criteria"]
+    )
+
+    fingerprint_mismatch_history = json.loads(json.dumps(history))
+    fingerprint_mismatch_history["evidence_integrity"].update({
+        "status": "fingerprint_mismatch",
+        "meets_large_allocation_standard": False,
+        "fingerprint_status": "mismatch",
+        "message": "저장 지문과 현재 데이터가 달라요.",
+    })
+    fingerprint_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, fingerprint_mismatch_history, four_reviews,
+    )
+    assert fingerprint_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "evidence_integrity" and row["status"] == "blocked"
+        for row in fingerprint_gate["criteria"]
     )
 
     missed_goal_history = portfolio.analyze_total_return_history(

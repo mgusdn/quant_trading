@@ -795,6 +795,8 @@ def _portfolio_evidence_analysis(
             source_url=raw.get("source_url", ""),
             evidence_kind=raw.get("evidence_kind", "unverified"),
             asset_sources=raw.get("asset_sources", {}),
+            stored_dataset_sha256=raw.get("dataset_sha256"),
+            require_stored_fingerprint=True,
             evaluation_basis="final_target",
             includes_distributions=raw.get("includes_distributions") is True,
             return_currency=raw.get("return_currency", ""),
@@ -921,6 +923,10 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             raise ValueError(
                 str(issues[0] if issues else "관측 자료의 자산군별 출처를 확인하세요.")
             )
+        payload["dataset_sha256"] = analysis["dataset_sha256"]
+        analysis["stored_dataset_sha256"] = analysis["dataset_sha256"]
+        analysis["evidence_integrity"]["stored_dataset_sha256"] = analysis["dataset_sha256"]
+        analysis["evidence_integrity"]["fingerprint_status"] = "match"
         analysis["allocation_comparison"] = portfolio.compare_base_allocation_history(
             payload["rows"],
             selected_risk_level=assessment["confirmed_risk_level"],

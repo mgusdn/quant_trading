@@ -850,7 +850,9 @@ def build_large_allocation_readiness(
     evidence_integrity = historical_evidence.get("evidence_integrity", {})
     integrity_status = evidence_integrity.get("status", "missing")
     integrity_ready = integrity_status == "documented_observed"
-    integrity_blocked = integrity_status in {"hypothetical", "suspicious"}
+    integrity_blocked = integrity_status in {
+        "hypothetical", "suspicious", "fingerprint_mismatch",
+    }
     integrity_detail = str(
         evidence_integrity.get("message")
         or "실제 관측 자료 여부와 추적 가능한 웹 출처를 확인해야 해요."
@@ -1336,6 +1338,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "source_url": None,
         "asset_sources": {},
         "dataset_sha256": None,
+        "stored_dataset_sha256": None,
         "evidence_kind": "unverified",
         "evaluation_basis": "unavailable",
         "evaluated_weights": None,
@@ -1361,6 +1364,8 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "asset_source_issues": [
                 "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처가 필요해요."
             ],
+            "fingerprint_status": "missing",
+            "stored_dataset_sha256": None,
             "unique_return_counts": {asset: 0 for asset in ASSET_CLASSES},
             "all_asset_series_identical": False,
             "message": "실제 관측 자료 여부와 추적 가능한 웹 출처를 아직 확인하지 않았어요.",
@@ -1506,12 +1511,37 @@ def _dataset_sha256(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def total_return_dataset_sha256(rows: list[dict[str, Any]]) -> str:
+    """API 저장 전에 월별 수익률 행을 분석기와 같은 방식으로 정규화해 지문을 만든다."""
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
+    for row in rows:
+        month_key = _parse_month(row.get("month"))
+        returns: dict[str, float] = {}
+        for asset in ASSET_CLASSES:
+            try:
+                value = float(row[asset])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{month_key[0]:04d}-{month_key[1]:02d}의 {ASSET_LABELS[asset]} 총수익률이 필요해요."
+                ) from exc
+            if not math.isfinite(value) or value <= -100.0:
+                raise ValueError(
+                    f"{month_key[0]:04d}-{month_key[1]:02d}의 {ASSET_LABELS[asset]} 총수익률이 올바르지 않아요."
+                )
+            returns[asset] = value
+        parsed_rows.append((month_key, returns))
+    parsed_rows.sort(key=lambda item: item[0])
+    return _dataset_sha256(parsed_rows)
+
+
 def _assess_evidence_integrity(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     *,
     evidence_kind: str,
     source_url: str,
     asset_sources: dict[str, Any] | None,
+    stored_dataset_sha256: str | None,
+    require_stored_fingerprint: bool,
 ) -> dict[str, Any]:
     """수익률 자료가 큰 비중 판단에 쓸 최소한의 출처·형태 조건을 갖췄는지 본다.
 
@@ -1529,6 +1559,17 @@ def _assess_evidence_integrity(
     normalized_asset_sources, asset_source_issues = _normalize_asset_sources(asset_sources)
     asset_sources_complete = not asset_source_issues
     dataset_sha256 = _dataset_sha256(parsed_rows)
+    normalized_stored_fingerprint = str(stored_dataset_sha256 or "").strip().lower()
+    stored_fingerprint_valid = (
+        len(normalized_stored_fingerprint) == 64
+        and all(character in "0123456789abcdef" for character in normalized_stored_fingerprint)
+    )
+    if not normalized_stored_fingerprint:
+        fingerprint_status = "missing" if require_stored_fingerprint else "not_required"
+    elif not stored_fingerprint_valid or normalized_stored_fingerprint != dataset_sha256:
+        fingerprint_status = "mismatch"
+    else:
+        fingerprint_status = "match"
     unique_return_counts = {
         asset: len({round(asset_returns[asset], 8) for _, asset_returns in parsed_rows})
         for asset in ASSET_CLASSES
@@ -1558,6 +1599,18 @@ def _assess_evidence_integrity(
             + "실제 관측 자료는 주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처를 "
             "기록해야 큰 비중 판단 근거로 검토할 수 있어요."
         )
+    elif require_stored_fingerprint and fingerprint_status == "missing":
+        status = "unsealed_observed"
+        message = (
+            "저장 당시 데이터 지문이 없는 기존 관측자료예요. 같은 CSV를 다시 검증·저장해 "
+            "현재 행과 지문을 함께 봉인하기 전에는 큰 비중 판단에 사용하지 않아요."
+        )
+    elif fingerprint_status == "mismatch":
+        status = "fingerprint_mismatch"
+        message = (
+            "현재 월별 수익률에서 다시 계산한 지문이 저장 당시 지문과 달라요. 앱 밖 편집·손상 또는 "
+            "자료 교체 가능성이 있으므로 원본 CSV를 다시 확인하고 저장하세요."
+        )
     elif all_asset_series_identical or not risky_series_vary:
         status = "suspicious"
         reasons = []
@@ -1586,6 +1639,10 @@ def _assess_evidence_integrity(
         "asset_source_issues": asset_source_issues,
         "asset_sources": normalized_asset_sources,
         "dataset_sha256": dataset_sha256,
+        "fingerprint_status": fingerprint_status,
+        "stored_dataset_sha256": (
+            normalized_stored_fingerprint or None
+        ),
         "unique_return_counts": unique_return_counts,
         "all_asset_series_identical": all_asset_series_identical,
         "message": message,
@@ -1838,6 +1895,8 @@ def analyze_total_return_history(
     evidence_kind: str = "unverified",
     source_url: str = "",
     asset_sources: dict[str, Any] | None = None,
+    stored_dataset_sha256: str | None = None,
+    require_stored_fingerprint: bool = False,
     evaluation_basis: str = "provided_target",
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
@@ -1943,6 +2002,8 @@ def analyze_total_return_history(
         evidence_kind=evidence_kind,
         source_url=source_url,
         asset_sources=asset_sources,
+        stored_dataset_sha256=stored_dataset_sha256,
+        require_stored_fingerprint=require_stored_fingerprint,
     )
 
     balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
@@ -2111,6 +2172,7 @@ def analyze_total_return_history(
         "source_url": str(source_url or "").strip() or None,
         "asset_sources": evidence_integrity["asset_sources"],
         "dataset_sha256": evidence_integrity["dataset_sha256"],
+        "stored_dataset_sha256": evidence_integrity["stored_dataset_sha256"],
         "evidence_kind": str(evidence_kind or "unverified").strip().lower(),
         "evaluation_basis": evaluation_basis,
         "evaluated_weights": {
@@ -2161,9 +2223,9 @@ def analyze_total_return_history(
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             f"큰 비중 근거에는 최신 완료월보다 최대 {maximum_data_lag_months}개월 늦은 자료까지만 "
             "사용하며 이 최신성 문턱은 수익 보장 기준이 아닌 갱신 누락 방지 규칙이에요. "
-            "자산군별 공개 HTTPS 출처와 데이터 지문은 재현·추적을 위한 기록일 뿐 원문을 "
-            "자동 대조하거나 진위를 인증하지 않으며, 과거 성과는 미래 수익이나 최대손실을 "
-            "보장하지 않아요."
+            "자산군별 공개 HTTPS 출처와 저장·조회 때 대조하는 데이터 지문은 재현·손상 검출을 "
+            "위한 기록일 뿐 원문을 자동 대조하거나 진위를 인증하지 않으며, 과거 성과는 미래 "
+            "수익이나 최대손실을 보장하지 않아요."
         ),
     }
 

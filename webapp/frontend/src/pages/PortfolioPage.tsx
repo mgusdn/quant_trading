@@ -57,6 +57,8 @@ const EVIDENCE_INTEGRITY_LABEL = {
   hypothetical: "합성자료 · 연습 전용",
   suspicious: "자료 형태 재확인",
   traceable_observed: "기존 출처 기록 보완 필요",
+  unsealed_observed: "저장 지문 재확인 필요",
+  fingerprint_mismatch: "데이터 지문 불일치",
   documented_observed: "자산군별 출처 기록",
 }
 
@@ -873,9 +875,18 @@ export function PortfolioPage() {
                 )}
                 {plan.historical_evidence.dataset_sha256 && (
                   <code title={plan.historical_evidence.dataset_sha256}>
-                    데이터 SHA-256 · {plan.historical_evidence.dataset_sha256}
+                    현재 데이터 SHA-256 · {plan.historical_evidence.dataset_sha256}
                   </code>
                 )}
+                {plan.historical_evidence.evidence_integrity.fingerprint_status === "match" && (
+                  <small>저장 당시 지문과 현재 데이터가 일치합니다.</small>
+                )}
+                {plan.historical_evidence.evidence_integrity.fingerprint_status === "mismatch"
+                  && plan.historical_evidence.stored_dataset_sha256 && (
+                    <code title={plan.historical_evidence.stored_dataset_sha256}>
+                      저장 당시 SHA-256 · {plan.historical_evidence.stored_dataset_sha256}
+                    </code>
+                  )}
                 <small>출처 기록과 지문은 재현을 돕지만 원문 내용의 진위·정확성을 자동 인증하지 않습니다.</small>
               </div>
             )}
@@ -883,6 +894,7 @@ export function PortfolioPage() {
               ? "within_observed_history"
               : plan.historical_evidence.evidence_integrity.status === "hypothetical"
                 || plan.historical_evidence.evidence_integrity.status === "suspicious"
+                || plan.historical_evidence.evidence_integrity.status === "fingerprint_mismatch"
                 ? "over_observed_limits" : "insufficient_evidence"}`}>
               <strong>{EVIDENCE_INTEGRITY_LABEL[plan.historical_evidence.evidence_integrity.status]}</strong>
               <span>{plan.historical_evidence.evidence_integrity.message}</span>

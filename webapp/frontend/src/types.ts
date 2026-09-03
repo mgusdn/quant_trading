@@ -627,6 +627,7 @@ export interface PortfolioHistoricalEvidence {
     source_url: string
   }>>
   dataset_sha256: string | null
+  stored_dataset_sha256: string | null
   evidence_kind: "unverified" | "observed" | "hypothetical"
   evaluation_basis: "unavailable" | "provided_target" | "strategic" | "final_target"
   evaluated_weights: Record<AssetClass, number> | null
@@ -643,11 +644,12 @@ export interface PortfolioHistoricalEvidence {
   minimum_months: number
   quality_issues: string[]
   evidence_integrity: {
-    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "documented_observed"
+    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "documented_observed"
     meets_large_allocation_standard: boolean
     source_url_valid: boolean
     asset_sources_complete: boolean
     asset_source_issues: string[]
+    fingerprint_status: "missing" | "not_required" | "match" | "mismatch"
     unique_return_counts: Record<AssetClass, number>
     all_asset_series_identical: boolean
     message: string
