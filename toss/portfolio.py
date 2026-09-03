@@ -314,6 +314,11 @@ def _previous_month(day: date) -> tuple[int, int]:
     return (day.year - 1, 12) if day.month == 1 else (day.year, day.month - 1)
 
 
+def _trend_position(close: float, average: float) -> str:
+    """실시간 판정과 과거 재생이 같은 위·아래·동일 규칙을 쓰게 한다."""
+    return "above" if close > average else "below" if close < average else "equal"
+
+
 def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = None) -> dict[str, Any]:
     """완료된 월말 종가와 10개월 SMA 두 번으로 VT 국면을 판정한다.
 
@@ -331,6 +336,8 @@ def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = No
             close = float(candle["closePrice"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("VT 캔들의 closePrice 를 숫자로 읽을 수 없어요.") from exc
+        if not math.isfinite(close) or close <= 0:
+            raise ValueError("VT 종가는 0보다 큰 유한한 값이어야 해요.")
         prior = month_ends.get(key)
         if prior is None or timestamp > prior[0]:
             month_ends[key] = (timestamp, close)
@@ -357,7 +364,7 @@ def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = No
         window = ordered[absolute - 9:absolute + 1]
         sma = sum(row[2] for row in window) / 10
         key, timestamp, close = ordered[absolute]
-        state = "above" if close > sma else "below" if close < sma else "equal"
+        state = _trend_position(close, sma)
         states.append(state)
         evidence.append({
             "month": f"{key[0]}-{key[1]:02d}",
@@ -405,7 +412,7 @@ def _historical_regime(month_ends: list[tuple[tuple[int, int], datetime, float]]
         window = month_ends[index - 9:index + 1]
         sma = sum(row[2] for row in window) / 10
         close = month_ends[index][2]
-        states.append("above" if close > sma else "below" if close < sma else "equal")
+        states.append(_trend_position(close, sma))
     if states == ["above", "above"]:
         return "risk_on"
     if states == ["below", "below"]:
@@ -448,8 +455,8 @@ def evaluate_market_overlay(
             close = float(candle["closePrice"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("VT 캔들의 closePrice 를 숫자로 읽을 수 없어요.") from exc
-        if close <= 0:
-            raise ValueError("VT 종가는 0보다 커야 해요.")
+        if not math.isfinite(close) or close <= 0:
+            raise ValueError("VT 종가는 0보다 큰 유한한 값이어야 해요.")
         previous = by_month.get(key)
         if previous is None or timestamp > previous[0]:
             by_month[key] = (timestamp, close)
@@ -2479,7 +2486,7 @@ def _evaluate_total_return_market_overlay(
         states = []
         for completed_index in (index - 2, index - 1):
             average = sum(equity_index[completed_index - 9:completed_index + 1]) / 10
-            states.append("above" if equity_index[completed_index] > average else "below")
+            states.append(_trend_position(equity_index[completed_index], average))
         regimes.append(
             "risk_on" if states == ["above", "above"] else
             "risk_off" if states == ["below", "below"] else

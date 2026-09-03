@@ -442,7 +442,20 @@ def test_portfolio_market_regime_uses_completed_months_and_ignores_current_month
     neutral = portfolio.analyze_market_regime(mixed, as_of=date(2026, 9, 4))
     assert neutral["regime"] == "neutral"
     assert [row["month"] for row in neutral["evidence"]] == ["2026-07", "2026-08"]
-    print("✅ portfolio.analyze_market_regime: 완료 월만 사용 + 두 달 확인 + 오래된 데이터 차단 OK")
+
+    flat = [{**row, "closePrice": 100} for row in candles[:-1]]
+    equal = portfolio.analyze_market_regime(flat, as_of=date(2026, 9, 4))
+    assert equal["regime"] == "neutral"
+    assert [row["position"] for row in equal["evidence"]] == ["equal", "equal"]
+
+    invalid = [dict(row) for row in flat]
+    invalid[-1]["closePrice"] = float("nan")
+    try:
+        portfolio.analyze_market_regime(invalid, as_of=date(2026, 9, 4))
+        raise AssertionError("유한하지 않은 VT 종가는 거부해야 해요")
+    except ValueError as error:
+        assert "유한한 값" in str(error)
+    print("✅ portfolio.analyze_market_regime: 완료 월·동일선 중립·유한값 검증 + 오래된 데이터 차단 OK")
 
 
 def test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning():
@@ -976,6 +989,16 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert signal_result["evidence_integrity"]["market_signal_complete"] is True
     assert signal_result["market_overlay_history"]["signal_basis"] == "vt_month_end_price"
     assert signal_result["path_uncertainty"]["signal_basis"] == "vt_month_end_price"
+    flat_signal_source = json.loads(json.dumps(signal_source))
+    for row in flat_signal_source["rows"]:
+        row["close"] = 100
+    flat_signal_overlay = analyze(
+        rows, market_signal_source=flat_signal_source,
+    )["market_overlay_history"]
+    assert flat_signal_overlay["regime_months"] == {
+        "risk_on": 0, "neutral": 109, "risk_off": 0,
+    }
+    assert flat_signal_overlay["dynamic_overlay"] == flat_signal_overlay["strategic"]
     changed_latest_signal = json.loads(json.dumps(signal_source))
     changed_latest_signal["rows"][-1]["close"] *= 2
     changed_latest_result = analyze(rows, market_signal_source=changed_latest_signal)
