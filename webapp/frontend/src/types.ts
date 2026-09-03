@@ -314,6 +314,7 @@ export interface PortfolioReviewRecord {
   protected_funds_untouched: boolean
   allocation_based_decisions: boolean
   rules_followed: boolean
+  policy_fingerprint?: string
 }
 
 export interface PortfolioReviewChecks {
@@ -425,6 +426,8 @@ export interface PortfolioOperatingRule {
 }
 
 export interface PortfolioOperatingPolicy {
+  policy_version: number
+  policy_fingerprint: string
   title: string
   investable_asset_boundary: string
   guarantee_boundary: string
@@ -444,6 +447,9 @@ export interface PortfolioAdherence {
   current_streak: number
   quarterly_streak: number
   latest_reviewed_at: string | null
+  stored_reviews: number
+  excluded_policy_reviews: number
+  policy_fingerprint: string | null
   message: string
 }
 

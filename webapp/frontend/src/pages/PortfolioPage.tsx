@@ -559,7 +559,9 @@ export function PortfolioPage() {
           <div className="card rulebook-card">
             <div className="card-title">
               <span>내 포트폴리오 운용 규칙</span>
-              <span className="hint">수익률이 아니라 반복 가능한 행동 기준</span>
+              <span className="hint" title={plan.operating_policy.policy_fingerprint}>
+                정책 v{plan.operating_policy.policy_version} · {plan.operating_policy.policy_fingerprint.slice(-8)}
+              </span>
             </div>
             <div className="rulebook-boundary">
               <strong>투자 가능한 큰 비중의 경계</strong>
@@ -847,9 +849,12 @@ export function PortfolioPage() {
               }}>현재 상태 다시 계산</button>
             </div>
             <div className="adherence-box">
-              <strong>규칙 이행 기록 {plan.adherence.completed_reviews}회</strong>
+              <strong>현재 정책 이행 기록 {plan.adherence.completed_reviews}회</strong>
               <span>연속 분기 {plan.adherence.quarterly_streak}회</span>
               <p>{plan.adherence.message}</p>
+              {plan.adherence.excluded_policy_reviews > 0 && (
+                <small>이전 정책 기록 {plan.adherence.excluded_policy_reviews}회는 감사 이력으로만 보관</small>
+              )}
             </div>
             {plan.review.is_due && (
               <div className="review-checklist">

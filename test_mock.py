@@ -485,11 +485,24 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert blocked["status"] == "blocked" and sum(blocked["allocations_krw"].values()) == 0
     assert blocked["reason"] == "손실 기준 확인 필요"
 
-    policy = portfolio.build_operating_policy(_portfolio_profile(), "moderate")
+    profile = _portfolio_profile()
+    policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
+    policy = portfolio.build_operating_policy(profile, "moderate")
+    assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
+    assert policy["policy_fingerprint"] == policy_fingerprint
     assert "보장하지 않" in policy["guarantee_boundary"]
     assert "총자산 전부가 아니라" in policy["investable_asset_boundary"]
     assert len(policy["rules"]) == 6
     assert "2,000,000원" in policy["loss_contract"]["declared_tolerance"]
+    unchanged_metadata = {
+        **profile, "updated_at": "2026-09-04T00:00:00+09:00",
+        "review_history": [{"reviewed_at": "2026-07-01", "rules_followed": True}],
+    }
+    assert portfolio.operating_policy_fingerprint(unchanged_metadata, "moderate") == policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "max_loss_budget_krw": 2_500_000}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
 
     adherence = portfolio.summarize_adherence([
         {"reviewed_at": "2026-01-01", "rules_followed": True},
@@ -499,8 +512,27 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert adherence == {
         "completed_reviews": 3, "followed_reviews": 2, "current_streak": 1,
         "quarterly_streak": 1, "latest_reviewed_at": "2026-07-01",
+        "stored_reviews": 3, "excluded_policy_reviews": 0,
+        "policy_fingerprint": None,
         "message": "최근 1개 연속 분기에서 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
     }
+    scoped = portfolio.summarize_adherence([
+        {"reviewed_at": "2026-01-01", "rules_followed": True},
+        {"reviewed_at": "2026-04-01", "rules_followed": True,
+         "policy_fingerprint": policy_fingerprint},
+        {"reviewed_at": "2026-07-01", "rules_followed": True,
+         "policy_fingerprint": policy_fingerprint},
+    ], policy_fingerprint)
+    assert scoped["completed_reviews"] == 2 and scoped["quarterly_streak"] == 2
+    assert scoped["stored_reviews"] == 3 and scoped["excluded_policy_reviews"] == 1
+    scoped_history = [
+        {"reviewed_at": "2026-01-01", "rules_followed": True,
+         "policy_fingerprint": policy_fingerprint},
+    ]
+    reset = portfolio.summarize_adherence(scoped_history, "v1-different")
+    assert len(scoped_history) == 1
+    assert reset["completed_reviews"] == 0 and reset["latest_reviewed_at"] is None
+    assert reset["excluded_policy_reviews"] == 1 and "인정하지 않" in reset["message"]
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
 
 

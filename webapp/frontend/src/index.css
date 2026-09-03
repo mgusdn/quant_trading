@@ -694,6 +694,12 @@
   grid-column: 1 / -1;
 }
 
+.adherence-box small {
+  color: var(--text-faint);
+  font-size: 11px;
+  grid-column: 1 / -1;
+}
+
 .review-checklist {
   background: var(--surface-2);
   border: 1px solid var(--border-soft);

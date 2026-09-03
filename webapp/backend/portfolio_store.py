@@ -34,6 +34,7 @@ def mark_reviewed(
     reviewed_at: str,
     path: Path | str = DEFAULT_PATH,
     adherence: dict[str, bool] | None = None,
+    policy_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     profile = load(path)
     if profile is None:
@@ -48,6 +49,11 @@ def mark_reviewed(
         **checks,
         "rules_followed": all(checks.values()),
     }
+    if policy_fingerprint is not None:
+        normalized_fingerprint = str(policy_fingerprint).strip()
+        if not normalized_fingerprint:
+            raise ValueError("운용정책 식별자가 비어 있어요.")
+        record["policy_fingerprint"] = normalized_fingerprint
     history = [
         row for row in profile.get("review_history", [])
         if str(row.get("reviewed_at")) != reviewed_at

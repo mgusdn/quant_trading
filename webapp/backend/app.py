@@ -922,7 +922,13 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         allocation = portfolio.target_allocation(
             assessment["confirmed_risk_level"], market_regime["regime"],
         )
-        review = portfolio.next_quarterly_review(saved.get("last_reviewed_at"))
+        policy_fingerprint = portfolio.operating_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        adherence = portfolio.summarize_adherence(
+            saved.get("review_history"), policy_fingerprint,
+        )
+        review = portfolio.next_quarterly_review(adherence["latest_reviewed_at"])
         stress_test = portfolio.build_stress_test(
             saved.get("investable_assets_krw", 0), allocation["final"],
             max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
@@ -932,7 +938,6 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         historical_evidence = _portfolio_evidence_analysis(
             saved, allocation["strategic"], assessment["confirmed_risk_level"],
         )
-        adherence = portfolio.summarize_adherence(saved.get("review_history"))
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,
         )
@@ -1059,11 +1064,22 @@ def api_portfolio_review_completed(req: PortfolioReviewRequest | None = None) ->
     try:
         reviewed_at = datetime.now(timezone.utc).astimezone().date().isoformat()
         checks = _model_dict(req) if req is not None else None
-        saved = portfolio_store.mark_reviewed(reviewed_at, adherence=checks)
+        current = portfolio_store.load()
+        if current is None:
+            raise ValueError("먼저 투자 프로필을 저장하세요.")
+        assessment = portfolio.assess_profile(current)
+        policy_fingerprint = portfolio.operating_policy_fingerprint(
+            current, assessment["confirmed_risk_level"],
+        )
+        saved = portfolio_store.mark_reviewed(
+            reviewed_at, adherence=checks, policy_fingerprint=policy_fingerprint,
+        )
         return {
             "profile": saved,
             "review": portfolio.next_quarterly_review(reviewed_at),
-            "adherence": portfolio.summarize_adherence(saved.get("review_history")),
+            "adherence": portfolio.summarize_adherence(
+                saved.get("review_history"), policy_fingerprint,
+            ),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e

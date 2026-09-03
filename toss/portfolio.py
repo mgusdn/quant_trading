@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from calendar import monthrange
 from datetime import date, datetime
@@ -14,6 +16,7 @@ from typing import Any
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
+OPERATING_POLICY_VERSION = 1
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -498,8 +501,75 @@ def build_contribution_plan(
     }
 
 
-def summarize_adherence(review_history: list[dict[str, Any]] | None) -> dict[str, Any]:
-    history = sorted(review_history or [], key=lambda row: str(row.get("reviewed_at", "")))
+def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> str:
+    """현재 운용 규칙과 중요한 개인 조건을 재현 가능한 요약 식별자로 묶는다.
+
+    점검 기록이 서로 다른 계획 사이에서 재사용되는 것을 막기 위한 식별자일 뿐,
+    데이터 위변조를 막는 전자서명이나 안전성 인증은 아니다.
+    """
+    if risk_level not in RISK_LEVELS:
+        raise ValueError("선택한 위험등급이 올바르지 않아요.")
+    overrides = profile.get("classification_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("자산군 분류 수정값이 올바르지 않아요.")
+    canonical = {
+        "version": OPERATING_POLICY_VERSION,
+        "risk_level": risk_level,
+        "fixed_rules": {
+            "base_allocation": BASE_ALLOCATIONS[risk_level],
+            "market_tilts": REGIME_TILTS,
+            "rebalance_threshold_pct": 5.0,
+            "review_cadence": "quarterly",
+            "single_security_warning_pct": 10.0,
+        },
+        "personal_rules": {
+            "primary_goal": str(profile.get("primary_goal") or "").strip(),
+            "horizon_years": int(profile.get("horizon_years") or 0),
+            "near_term_funds_separated": bool(profile.get("near_term_funds_separated")),
+            "emergency_fund_months": round(
+                float(profile.get("emergency_fund_months") or 0), 4,
+            ),
+            "income_stability": str(profile.get("income_stability") or ""),
+            "debt_status": str(profile.get("debt_status") or ""),
+            "max_loss_tolerance": str(profile.get("max_loss_tolerance") or ""),
+            "loss_reaction": str(profile.get("loss_reaction") or ""),
+            "monthly_contribution_krw": int(round(
+                float(profile.get("monthly_contribution_krw") or 0),
+            )),
+            "monthly_contribution_day": int(profile.get("monthly_contribution_day") or 25),
+            "investable_assets_krw": int(round(
+                float(profile.get("investable_assets_krw") or 0),
+            )),
+            "max_loss_budget_krw": int(round(
+                float(profile.get("max_loss_budget_krw") or 0),
+            )),
+            "classification_overrides": {
+                str(symbol).upper(): str(asset)
+                for symbol, asset in sorted(overrides.items(), key=lambda row: str(row[0]).upper())
+            },
+        },
+    }
+    encoded = json.dumps(
+        canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return f"v{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
+def summarize_adherence(
+    review_history: list[dict[str, Any]] | None,
+    current_policy_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    stored_history = sorted(
+        review_history or [], key=lambda row: str(row.get("reviewed_at", "")),
+    )
+    history = (
+        [
+            row for row in stored_history
+            if str(row.get("policy_fingerprint") or "") == current_policy_fingerprint
+        ]
+        if current_policy_fingerprint else stored_history
+    )
+    excluded_policy_reviews = len(stored_history) - len(history)
     followed = sum(1 for row in history if bool(row.get("rules_followed")))
     streak = 0
     for row in reversed(history):
@@ -526,7 +596,12 @@ def summarize_adherence(review_history: list[dict[str, Any]] | None) -> dict[str
             break
         quarterly_streak += 1
         previous_quarter = quarter_index
-    if not history:
+    if not history and excluded_policy_reviews:
+        message = (
+            f"이전 운용정책 점검 {excluded_policy_reviews}회는 보관만 하고 현재 정책 기록으로 "
+            "인정하지 않아요. 이번 분기부터 새 기록을 쌓으세요."
+        )
+    elif not history:
         message = "아직 첫 분기 점검 전이에요. 수익률이 아니라 규칙을 지킨 기록을 쌓아가세요."
     elif quarterly_streak:
         message = (
@@ -540,6 +615,9 @@ def summarize_adherence(review_history: list[dict[str, Any]] | None) -> dict[str
         "current_streak": streak,
         "quarterly_streak": quarterly_streak,
         "latest_reviewed_at": str(history[-1].get("reviewed_at")) if history else None,
+        "stored_reviews": len(stored_history),
+        "excluded_policy_reviews": excluded_policy_reviews,
+        "policy_fingerprint": current_policy_fingerprint,
         "message": message,
     }
 
@@ -588,16 +666,24 @@ def build_large_allocation_readiness(
     current_streak = int(adherence.get("quarterly_streak", adherence.get("current_streak")) or 0)
     review_fresh = not bool(review_schedule and review_schedule.get("is_due"))
     behavior_ready = current_streak >= required_review_streak and review_fresh
-    behavior_detail = (
-        f"최근 {current_streak}회 연속 분기 점검에서 운용 규칙을 지켰어요."
-        if behavior_ready else
-        (
-            f"예정된 분기 점검일이 지났어요. 최신 점검을 먼저 기록하세요."
-            if not review_fresh else
-            f"서로 다른 연속 분기에서 규칙을 {required_review_streak}회 지켜야 해요. "
-            f"현재 연속 {current_streak}회예요."
-        )
+    excluded_policy_reviews = int(adherence.get("excluded_policy_reviews") or 0)
+    policy_reset_note = (
+        f" 이전 정책 점검 {excluded_policy_reviews}회는 연속 기록에서 제외했어요."
+        if excluded_policy_reviews else ""
     )
+    if behavior_ready:
+        behavior_detail = f"최근 {current_streak}회 연속 분기 점검에서 운용 규칙을 지켰어요."
+    elif not review_fresh:
+        behavior_detail = (
+            "예정된 분기 점검일이 지났어요. 최신 점검을 먼저 기록하세요."
+            + policy_reset_note
+        )
+    else:
+        behavior_detail = (
+            f"서로 다른 연속 분기에서 현재 운용정책의 규칙을 {required_review_streak}회 지켜야 해요. "
+            f"현재 연속 {current_streak}회예요."
+            + policy_reset_note
+        )
 
     criteria = [
         {
@@ -680,6 +766,8 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     if loss_budget > 0:
         loss_label = f"{loss_label} · 원화 손실예산 {loss_budget:,}원"
     return {
+        "policy_version": OPERATING_POLICY_VERSION,
+        "policy_fingerprint": operating_policy_fingerprint(profile, risk_level),
         "title": "내가 믿을 것은 수익률이 아니라 이 운용 규칙이에요",
         "investable_asset_boundary": (
             "큰 비중을 투자한다는 뜻은 총자산 전부가 아니라, 비상금과 3년 안에 쓸 돈을 뺀 "
