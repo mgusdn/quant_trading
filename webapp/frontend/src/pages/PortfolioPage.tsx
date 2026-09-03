@@ -61,6 +61,8 @@ const EVIDENCE_INTEGRITY_LABEL = {
   fingerprint_mismatch: "데이터 지문 불일치",
   source_snapshot_missing: "원본 스냅샷 필요",
   source_snapshot_mismatch: "원본 값 불일치",
+  provenance_manifest_missing: "출처 묶음 지문 필요",
+  provenance_manifest_mismatch: "출처 묶음 지문 불일치",
   documented_observed: "자산군별 출처 기록",
   source_matched_observed: "원본 스냅샷 대조 완료",
 }
@@ -614,6 +616,26 @@ export function PortfolioPage() {
     }
   }
 
+  const exportEvidence = async () => {
+    setWorking(true)
+    setError(null)
+    try {
+      const blob = await api.exportPortfolioEvidence()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = "portfolio_evidence_bundle.json"
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
   if (loading) return <div className="empty">포트폴리오 프로필을 불러오는 중...</div>
 
   const allReviewChecksPassed = Object.values(reviewChecks).every(Boolean)
@@ -959,6 +981,14 @@ export function PortfolioPage() {
                       저장 당시 SHA-256 · {plan.historical_evidence.stored_dataset_sha256}
                     </code>
                   )}
+                {plan.historical_evidence.provenance_manifest && (
+                  <code title={plan.historical_evidence.provenance_manifest.manifest_sha256}>
+                    출처 묶음 SHA-256 · {plan.historical_evidence.provenance_manifest.manifest_sha256}
+                  </code>
+                )}
+                {plan.historical_evidence.evidence_integrity.provenance_manifest_status === "match" && (
+                  <small>출처 이름·URL·네 원본 스냅샷·결합 CSV가 저장 당시 묶음 지문과 일치합니다.</small>
+                )}
                 <small>출처 기록과 지문은 재현을 돕지만 원문 내용의 진위·정확성을 자동 인증하지 않습니다.</small>
               </div>
             )}
@@ -967,6 +997,7 @@ export function PortfolioPage() {
               : plan.historical_evidence.evidence_integrity.status === "hypothetical"
                 || plan.historical_evidence.evidence_integrity.status === "suspicious"
                 || plan.historical_evidence.evidence_integrity.status === "fingerprint_mismatch"
+                || plan.historical_evidence.evidence_integrity.status === "provenance_manifest_mismatch"
                 ? "over_observed_limits" : "insufficient_evidence"}`}>
               <strong>{EVIDENCE_INTEGRITY_LABEL[plan.historical_evidence.evidence_integrity.status]}</strong>
               <span>{plan.historical_evidence.evidence_integrity.message}</span>
@@ -1322,13 +1353,16 @@ export function PortfolioPage() {
               CSV 형식: month,equity,bond,gold,cash · 월은 YYYY-MM, 수익률은 1.2 또는 -3.4처럼 % 단위
             </div>
             <div className="surface-note warning-note" style={{ marginTop: 8 }}>
-              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군의 공개 HTTPS 출처와 원본 스냅샷, 결합 CSV 전수 일치, 저장 지문, 최소 변동 형태가 모두 필요합니다.</span>
+              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군의 공개 HTTPS 출처와 원본 스냅샷, 결합 CSV 전수 일치, 전체 출처 묶음 지문, 최소 변동 형태가 모두 필요합니다.</span>
             </div>
             <div className="btn-row" style={{ marginTop: 12 }}>
               <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed || !evidenceAssetSourcesComplete}
                 onClick={saveEvidence}>CSV 검증하고 저장</button>
               {plan.historical_evidence.status !== "missing" && (
-                <button className="btn btn-secondary" disabled={working} onClick={clearEvidence}>검증 데이터 지우기</button>
+                <>
+                  <button className="btn btn-secondary" disabled={working} onClick={exportEvidence}>검증 묶음 내보내기</button>
+                  <button className="btn btn-secondary" disabled={working} onClick={clearEvidence}>검증 데이터 지우기</button>
+                </>
               )}
             </div>
             <div className="hint" style={{ marginTop: 10 }}>{plan.historical_evidence.methodology_note}</div>

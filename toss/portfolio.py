@@ -35,6 +35,7 @@ PATH_RESAMPLE_COUNT = 300
 PATH_RESAMPLE_BLOCK_MONTHS = 12
 PATH_RESAMPLE_SEED = 20260904
 PATH_RESAMPLE_MDD_PERCENTILE = 90
+EVIDENCE_PROVENANCE_SCHEMA_VERSION = 1
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -886,6 +887,7 @@ def build_large_allocation_readiness(
     integrity_ready = integrity_status == "source_matched_observed"
     integrity_blocked = integrity_status in {
         "hypothetical", "suspicious", "fingerprint_mismatch", "source_snapshot_mismatch",
+        "provenance_manifest_mismatch",
     }
     integrity_detail = str(
         evidence_integrity.get("message")
@@ -1428,6 +1430,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "asset_sources": {},
         "dataset_sha256": None,
         "stored_dataset_sha256": None,
+        "provenance_manifest": None,
         "evidence_kind": "unverified",
         "evaluation_basis": "unavailable",
         "evaluated_weights": None,
@@ -1460,6 +1463,10 @@ def missing_total_return_evidence() -> dict[str, Any]:
             ],
             "fingerprint_status": "missing",
             "stored_dataset_sha256": None,
+            "provenance_manifest_status": "missing",
+            "provenance_manifest_sha256": None,
+            "stored_provenance_manifest_sha256": None,
+            "provenance_schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
             "unique_return_counts": {asset: 0 for asset in ASSET_CLASSES},
             "all_asset_series_identical": False,
             "message": "실제 관측 자료 여부와 추적 가능한 웹 출처를 아직 확인하지 않았어요.",
@@ -1813,22 +1820,125 @@ def total_return_dataset_sha256(rows: list[dict[str, Any]]) -> str:
     return _dataset_sha256(parsed_rows)
 
 
+def _build_total_return_provenance_manifest(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    *,
+    source_name: str,
+    source_url: str,
+    evidence_kind: str,
+    return_currency: str,
+    includes_distributions: bool,
+    asset_sources: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """결합 수익률뿐 아니라 출처 메타데이터와 원본 스냅샷까지 한 지문으로 묶는다."""
+    raw_sources = asset_sources if isinstance(asset_sources, dict) else {}
+    asset_manifest: dict[str, dict[str, Any]] = {}
+    for asset in ASSET_CLASSES:
+        raw_source = raw_sources.get(asset)
+        source = raw_source if isinstance(raw_source, dict) else {}
+        raw_snapshot = source.get("rows")
+        snapshot_rows: list[tuple[tuple[int, int], float]] = []
+        if isinstance(raw_snapshot, list):
+            for row in raw_snapshot:
+                try:
+                    month_key = _parse_month(row.get("month") if isinstance(row, dict) else None)
+                    value = float(row["total_return"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ValueError(
+                        f"{ASSET_LABELS[asset]} 원본 스냅샷으로 출처 묶음 지문을 만들 수 없어요."
+                    ) from error
+                if not math.isfinite(value) or value <= -100.0:
+                    raise ValueError(
+                        f"{ASSET_LABELS[asset]} 원본 스냅샷 총수익률이 올바르지 않아요."
+                    )
+                snapshot_rows.append((month_key, value))
+            snapshot_rows.sort(key=lambda item: item[0])
+        asset_manifest[asset] = {
+            "series_name": str(source.get("series_name") or "").strip(),
+            "source_url": str(source.get("source_url") or "").strip(),
+            "snapshot_sha256": (
+                _source_snapshot_sha256(snapshot_rows) if snapshot_rows else None
+            ),
+        }
+
+    canonical = {
+        "schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+        "source_name": str(source_name or "").strip(),
+        "source_url": str(source_url or "").strip(),
+        "evidence_kind": str(evidence_kind or "unverified").strip().lower(),
+        "return_currency": str(return_currency or "").strip().upper(),
+        "includes_distributions": includes_distributions is True,
+        "dataset_sha256": _dataset_sha256(parsed_rows),
+        "asset_sources": asset_manifest,
+    }
+    encoded = json.dumps(
+        canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return {
+        "schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+        "dataset_sha256": canonical["dataset_sha256"],
+        "asset_snapshot_sha256": {
+            asset: asset_manifest[asset]["snapshot_sha256"] for asset in ASSET_CLASSES
+        },
+        "manifest_sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
+def build_total_return_provenance_manifest(evidence: dict[str, Any]) -> dict[str, Any]:
+    """저장·내보내기용 총수익 증거 묶음 지문을 분석기와 같은 정규화 규칙으로 만든다."""
+    rows = evidence.get("rows")
+    if not isinstance(rows, list):
+        raise ValueError("총수익 증거 rows가 필요해요.")
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
+    for row in rows:
+        month_key = _parse_month(row.get("month") if isinstance(row, dict) else None)
+        returns: dict[str, float] = {}
+        for asset in ASSET_CLASSES:
+            try:
+                value = float(row[asset])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f"{month_key[0]:04d}-{month_key[1]:02d}의 {ASSET_LABELS[asset]} 총수익률이 필요해요."
+                ) from error
+            if not math.isfinite(value) or value <= -100.0:
+                raise ValueError(
+                    f"{month_key[0]:04d}-{month_key[1]:02d}의 {ASSET_LABELS[asset]} 총수익률이 올바르지 않아요."
+                )
+            returns[asset] = value
+        parsed_rows.append((month_key, returns))
+    parsed_rows.sort(key=lambda item: item[0])
+    return _build_total_return_provenance_manifest(
+        parsed_rows,
+        source_name=str(evidence.get("source_name") or ""),
+        source_url=str(evidence.get("source_url") or ""),
+        evidence_kind=str(evidence.get("evidence_kind") or "unverified"),
+        return_currency=str(evidence.get("return_currency") or ""),
+        includes_distributions=evidence.get("includes_distributions") is True,
+        asset_sources=evidence.get("asset_sources"),
+    )
+
+
 def _assess_evidence_integrity(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     *,
+    source_name: str,
     evidence_kind: str,
     source_url: str,
+    return_currency: str,
+    includes_distributions: bool,
     asset_sources: dict[str, Any] | None,
     stored_dataset_sha256: str | None,
+    stored_provenance_manifest: dict[str, Any] | None,
     require_stored_fingerprint: bool,
     require_source_snapshots: bool,
+    require_provenance_manifest: bool,
 ) -> dict[str, Any]:
     """수익률 자료가 큰 비중 판단에 쓸 최소한의 출처·형태 조건을 갖췄는지 본다.
 
     이 검사는 원자료의 진위를 인증하지 않는다. 사용자가 실제 관측 자료라고 명시했고,
     자산군별 출처를 다시 찾을 수 있으며, 명백히 상수이거나 모든 자산군이 복제된 입력이
-    아닌지만 확인한다. 데이터 지문은 동일한 입력인지 재현할 수 있게 하지만 전자서명이나
-    원자료 인증은 아니다.
+    아닌지만 확인한다. 결합 데이터와 전체 출처 묶음 지문은 동일한 입력인지 재현할 수 있게
+    하지만 전자서명이나 원자료 인증은 아니다.
     """
     normalized_kind = str(evidence_kind or "unverified").strip().lower()
     if normalized_kind not in {"unverified", "observed", "hypothetical"}:
@@ -1856,6 +1966,39 @@ def _assess_evidence_integrity(
         fingerprint_status = "mismatch"
     else:
         fingerprint_status = "match"
+    provenance_manifest = _build_total_return_provenance_manifest(
+        parsed_rows,
+        source_name=source_name,
+        source_url=source_url,
+        evidence_kind=normalized_kind,
+        return_currency=return_currency,
+        includes_distributions=includes_distributions,
+        asset_sources=asset_sources,
+    )
+    raw_stored_manifest = (
+        stored_provenance_manifest if isinstance(stored_provenance_manifest, dict) else {}
+    )
+    stored_manifest_sha256 = str(raw_stored_manifest.get("manifest_sha256") or "").lower()
+    stored_manifest_schema = raw_stored_manifest.get("schema_version")
+    stored_manifest_hash_valid = (
+        len(stored_manifest_sha256) == 64
+        and all(character in "0123456789abcdef" for character in stored_manifest_sha256)
+    )
+    if not raw_stored_manifest:
+        provenance_manifest_status = (
+            "missing" if require_provenance_manifest else "not_required"
+        )
+    elif (
+        stored_manifest_schema != EVIDENCE_PROVENANCE_SCHEMA_VERSION
+        or not stored_manifest_hash_valid
+        or stored_manifest_sha256 != provenance_manifest["manifest_sha256"]
+        or raw_stored_manifest.get("dataset_sha256") != provenance_manifest["dataset_sha256"]
+        or raw_stored_manifest.get("asset_snapshot_sha256")
+        != provenance_manifest["asset_snapshot_sha256"]
+    ):
+        provenance_manifest_status = "mismatch"
+    else:
+        provenance_manifest_status = "match"
     unique_return_counts = {
         asset: len({round(asset_returns[asset], 8) for _, asset_returns in parsed_rows})
         for asset in ASSET_CLASSES
@@ -1909,6 +2052,18 @@ def _assess_evidence_integrity(
             (source_snapshot_issues[0] + " " if source_snapshot_issues else "")
             + "원본 스냅샷과 결합 CSV가 일치하기 전에는 큰 비중 판단에 사용하지 않아요."
         )
+    elif require_provenance_manifest and provenance_manifest_status == "missing":
+        status = "provenance_manifest_missing"
+        message = (
+            "결합 CSV, 네 자산군 원본 스냅샷, 출처 이름·URL을 함께 묶은 저장 당시 지문이 없는 "
+            "기존 자료예요. 같은 자료를 다시 검증·저장하기 전에는 큰 비중 판단에 사용하지 않아요."
+        )
+    elif provenance_manifest_status == "mismatch":
+        status = "provenance_manifest_mismatch"
+        message = (
+            "현재 출처 이름·URL·원본 스냅샷·결합 CSV의 묶음 지문이 저장 당시 값과 달라요. "
+            "출처 메타데이터 변경이나 파일 교체 가능성이 있으므로 검증 묶음을 다시 확인하세요."
+        )
     elif all_asset_series_identical or not risky_series_vary:
         status = "suspicious"
         reasons = []
@@ -1925,7 +2080,8 @@ def _assess_evidence_integrity(
     else:
         status = "source_matched_observed" if source_values_match else "documented_observed"
         message = (
-            "네 자산군 원본 스냅샷의 모든 월·값이 결합 CSV와 일치하고 출처·데이터 지문을 기록했어요. "
+            "네 자산군 원본 스냅샷의 모든 월·값이 결합 CSV와 일치하고 결합 데이터·전체 출처 묶음 "
+            "지문을 기록했어요. "
             "출처 웹사이트에서 직접 내려받았는지와 원자료의 진위·정확성을 인증한 것은 아니에요."
             if source_values_match else
             "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처, 데이터 지문을 기록했어요. "
@@ -1947,6 +2103,11 @@ def _assess_evidence_integrity(
         "stored_dataset_sha256": (
             normalized_stored_fingerprint or None
         ),
+        "provenance_manifest_status": provenance_manifest_status,
+        "provenance_manifest": provenance_manifest,
+        "provenance_manifest_sha256": provenance_manifest["manifest_sha256"],
+        "stored_provenance_manifest_sha256": stored_manifest_sha256 or None,
+        "provenance_schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         "unique_return_counts": unique_return_counts,
         "all_asset_series_identical": all_asset_series_identical,
         "message": message,
@@ -2748,8 +2909,10 @@ def analyze_total_return_history(
     source_url: str = "",
     asset_sources: dict[str, Any] | None = None,
     stored_dataset_sha256: str | None = None,
+    stored_provenance_manifest: dict[str, Any] | None = None,
     require_stored_fingerprint: bool = False,
     require_source_snapshots: bool = False,
+    require_provenance_manifest: bool = False,
     strategic_weights: dict[str, float] | None = None,
     evaluation_basis: str = "provided_target",
     investable_assets_krw: float = 0,
@@ -2859,12 +3022,17 @@ def analyze_total_return_history(
 
     evidence_integrity = _assess_evidence_integrity(
         parsed_rows,
+        source_name=source_name,
         evidence_kind=evidence_kind,
         source_url=source_url,
+        return_currency=currency,
+        includes_distributions=includes_distributions,
         asset_sources=asset_sources,
         stored_dataset_sha256=stored_dataset_sha256,
+        stored_provenance_manifest=stored_provenance_manifest,
         require_stored_fingerprint=require_stored_fingerprint,
         require_source_snapshots=require_source_snapshots,
+        require_provenance_manifest=require_provenance_manifest,
     )
 
     balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
@@ -3061,6 +3229,7 @@ def analyze_total_return_history(
         "asset_sources": evidence_integrity["asset_sources"],
         "dataset_sha256": evidence_integrity["dataset_sha256"],
         "stored_dataset_sha256": evidence_integrity["stored_dataset_sha256"],
+        "provenance_manifest": evidence_integrity["provenance_manifest"],
         "evidence_kind": str(evidence_kind or "unverified").strip().lower(),
         "evaluation_basis": evaluation_basis,
         "evaluated_weights": {

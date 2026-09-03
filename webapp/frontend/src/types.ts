@@ -638,6 +638,12 @@ export interface PortfolioHistoricalEvidence {
   }>>
   dataset_sha256: string | null
   stored_dataset_sha256: string | null
+  provenance_manifest: {
+    schema_version: number
+    dataset_sha256: string
+    asset_snapshot_sha256: Record<AssetClass, string | null>
+    manifest_sha256: string
+  } | null
   evidence_kind: "unverified" | "observed" | "hypothetical"
   evaluation_basis: "unavailable" | "provided_target" | "strategic" | "final_target"
   evaluated_weights: Record<AssetClass, number> | null
@@ -654,7 +660,7 @@ export interface PortfolioHistoricalEvidence {
   minimum_months: number
   quality_issues: string[]
   evidence_integrity: {
-    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "documented_observed" | "source_matched_observed"
+    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "provenance_manifest_missing" | "provenance_manifest_mismatch" | "documented_observed" | "source_matched_observed"
     meets_large_allocation_standard: boolean
     source_url_valid: boolean
     asset_sources_complete: boolean
@@ -663,6 +669,10 @@ export interface PortfolioHistoricalEvidence {
     source_values_match: boolean
     source_snapshot_issues: string[]
     fingerprint_status: "missing" | "not_required" | "match" | "mismatch"
+    provenance_manifest_status: "missing" | "not_required" | "match" | "mismatch"
+    provenance_manifest_sha256: string | null
+    stored_provenance_manifest_sha256: string | null
+    provenance_schema_version: number
     unique_return_counts: Record<AssetClass, number>
     all_asset_series_identical: boolean
     message: string

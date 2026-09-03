@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import Response  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 import account_history_store  # noqa: E402
@@ -804,8 +806,10 @@ def _portfolio_evidence_analysis(
             evidence_kind=raw.get("evidence_kind", "unverified"),
             asset_sources=raw.get("asset_sources", {}),
             stored_dataset_sha256=raw.get("dataset_sha256"),
+            stored_provenance_manifest=raw.get("provenance_manifest"),
             require_stored_fingerprint=True,
             require_source_snapshots=True,
+            require_provenance_manifest=True,
             strategic_weights=portfolio.BASE_ALLOCATIONS[selected_risk_level],
             evaluation_basis="final_target",
             includes_distributions=raw.get("includes_distributions") is True,
@@ -956,9 +960,19 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
                 str(issues[0] if issues else "자산군별 원본 스냅샷을 확인하세요.")
             )
         payload["dataset_sha256"] = analysis["dataset_sha256"]
+        payload["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(payload)
         analysis["stored_dataset_sha256"] = analysis["dataset_sha256"]
+        analysis["provenance_manifest"] = payload["provenance_manifest"]
         analysis["evidence_integrity"]["stored_dataset_sha256"] = analysis["dataset_sha256"]
         analysis["evidence_integrity"]["fingerprint_status"] = "match"
+        analysis["evidence_integrity"]["provenance_manifest_status"] = "match"
+        analysis["evidence_integrity"]["provenance_manifest"] = payload["provenance_manifest"]
+        analysis["evidence_integrity"]["provenance_manifest_sha256"] = (
+            payload["provenance_manifest"]["manifest_sha256"]
+        )
+        analysis["evidence_integrity"]["stored_provenance_manifest_sha256"] = (
+            payload["provenance_manifest"]["manifest_sha256"]
+        )
         analysis["allocation_comparison"] = portfolio.compare_base_allocation_history(
             payload["rows"],
             selected_risk_level=assessment["confirmed_risk_level"],
@@ -974,6 +988,28 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         portfolio_evidence_store.save(payload)
         analysis["saved_at"] = payload["saved_at"]
         return {"evidence": analysis}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.get("/api/portfolio-evidence/export")
+def api_portfolio_evidence_export() -> Response:
+    """저장 당시 값과 출처 지문을 포함한 로컬 재현 묶음을 JSON으로 내보낸다."""
+    try:
+        raw = portfolio_evidence_store.load()
+        if raw is None:
+            raise ValueError("내보낼 총수익 검증 데이터가 없어요.")
+        portfolio.build_total_return_provenance_manifest(raw)
+        body = json.dumps(raw, ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": (
+                    'attachment; filename="portfolio_evidence_bundle.json"'
+                ),
+            },
+        )
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 

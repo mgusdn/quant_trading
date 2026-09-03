@@ -1143,15 +1143,35 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     )
     assert "인증한 것은 아니" in integrity["message"]
 
+    provenance_payload = {
+        "source_name": base_options["source_name"],
+        "source_url": "",
+        "evidence_kind": "observed",
+        "return_currency": "KRW",
+        "includes_distributions": True,
+        "asset_sources": _portfolio_asset_sources(observed_rows),
+        "rows": observed_rows,
+    }
+    provenance_manifest = portfolio.build_total_return_provenance_manifest(
+        provenance_payload,
+    )
+    assert len(provenance_manifest["manifest_sha256"]) == 64
+    assert provenance_manifest == portfolio.build_total_return_provenance_manifest(
+        provenance_payload,
+    )
+
     sealed = portfolio.analyze_total_return_history(
         observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
         asset_sources=_portfolio_asset_sources(observed_rows),
         stored_dataset_sha256=observed["dataset_sha256"],
-        require_stored_fingerprint=True, require_source_snapshots=True, **base_options,
+        stored_provenance_manifest=provenance_manifest,
+        require_stored_fingerprint=True, require_source_snapshots=True,
+        require_provenance_manifest=True, **base_options,
     )
     assert sealed["evidence_integrity"]["status"] == "source_matched_observed"
     assert sealed["evidence_integrity"]["fingerprint_status"] == "match"
+    assert sealed["evidence_integrity"]["provenance_manifest_status"] == "match"
 
     unsealed = portfolio.analyze_total_return_history(
         observed_rows,
@@ -1538,6 +1558,22 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "evidence_integrity" and row["status"] == "blocked"
         for row in fingerprint_gate["criteria"]
+    )
+
+    provenance_mismatch_history = json.loads(json.dumps(history))
+    provenance_mismatch_history["evidence_integrity"].update({
+        "status": "provenance_manifest_mismatch",
+        "meets_large_allocation_standard": False,
+        "provenance_manifest_status": "mismatch",
+        "message": "저장 당시 출처 묶음 지문과 달라요.",
+    })
+    provenance_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, provenance_mismatch_history, four_reviews,
+    )
+    assert provenance_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "evidence_integrity" and row["status"] == "blocked"
+        for row in provenance_gate["criteria"]
     )
 
     overlay_conflict_history = json.loads(json.dumps(history))

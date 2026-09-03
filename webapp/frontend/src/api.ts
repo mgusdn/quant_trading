@@ -49,6 +49,20 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>
 }
 
+async function handleBlobResponse(res: Response): Promise<Blob> {
+  if (!res.ok) {
+    let detail = res.statusText
+    try {
+      const body = await res.json()
+      detail = body.detail ?? JSON.stringify(body)
+    } catch {
+      // JSON이 아닌 오류 응답이면 statusText를 사용한다.
+    }
+    throw new ApiError(res.status, detail)
+  }
+  return res.blob()
+}
+
 async function getJson<T>(
   path: string,
   params: Record<string, unknown> = {},
@@ -116,6 +130,8 @@ export const api = {
     includes_distributions: true
     rows: PortfolioTotalReturnRow[]
   }) => putJson<{ evidence: PortfolioHistoricalEvidence }>("/api/portfolio-evidence", value),
+  exportPortfolioEvidence: () =>
+    fetch("/api/portfolio-evidence/export").then(handleBlobResponse),
   clearPortfolioEvidence: () =>
     deleteJson<{ evidence: PortfolioHistoricalEvidence }>("/api/portfolio-evidence"),
   completePortfolioReview: (checks: PortfolioReviewChecks) =>
