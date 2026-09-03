@@ -863,6 +863,20 @@ def build_large_allocation_readiness(
     history_blocked = history_status == "over_observed_limits"
     history_detail = str(history_guard.get("message") or "과거 손실과 내 손실 기준을 비교해야 해요.")
 
+    overlay_history = historical_evidence.get("market_overlay_history", {})
+    overlay_guard = overlay_history.get("policy_guard", {})
+    overlay_status = overlay_history.get("status")
+    overlay_guard_status = overlay_guard.get("status")
+    overlay_ready = (
+        overlay_status == "evaluated"
+        and overlay_guard_status == "within_observed_history"
+    )
+    overlay_blocked = overlay_guard_status == "over_observed_limits"
+    overlay_detail = str(
+        overlay_guard.get("message")
+        or "시장 조정 규칙을 과거 다자산 총수익 경로에서 순서대로 재생해야 해요."
+    )
+
     goal_history = historical_evidence.get("goal_history", {})
     goal_history_status = goal_history.get("status")
     goal_paths_evaluated = goal_history_status == "evaluated"
@@ -937,6 +951,11 @@ def build_large_allocation_readiness(
             "detail": history_detail,
         },
         {
+            "id": "market_overlay_history", "label": "시장 조정 정책 재생",
+            "status": "passed" if overlay_ready else ("blocked" if overlay_blocked else "pending"),
+            "detail": overlay_detail,
+        },
+        {
             "id": "goal_paths", "label": "목표기간 전체 경로",
             "status": "passed" if goal_ready else ("blocked" if goal_blocked else "pending"),
             "detail": goal_detail,
@@ -951,14 +970,17 @@ def build_large_allocation_readiness(
 
     if (
         not assessment_ready or not stress_ready or integrity_blocked
-        or history_blocked or goal_blocked
+        or history_blocked or overlay_blocked or goal_blocked
     ):
         status = "blocked"
         headline = "큰 비중 투입을 검토할 단계가 아니에요"
         next_action = next(
             criterion["detail"] for criterion in criteria if criterion["status"] != "passed"
         )
-    elif not quality_ready or not integrity_ready or not history_ready or not goal_ready:
+    elif (
+        not quality_ready or not integrity_ready or not history_ready
+        or not overlay_ready or not goal_ready
+    ):
         status = "evidence_needed"
         headline = "큰 비중 판단에 필요한 손실 증거가 부족해요"
         next_action = next(
@@ -1380,6 +1402,26 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "status": "unavailable",
             "observed_loss_amount_krw": None,
             "message": "과거 총수익 증거가 없으므로 큰 비중 투자 근거로 사용하지 않아요.",
+        },
+        "market_overlay_history": {
+            "status": "unavailable",
+            "observation_months": 0,
+            "signal_observation_months": 0,
+            "data_from": None,
+            "data_to": None,
+            "strategic": None,
+            "dynamic_overlay": None,
+            "difference": None,
+            "regime_months": {"risk_on": 0, "neutral": 0, "risk_off": 0},
+            "policy_guard": {
+                "status": "unavailable",
+                "observed_loss_amount_krw": None,
+                "message": "과거 다자산 총수익 자료가 있어야 시장 조정 규칙을 순서대로 재생할 수 있어요.",
+            },
+            "methodology_note": (
+                "과거 순서대로 직전 두 달과 10개월선을 계산하고 다음 분기 점검부터 적용하는 "
+                "동적 정책 재생이며 미래 수익이나 안정성을 보장하지 않아요."
+            ),
         },
         "goal_history": {
             "status": "unavailable",
@@ -1818,6 +1860,217 @@ def _percentile(values: list[float], percentile: float) -> float:
     return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
 
 
+def _historical_curve_summary(
+    curve: list[float], monthly_returns: list[float], turnover_pct: float, rebalance_events: int,
+) -> dict[str, Any]:
+    years = len(monthly_returns) / 12
+    rolling_12m = [
+        (curve[index] / curve[index - 12] - 1) * 100
+        for index in range(12, len(curve))
+    ]
+    return {
+        "total_return_pct": round((curve[-1] - 1) * 100, 4),
+        "cagr_pct": round((curve[-1] ** (1 / years) - 1) * 100, 4),
+        "annualized_volatility_pct": round(
+            pstdev(monthly_returns) * math.sqrt(12) * 100 if len(monthly_returns) > 1 else 0.0,
+            4,
+        ),
+        "max_drawdown_pct": round(_max_drawdown_pct(curve), 4),
+        "worst_12m_pct": round(min(rolling_12m), 4) if rolling_12m else None,
+        "turnover_pct": round(turnover_pct, 4),
+        "rebalance_events": rebalance_events,
+    }
+
+
+def _evaluate_total_return_market_overlay(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    strategic_weights: dict[str, float] | None,
+    *,
+    evidence_status: str,
+    investable_assets_krw: int,
+    max_loss_budget_krw: int,
+    tolerance_ceiling_pct: float | None,
+    threshold_pct: float,
+) -> dict[str, Any]:
+    """다자산 총수익 경로에서 시장 조정 정책을 월 순서대로 재생한다.
+
+    i월 목표 신호는 i-1월까지의 주식 총수익지수만 사용한다. 실제 금액 조정은 기존 운용
+    규칙과 같이 직전 월이 분기 말이고 5%p 이상 이탈했을 때만 i월 시작에 적용한다.
+    """
+    if strategic_weights is None:
+        result = missing_total_return_evidence()["market_overlay_history"]
+        result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 시장 조정 규칙을 재생할 수 있어요."
+        return result
+    if (
+        set(strategic_weights) != set(ASSET_CLASSES)
+        or abs(sum(float(value) for value in strategic_weights.values()) - 100.0) > 1e-6
+        or any(float(value) < 0 for value in strategic_weights.values())
+    ):
+        raise ValueError("strategic_weights 는 주식·채권·금·현금 합이 100인 비음수 비중이어야 해요.")
+
+    equity_index: list[float] = []
+    equity_value = 100.0
+    for _, asset_returns in parsed_rows:
+        equity_value *= 1 + asset_returns["equity"] / 100
+        equity_index.append(equity_value)
+
+    regimes: list[str] = []
+    for index in range(len(parsed_rows)):
+        if index < 11:
+            regimes.append("neutral")
+            continue
+        states = []
+        for completed_index in (index - 2, index - 1):
+            average = sum(equity_index[completed_index - 9:completed_index + 1]) / 10
+            states.append("above" if equity_index[completed_index] > average else "below")
+        regimes.append(
+            "risk_on" if states == ["above", "above"] else
+            "risk_off" if states == ["below", "below"] else
+            "neutral"
+        )
+
+    strategic = {asset: float(strategic_weights[asset]) for asset in ASSET_CLASSES}
+    baseline_balances = {asset: strategic[asset] / 100 for asset in ASSET_CLASSES}
+    overlay_balances = dict(baseline_balances)
+    baseline_curve = [1.0]
+    overlay_curve = [1.0]
+    baseline_returns: list[float] = []
+    overlay_returns: list[float] = []
+    baseline_turnover = 0.0
+    overlay_turnover = 0.0
+    baseline_events = 0
+    overlay_events = 0
+
+    def rebalance_if_due(
+        balances: dict[str, float], target: dict[str, float], due: bool,
+    ) -> tuple[dict[str, float], float, bool]:
+        total = sum(balances.values())
+        current = {asset: balances[asset] / total * 100 for asset in ASSET_CLASSES}
+        if not due or not any(
+            abs(current[asset] - target[asset]) + 1e-9 >= threshold_pct
+            for asset in ASSET_CLASSES
+        ):
+            return balances, 0.0, False
+        turnover = sum(abs(current[asset] - target[asset]) for asset in ASSET_CLASSES) / 2
+        return (
+            {asset: total * target[asset] / 100 for asset in ASSET_CLASSES},
+            turnover,
+            True,
+        )
+
+    for index, (month_key, asset_returns) in enumerate(parsed_rows):
+        previous_month_is_quarter_end = index > 0 and parsed_rows[index - 1][0][1] in {3, 6, 9, 12}
+        overlay_target = {
+            asset: strategic[asset] + REGIME_TILTS[regimes[index]][asset]
+            for asset in ASSET_CLASSES
+        }
+        baseline_balances, turnover, rebalanced = rebalance_if_due(
+            baseline_balances, strategic, previous_month_is_quarter_end,
+        )
+        baseline_turnover += turnover
+        baseline_events += int(rebalanced)
+        overlay_balances, turnover, rebalanced = rebalance_if_due(
+            overlay_balances, overlay_target, previous_month_is_quarter_end,
+        )
+        overlay_turnover += turnover
+        overlay_events += int(rebalanced)
+
+        baseline_before = sum(baseline_balances.values())
+        overlay_before = sum(overlay_balances.values())
+        for asset in ASSET_CLASSES:
+            growth = 1 + asset_returns[asset] / 100
+            baseline_balances[asset] *= growth
+            overlay_balances[asset] *= growth
+        baseline_after = sum(baseline_balances.values())
+        overlay_after = sum(overlay_balances.values())
+        if baseline_after <= 0 or overlay_after <= 0:
+            raise ValueError("시장 조정 정책 재생 중 포트폴리오 가치가 0 이하가 됐어요.")
+        baseline_returns.append(baseline_after / baseline_before - 1)
+        overlay_returns.append(overlay_after / overlay_before - 1)
+        baseline_curve.append(baseline_after)
+        overlay_curve.append(overlay_after)
+
+    baseline = _historical_curve_summary(
+        baseline_curve, baseline_returns, baseline_turnover, baseline_events,
+    )
+    overlay = _historical_curve_summary(
+        overlay_curve, overlay_returns, overlay_turnover, overlay_events,
+    )
+    observed_loss_amount = (
+        int(round(investable_assets_krw * overlay["max_drawdown_pct"] / 100))
+        if investable_assets_krw > 0 else None
+    )
+    tolerance_exceeded = (
+        tolerance_ceiling_pct is not None
+        and overlay["max_drawdown_pct"] > tolerance_ceiling_pct
+    )
+    budget_exceeded = (
+        observed_loss_amount is not None
+        and max_loss_budget_krw > 0
+        and observed_loss_amount > max_loss_budget_krw
+    )
+    if evidence_status != "analyzed":
+        guard_status = "insufficient_evidence"
+        guard_message = "기간·통화 또는 최신성 기준이 부족해 동적 시장 조정을 큰 비중 판단에 사용하지 않아요."
+    elif investable_assets_krw <= 0 or max_loss_budget_krw <= 0:
+        guard_status = "needs_inputs"
+        guard_message = "투자 가능 자산과 원화 손실예산이 있어야 동적 시장 조정의 낙폭을 비교할 수 있어요."
+    elif tolerance_exceeded or budget_exceeded:
+        reasons = []
+        if tolerance_exceeded:
+            reasons.append(
+                f"동적 시장 조정 최대낙폭 {overlay['max_drawdown_pct']:.1f}%가 설문 범위 "
+                f"{tolerance_ceiling_pct:.0f}%를 초과"
+            )
+        if budget_exceeded:
+            reasons.append(
+                f"동적 시장 조정 평가손실 {observed_loss_amount:,}원이 손실예산 "
+                f"{max_loss_budget_krw:,}원을 초과"
+            )
+        guard_status = "over_observed_limits"
+        guard_message = ", ".join(reasons) + "했어요. 시장 조정 정책을 포함한 큰 비중 투입을 보류해요."
+    else:
+        guard_status = "within_observed_history"
+        guard_message = (
+            "과거 순서대로 재생한 시장 조정 경로는 입력한 손실 기준 안이었어요. "
+            "미래에도 같은 결과가 난다는 뜻은 아니에요."
+        )
+
+    regime_months = {
+        regime: sum(1 for value in regimes[11:] if value == regime)
+        for regime in ("risk_on", "neutral", "risk_off")
+    }
+    return {
+        "status": "evaluated" if evidence_status == "analyzed" else "limited",
+        "observation_months": len(parsed_rows),
+        "signal_observation_months": max(len(parsed_rows) - 11, 0),
+        "data_from": f"{parsed_rows[0][0][0]:04d}-{parsed_rows[0][0][1]:02d}",
+        "data_to": f"{parsed_rows[-1][0][0]:04d}-{parsed_rows[-1][0][1]:02d}",
+        "strategic": baseline,
+        "dynamic_overlay": overlay,
+        "difference": {
+            "cagr_pct": round(overlay["cagr_pct"] - baseline["cagr_pct"], 4),
+            "max_drawdown_pct": round(overlay["max_drawdown_pct"] - baseline["max_drawdown_pct"], 4),
+            "annualized_volatility_pct": round(
+                overlay["annualized_volatility_pct"] - baseline["annualized_volatility_pct"], 4,
+            ),
+            "turnover_pct": round(overlay["turnover_pct"] - baseline["turnover_pct"], 4),
+        },
+        "regime_months": regime_months,
+        "policy_guard": {
+            "status": guard_status,
+            "observed_loss_amount_krw": observed_loss_amount,
+            "message": guard_message,
+        },
+        "methodology_note": (
+            "주식 총수익지수를 직전 두 완료 월의 각 10개월 평균과 비교해 다음 달 신호를 만들고, "
+            "실제 비중 변경은 직전 월이 분기 말이면서 목표에서 5%p 이상 벗어났을 때만 적용했어요. "
+            "모든 자산군 월수익률을 사용한 정책 재생이며 세금·거래비용은 제외했어요. 총수익지수는 "
+            "가격지수와 다를 수 있고, 이 비교로 조정 폭을 최적화하지 않으며 미래 성과를 보장하지 않아요."
+        ),
+    }
+
+
 def _analyze_historical_goal_paths(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     target_weights: dict[str, float],
@@ -2046,6 +2299,7 @@ def analyze_total_return_history(
     stored_dataset_sha256: str | None = None,
     require_stored_fingerprint: bool = False,
     require_source_snapshots: bool = False,
+    strategic_weights: dict[str, float] | None = None,
     evaluation_basis: str = "provided_target",
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
@@ -2298,6 +2552,16 @@ def analyze_total_return_history(
             "앞으로도 같은 범위에 머문다는 뜻이나 투자 확대 권고는 아니에요."
         )
 
+    market_overlay_history = _evaluate_total_return_market_overlay(
+        parsed_rows,
+        strategic_weights,
+        evidence_status=status,
+        investable_assets_krw=principal,
+        max_loss_budget_krw=loss_budget,
+        tolerance_ceiling_pct=tolerance_ceiling,
+        threshold_pct=threshold_pct,
+    )
+
     peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None
     trough_month = months[drawdown_trough_index - 1] if drawdown_trough_index > 0 else None
     goal_history = _analyze_historical_goal_paths(
@@ -2364,12 +2628,13 @@ def analyze_total_return_history(
             "observed_loss_amount_krw": observed_loss_amount,
             "message": guard_message,
         },
+        "market_overlay_history": market_overlay_history,
         "goal_history": goal_history,
         "methodology_note": (
             evaluation_intro
             + "적용해 분기 말 5%p 이탈 때만 "
-            "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 과거 시점별 시장 조정 신호를 "
-            "재현한 동적 백테스트는 아니에요. "
+            "리밸런싱한 고정비중 과거 경로예요. 별도 시장 조정 재생 항목은 과거 순서대로 신호를 "
+            "계산한 동적 경로와 전략 기본비중 경로를 비교해요. 세금·거래비용은 제외해요. "
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             f"큰 비중 근거에는 최신 완료월보다 최대 {maximum_data_lag_months}개월 늦은 자료까지만 "
             "사용하며 이 최신성 문턱은 수익 보장 기준이 아닌 갱신 누락 방지 규칙이에요. "

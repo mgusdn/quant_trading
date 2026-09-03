@@ -991,6 +991,62 @@ export function PortfolioPage() {
                     </table>
                   </div>
                 </div>
+                {plan.historical_evidence.market_overlay_history.strategic
+                  && plan.historical_evidence.market_overlay_history.dynamic_overlay && (
+                    <div className="allocation-comparison-section">
+                      <div className="stability-title">
+                        <strong>시장 ±5%p 정책 과거 순서 재생</strong>
+                        <span>다자산 총수익 · 미래참조 없음 · 분기 5%p 실행</span>
+                      </div>
+                      <div className="table-wrap allocation-comparison-table">
+                        <table>
+                          <thead><tr><th>경로</th><th>CAGR</th><th>변동성</th><th>MDD</th><th>최악 12개월</th><th>누적 회전율</th><th>재조정</th></tr></thead>
+                          <tbody>
+                            <tr>
+                              <td data-label="경로"><strong>전략 기본비중</strong></td>
+                              <td data-label="CAGR">{formatReturnPct(plan.historical_evidence.market_overlay_history.strategic.cagr_pct)}</td>
+                              <td data-label="변동성">{plan.historical_evidence.market_overlay_history.strategic.annualized_volatility_pct.toFixed(1)}%</td>
+                              <td data-label="MDD" className="fall">{formatReturnPct(-plan.historical_evidence.market_overlay_history.strategic.max_drawdown_pct)}</td>
+                              <td data-label="최악 12개월">{formatReturnPct(plan.historical_evidence.market_overlay_history.strategic.worst_12m_pct)}</td>
+                              <td data-label="누적 회전율">{plan.historical_evidence.market_overlay_history.strategic.turnover_pct.toFixed(1)}%</td>
+                              <td data-label="재조정">{plan.historical_evidence.market_overlay_history.strategic.rebalance_events}회</td>
+                            </tr>
+                            <tr className="selected-allocation">
+                              <td data-label="경로"><strong>동적 시장 조정</strong></td>
+                              <td data-label="CAGR">{formatReturnPct(plan.historical_evidence.market_overlay_history.dynamic_overlay.cagr_pct)}</td>
+                              <td data-label="변동성">{plan.historical_evidence.market_overlay_history.dynamic_overlay.annualized_volatility_pct.toFixed(1)}%</td>
+                              <td data-label="MDD" className="fall">{formatReturnPct(-plan.historical_evidence.market_overlay_history.dynamic_overlay.max_drawdown_pct)}</td>
+                              <td data-label="최악 12개월">{formatReturnPct(plan.historical_evidence.market_overlay_history.dynamic_overlay.worst_12m_pct)}</td>
+                              <td data-label="누적 회전율">{plan.historical_evidence.market_overlay_history.dynamic_overlay.turnover_pct.toFixed(1)}%</td>
+                              <td data-label="재조정">{plan.historical_evidence.market_overlay_history.dynamic_overlay.rebalance_events}회</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                      {plan.historical_evidence.market_overlay_history.difference && (
+                        <div className="regime-evidence">
+                          <span className={plan.historical_evidence.market_overlay_history.difference.max_drawdown_pct > 0 ? "fall" : "rise"}>
+                            MDD 변화 {formatReturnPct(plan.historical_evidence.market_overlay_history.difference.max_drawdown_pct)}p
+                          </span>
+                          <span>위험선호 {plan.historical_evidence.market_overlay_history.regime_months.risk_on}개월</span>
+                          <span>중립 {plan.historical_evidence.market_overlay_history.regime_months.neutral}개월</span>
+                          <span>위험회피 {plan.historical_evidence.market_overlay_history.regime_months.risk_off}개월</span>
+                        </div>
+                      )}
+                      <div className={`historical-guard ${plan.historical_evidence.market_overlay_history.policy_guard.status}`}>
+                        <strong>{plan.historical_evidence.market_overlay_history.policy_guard.status === "within_observed_history"
+                          ? "동적 정책 손실 기준 안" : plan.historical_evidence.market_overlay_history.policy_guard.status === "over_observed_limits"
+                            ? "동적 정책 손실 기준 초과" : "동적 정책 근거 보완 필요"}</strong>
+                        <span>{plan.historical_evidence.market_overlay_history.policy_guard.message}</span>
+                        {plan.historical_evidence.market_overlay_history.policy_guard.observed_loss_amount_krw !== null && (
+                          <b>동적 경로 관측 평가손실 {formatWon(plan.historical_evidence.market_overlay_history.policy_guard.observed_loss_amount_krw)}</b>
+                        )}
+                      </div>
+                      <div className="hint allocation-comparison-note">
+                        {plan.historical_evidence.market_overlay_history.methodology_note}
+                      </div>
+                    </div>
+                  )}
                 {plan.historical_evidence.goal_history.status !== "unavailable" && (
                   <div className="goal-history-section">
                     <div className="stability-title">

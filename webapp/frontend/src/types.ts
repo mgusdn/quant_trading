@@ -513,7 +513,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "historical_loss" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "historical_loss" | "market_overlay_history" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -700,6 +700,44 @@ export interface PortfolioHistoricalEvidence {
     status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
     observed_loss_amount_krw: number | null
     message: string
+  }
+  market_overlay_history: {
+    status: "unavailable" | "limited" | "evaluated"
+    observation_months: number
+    signal_observation_months: number
+    data_from: string | null
+    data_to: string | null
+    strategic: {
+      total_return_pct: number
+      cagr_pct: number
+      annualized_volatility_pct: number
+      max_drawdown_pct: number
+      worst_12m_pct: number | null
+      turnover_pct: number
+      rebalance_events: number
+    } | null
+    dynamic_overlay: {
+      total_return_pct: number
+      cagr_pct: number
+      annualized_volatility_pct: number
+      max_drawdown_pct: number
+      worst_12m_pct: number | null
+      turnover_pct: number
+      rebalance_events: number
+    } | null
+    difference: {
+      cagr_pct: number
+      max_drawdown_pct: number
+      annualized_volatility_pct: number
+      turnover_pct: number
+    } | null
+    regime_months: Record<"risk_on" | "neutral" | "risk_off", number>
+    policy_guard: {
+      status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"
+      observed_loss_amount_krw: number | null
+      message: string
+    }
+    methodology_note: string
   }
   goal_history: PortfolioHistoricalGoalPaths
   allocation_comparison: Array<{

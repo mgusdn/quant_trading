@@ -1091,6 +1091,12 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert evidence_body["evidence_integrity"]["asset_sources_complete"] is True
     assert evidence_body["evidence_integrity"]["fingerprint_status"] == "match"
     assert len(evidence_body["dataset_sha256"]) == 64
+    overlay = evidence_body["market_overlay_history"]
+    assert overlay["status"] == "evaluated"
+    assert overlay["signal_observation_months"] == 109
+    assert sum(overlay["regime_months"].values()) == 109
+    assert overlay["strategic"] is not None and overlay["dynamic_overlay"] is not None
+    assert overlay["policy_guard"]["status"] == "within_observed_history"
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",
     ]
@@ -1695,7 +1701,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 7
+    assert gate["checks_passed"] == gate["checks_total"] == 8
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
@@ -1735,8 +1741,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 11
-    assert concentrated_gate["checks_total"] == 12
+    assert concentrated_gate["checks_passed"] == 12
+    assert concentrated_gate["checks_total"] == 13
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"

@@ -817,6 +817,7 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
         source_name="합성 월별 총수익률",
         includes_distributions=True,
         return_currency="KRW",
+        strategic_weights=portfolio.BASE_ALLOCATIONS["moderate"],
         investable_assets_krw=10_000_000,
         max_loss_budget_krw=1_500_000,
         declared_loss_tolerance="up_to_25",
@@ -848,6 +849,12 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert result["historical_guard"]["status"] == "over_observed_limits"
     assert result["historical_guard"]["observed_loss_amount_krw"] == 2_000_000
     assert "손실예산 1,500,000원을 초과" in result["historical_guard"]["message"]
+    overlay = result["market_overlay_history"]
+    assert overlay["status"] == "evaluated"
+    assert overlay["signal_observation_months"] == 109
+    assert sum(overlay["regime_months"].values()) == 109
+    assert overlay["policy_guard"]["status"] == "over_observed_limits"
+    assert overlay["policy_guard"]["observed_loss_amount_krw"] == 2_000_000
     assert "미래 수익이나 최대손실을 보장하지 않" in result["methodology_note"]
 
     low_tolerance = portfolio.analyze_total_return_history(
@@ -874,6 +881,41 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
         assert math.isclose(row["worst_annualized_return_pct"], 12.6825, abs_tol=1e-4)
         assert row["worst_annualized_return_pct"] == row["median_annualized_return_pct"]
     print("✅ portfolio.analyze_total_return_history: 총수익 경로·MDD·원화 손실 가드 OK")
+
+
+def test_portfolio_market_overlay_history_replays_without_future_data():
+    rows = _portfolio_observed_like_rows(120, start_year=2016, start_month=9)
+    strategic = portfolio.BASE_ALLOCATIONS["moderate"]
+
+    def analyze(source_rows):
+        return portfolio.analyze_total_return_history(
+            source_rows, strategic,
+            source_name="합성 시장조정 재생 경로",
+            includes_distributions=True, return_currency="KRW",
+            strategic_weights=strategic,
+            investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+            declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+        )
+
+    result = analyze(rows)
+    overlay = result["market_overlay_history"]
+    assert overlay["status"] == "evaluated"
+    assert overlay["observation_months"] == 120
+    assert overlay["signal_observation_months"] == 109
+    assert sum(overlay["regime_months"].values()) == 109
+    assert overlay["strategic"]["cagr_pct"] == result["metrics"]["cagr_pct"]
+    assert overlay["strategic"]["max_drawdown_pct"] == result["metrics"]["max_drawdown_pct"]
+    assert overlay["dynamic_overlay"]["rebalance_events"] >= 1
+    assert overlay["policy_guard"]["status"] == "within_observed_history"
+    assert "총수익지수는 가격지수와 다를 수 있" in overlay["methodology_note"]
+
+    changed_last_month = json.loads(json.dumps(rows))
+    changed_last_month[-1]["equity"] = -40.0
+    changed = analyze(changed_last_month)["market_overlay_history"]
+    # 마지막 달 수익률은 그 달의 목표 신호가 아니라 다음 달 신호에만 쓸 수 있다.
+    assert changed["regime_months"] == overlay["regime_months"]
+    assert changed["signal_observation_months"] == overlay["signal_observation_months"]
+    print("✅ portfolio.market_overlay_history: 직전 2개월 신호·미래참조 차단·다자산 재생 OK")
 
 
 def test_portfolio_total_return_history_quality_rebalancing_and_validation():
@@ -1324,6 +1366,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         source_name="관측형 검증", source_url="https://www.portfoliovisualizer.com/",
         asset_sources=_portfolio_asset_sources(history_rows), require_source_snapshots=True,
         evidence_kind="observed", includes_distributions=True, return_currency="KRW",
+        strategic_weights=portfolio.BASE_ALLOCATIONS["aggressive"],
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
         goal_target_krw=20_000_000, goal_monthly_contribution_krw=300_000,
@@ -1337,7 +1380,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
         assessment, stress, history, three_reviews,
     )
     assert practice["status"] == "practice_period"
-    assert practice["checks_passed"] == 6
+    assert practice["checks_passed"] == 7
     assert practice["current_review_streak"] == 3
 
     four_reviews = portfolio.summarize_adherence([
@@ -1352,7 +1395,7 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     )
     assert eligible["status"] == "eligible_for_review"
     assert eligible["can_consider_large_allocation"] is True
-    assert eligible["checks_passed"] == eligible["checks_total"] == 7
+    assert eligible["checks_passed"] == eligible["checks_total"] == 8
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
 
@@ -1390,6 +1433,20 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "evidence_integrity" and row["status"] == "blocked"
         for row in fingerprint_gate["criteria"]
+    )
+
+    overlay_conflict_history = json.loads(json.dumps(history))
+    overlay_conflict_history["market_overlay_history"]["policy_guard"].update({
+        "status": "over_observed_limits",
+        "message": "동적 시장 조정 경로가 손실예산을 초과했어요.",
+    })
+    overlay_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, overlay_conflict_history, four_reviews,
+    )
+    assert overlay_gate["status"] == "blocked"
+    assert any(
+        row["id"] == "market_overlay_history" and row["status"] == "blocked"
+        for row in overlay_gate["criteria"]
     )
 
     missed_goal_history = portfolio.analyze_total_return_history(
@@ -3750,6 +3807,7 @@ if __name__ == "__main__":
     test_portfolio_goal_target_distinguishes_purchasing_power_and_nominal_amounts()
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
+    test_portfolio_market_overlay_history_replays_without_future_data()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
     test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts()
