@@ -9,6 +9,9 @@ import type {
   OptimizeRobustGridResponse,
   OptimizeRobustResponse,
   PreviewOrder,
+  PortfolioPlanResponse,
+  PortfolioProfile,
+  PortfolioProfileResponse,
   RebalancePlanResponse,
   SignalResponse,
   Strategy,
@@ -64,6 +67,15 @@ async function postJson<T>(path: string, body: Record<string, unknown>): Promise
   return handleResponse<T>(res)
 }
 
+async function putJson<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  })
+  return handleResponse<T>(res)
+}
+
 async function deleteJson<T>(path: string): Promise<T> {
   return handleResponse<T>(await fetch(path, { method: "DELETE" }))
 }
@@ -78,6 +90,19 @@ export const api = {
   accountHistory: () => getJson<AccountHistoryResponse>("/api/account-history"),
   recordAccountSnapshot: () => postJson<AccountHistoryResponse>("/api/account-history/snapshot", {}),
   taxSummary: () => getJson<TaxSummaryResponse>("/api/tax-summary"),
+  portfolioProfile: () => getJson<PortfolioProfileResponse>("/api/portfolio-profile"),
+  savePortfolioProfile: (profile: PortfolioProfile) =>
+    putJson<PortfolioProfileResponse>("/api/portfolio-profile", profile),
+  portfolioPlan: (includeAccount = true) =>
+    getJson<PortfolioPlanResponse>("/api/portfolio-plan", { include_account: includeAccount }),
+  refreshPortfolioMarket: () =>
+    postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
+      "/api/portfolio-market/refresh", {},
+    ),
+  completePortfolioReview: () =>
+    postJson<{ profile: PortfolioProfile; review: PortfolioPlanResponse["review"] }>(
+      "/api/portfolio-review-completed", {},
+    ),
   // 실제 계좌 보유 비중 vs 목표 비중 리밸런싱 제안(참고용) — 서버가 직접 holdings 를 조회한다.
   rebalancePlan: (targetWeights: Record<string, number>, thresholdPct?: number) =>
     postJson<RebalancePlanResponse>("/api/rebalance-plan", {

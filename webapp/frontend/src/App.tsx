@@ -1,54 +1,29 @@
 import { useEffect, useState, type ReactElement } from "react"
 import "./App.css"
-import { EasyPage } from "./pages/EasyPage"
-import { StrategyPage } from "./pages/StrategyPage"
-import { AccountPage } from "./pages/AccountPage"
-import { WatchlistPage } from "./pages/WatchlistPage"
-import { GuidePage } from "./pages/GuidePage"
+import { BriefPage } from "./pages/BriefPage"
+import { PortfolioPage } from "./pages/PortfolioPage"
 import {
   IconAccount,
-  IconBacktest,
   IconClose,
   IconEasy,
-  IconGuide,
   IconMenu,
-  IconWatchlist,
 } from "./components/NavIcons"
-import { STRATEGY_LABEL, STRATEGY_ORDER } from "./strategyMeta"
-import type { Strategy, StudyHandoff } from "./types"
+import type { Strategy } from "./types"
 
-type Tab = "easy" | Strategy | "account" | "watchlist" | "guide"
+type Tab = "brief" | "portfolio"
 
-// "쉬운 모드"의 "직접 조정해보기"가 이동할 수 있는 탭 — 전략 페이지로 심볼(+서브탭)을 미리 채워서 보낸다.
+// 삭제 전 레거시 EasyPage가 참조하는 타입. 기존 파일 정리 태스크가 끝날 때 함께 제거한다.
 export type StudyTarget = Strategy
 
 const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => ReactElement }[] = [
-  { id: "easy", label: "쉬운 모드", Icon: IconEasy },
-  ...STRATEGY_ORDER.map((s) => ({ id: s as Tab, label: STRATEGY_LABEL[s], Icon: IconBacktest })),
-  { id: "account", label: "계좌 현황", Icon: IconAccount },
-  { id: "watchlist", label: "관심 종목", Icon: IconWatchlist },
-  { id: "guide", label: "사용법", Icon: IconGuide },
+  { id: "brief", label: "오늘 브리핑", Icon: IconEasy },
+  { id: "portfolio", label: "내 포트폴리오", Icon: IconAccount },
 ]
 
 function App() {
-  const [tab, setTab] = useState<Tab>("easy")
+  const [tab, setTab] = useState<Tab>("brief")
   const [navOpen, setNavOpen] = useState(false)
-  const [handoff, setHandoff] = useState<StudyHandoff | null>(null)
-  const [easySeed, setEasySeed] = useState<string | null>(null)
   const activeTab = TABS.find((t) => t.id === tab)
-
-  const openStudy = (target: StudyTarget, next: StudyHandoff) => {
-    setHandoff(next)
-    setTab(target)
-  }
-  const clearHandoff = () => setHandoff(null)
-
-  // 계좌 현황/관심 종목에서 특정 종목을 "쉬운 모드"로 바로 넘길 때 쓴다.
-  const openEasy = (symbol: string) => {
-    setEasySeed(symbol)
-    setTab("easy")
-  }
-  const clearEasySeed = () => setEasySeed(null)
 
   useEffect(() => {
     if (!navOpen) return
@@ -126,25 +101,13 @@ function App() {
         <div className="sidebar-footer">
           웹 콘솔은 읽기 전용
           <br />
-          주문은 미리보기까지만
+          실제 주문 기능 없음
         </div>
       </aside>
 
       <main className="main">
-        {tab === "easy" && (
-          <EasyPage onStudy={openStudy} initialSymbol={easySeed ?? undefined} onSeedConsumed={clearEasySeed} />
-        )}
-        {STRATEGY_ORDER.includes(tab as Strategy) && (
-          <StrategyPage
-            key={tab}
-            strategy={tab as Strategy}
-            initial={handoff ?? undefined}
-            onConsumed={clearHandoff}
-          />
-        )}
-        {tab === "account" && <AccountPage onOpenEasy={openEasy} onStudy={openStudy} />}
-        {tab === "watchlist" && <WatchlistPage onOpenEasy={openEasy} onStudy={openStudy} />}
-        {tab === "guide" && <GuidePage />}
+        {tab === "brief" && <BriefPage />}
+        {tab === "portfolio" && <PortfolioPage />}
       </main>
     </div>
   )

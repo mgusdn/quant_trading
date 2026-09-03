@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 # toss_bot/ 을 sys.path 에 추가해 `from toss import ...` 가 실행 위치와 무관하게 되도록
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -19,12 +19,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from pydantic import BaseModel  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
 
 import account_history_store  # noqa: E402
 import brief  # noqa: E402
+import portfolio_store  # noqa: E402
 import watchlist_store  # noqa: E402
-from toss import TossClient, account, backtest, cache, market, notify_telegram, order, rebalance, tax  # noqa: E402
+from toss import TossClient, account, backtest, cache, market, notify_telegram, order, portfolio, rebalance, tax  # noqa: E402
 from toss.client import TossApiError  # noqa: E402
 
 app = FastAPI(title="toss_bot 대시보드 API")
@@ -685,7 +686,197 @@ def api_tax_summary() -> dict[str, Any]:
         raise api_error(e) from e
 
 
-# ── 리밸런싱 제안 ────────────────────────────────────────────────────────
+# ── 개인 맞춤 자산배분 ──────────────────────────────────────────────────
+
+RiskLevel = Literal["defensive", "moderate", "aggressive"]
+AssetClass = Literal["equity", "bond", "gold", "cash"]
+
+
+class PortfolioProfileRequest(BaseModel):
+    schema_version: Literal[1] = 1
+    age: int
+    primary_goal: str = Field(min_length=1, max_length=80)
+    horizon_years: int
+    near_term_funds_separated: bool
+    emergency_fund_months: float
+    income_stability: Literal["unstable", "variable", "stable"]
+    debt_status: Literal["none", "manageable", "high_interest"]
+    max_loss_tolerance: Literal["up_to_10", "up_to_25", "over_25"]
+    loss_reaction: Literal["sell_all", "sell_some", "hold", "buy_more"]
+    experience_level: Literal["none", "under_3y", "over_3y"]
+    confirmed_risk_level: RiskLevel | None = None
+    classification_overrides: dict[str, AssetClass] = Field(default_factory=dict)
+
+
+def _model_dict(model: BaseModel) -> dict[str, Any]:
+    """Pydantic v1/v2 어느 쪽에서도 같은 dict 를 얻는다."""
+    if hasattr(model, "model_dump"):
+        return model.model_dump()  # type: ignore[attr-defined,no-any-return]
+    return model.dict()
+
+
+def _load_market_regime() -> dict[str, Any]:
+    try:
+        candles = cache.load_candles(None, "VT", need=1, cache_dir=CACHE_DIR)
+        return portfolio.analyze_market_regime(candles)
+    except (ValueError, RuntimeError, KeyError) as e:
+        detail = str(e)
+        if "VT 캔들 캐시가 없어요" in detail:
+            detail = "VT 시장 데이터가 아직 없어요. 시장 데이터 업데이트를 눌러 처음 받아오세요."
+        elif "VT 캔들이 부족해요" in detail:
+            detail = "VT 시장 데이터가 충분하지 않아요. 시장 데이터 업데이트로 다시 받아오세요."
+        return {
+            "regime": "unavailable", "data_as_of": None, "evidence": [],
+            "reason": f"{detail} 시장 조정을 적용하지 않고 기본비중을 유지했어요.",
+            "policy_note": portfolio.MARKET_POLICY_NOTE,
+            "is_stale": True,
+        }
+
+
+def _load_security_types() -> dict[str, str]:
+    try:
+        stocks = cache.load_all_stocks(
+            None, max_age_hours=24 * 365 * 100, cache_dir=CACHE_DIR,
+        )
+    except (ValueError, RuntimeError, OSError):
+        return {}
+    return portfolio.build_security_type_map(stocks)
+
+
+@app.get("/api/portfolio-profile")
+def api_portfolio_profile() -> dict[str, Any]:
+    try:
+        saved = portfolio_store.load()
+        return {
+            "profile": saved,
+            "assessment": portfolio.assess_profile(saved) if saved else None,
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.put("/api/portfolio-profile")
+def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
+    try:
+        payload = _model_dict(req)
+        payload["classification_overrides"] = {
+            str(symbol).upper(): asset for symbol, asset in payload["classification_overrides"].items()
+        }
+        assessment = portfolio.assess_profile(payload)
+        # "추천 결과 그대로"로 저장해도 실제로 확인한 등급을 프로필에 명시적으로 남긴다.
+        payload["confirmed_risk_level"] = assessment["confirmed_risk_level"]
+        previous = portfolio_store.load()
+        if previous and previous.get("last_reviewed_at"):
+            payload["last_reviewed_at"] = previous["last_reviewed_at"]
+        payload["updated_at"] = datetime.now(timezone.utc).astimezone().isoformat()
+        portfolio_store.save(payload)
+        return {"profile": payload, "assessment": assessment}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.get("/api/portfolio-plan")
+def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
+    """저장된 설문과 캐시된 시장 데이터로 목표비중을 만들고, 계좌 연결 시 차이를 계산한다."""
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        market_regime = _load_market_regime()
+        allocation = portfolio.target_allocation(
+            assessment["confirmed_risk_level"], market_regime["regime"],
+        )
+        review = portfolio.next_quarterly_review(saved.get("last_reviewed_at"))
+        warnings: list[str] = []
+        if market_regime["regime"] == "unavailable":
+            warnings.append(market_regime["reason"])
+
+        account_analysis: dict[str, Any] | None = None
+        if include_account:
+            try:
+                client = get_client()
+                holdings = account.get_holdings(client)
+                buying_krw = order.get_buying_power(client, "KRW")
+                buying_usd = order.get_buying_power(client, "USD")
+                try:
+                    exchange_rate = market.get_exchange_rate(client)
+                except Exception:  # noqa: BLE001
+                    exchange_rate = None
+                account_analysis = {
+                    "connected": True,
+                    **portfolio.analyze_account(
+                        holdings.get("items", []), buying_krw, buying_usd, exchange_rate,
+                        allocation["final"], security_types=_load_security_types(),
+                        classification_overrides=saved.get("classification_overrides", {}),
+                        threshold_pct=5.0,
+                        can_rebalance=assessment["status"] == "ready" and review["is_due"],
+                    ),
+                }
+            except Exception as e:  # noqa: BLE001
+                account_analysis = {
+                    "connected": False,
+                    "error": str(e),
+                    "actionable": False,
+                }
+
+        return {
+            "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
+            "assessment": assessment,
+            "allocation": allocation,
+            "market_regime": market_regime,
+            "review": review,
+            "instruments": portfolio.instrument_examples() if assessment["status"] == "ready" else [],
+            "account": account_analysis,
+            "warnings": warnings,
+            "disclaimer": (
+                "개인 연구용 자산배분 참고 정보이며 금융회사의 공식 적합성 평가나 투자자문이 "
+                "아니에요. 수익을 보장하지 않고 실제 주문은 생성하지 않아요."
+            ),
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.post("/api/portfolio-market/refresh")
+def api_portfolio_market_refresh() -> dict[str, Any]:
+    """사용자가 명시적으로 요청했을 때만 VT 일봉을 갱신한다."""
+    try:
+        candles = market.get_all_candles(get_client(), "VT", interval="1d", limit=400)
+        if not candles:
+            raise RuntimeError("VT 일봉을 받지 못했어요.")
+        cache.save_candles("VT", "1d", candles, cache_dir=CACHE_DIR)
+        diagnostics: dict[str, Any] | None
+        try:
+            diagnostics = {
+                risk: portfolio.evaluate_market_overlay(candles, risk)
+                for risk in portfolio.RISK_LEVELS
+            }
+        except ValueError:
+            diagnostics = None
+        return {
+            "symbol": "VT", "candle_count": len(candles),
+            "market_regime": portfolio.analyze_market_regime(candles),
+            "policy_diagnostics": diagnostics,
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.post("/api/portfolio-review-completed")
+def api_portfolio_review_completed() -> dict[str, Any]:
+    try:
+        reviewed_at = datetime.now(timezone.utc).astimezone().date().isoformat()
+        saved = portfolio_store.mark_reviewed(reviewed_at)
+        return {
+            "profile": saved,
+            "review": portfolio.next_quarterly_review(reviewed_at),
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+# ── 기존 종목별 리밸런싱 제안(호환용) ────────────────────────────────────
 
 def _holdings_value_by_symbol(
     items: list[dict[str, Any]], exchange_rate: float | None,

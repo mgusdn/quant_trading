@@ -1,0 +1,38 @@
+"""개인 맞춤 포트폴리오 프로필 로컬 저장소.
+
+설문과 사용자 자산군 분류에는 개인 재무 정보가 포함되므로 data/ 아래의 git 제외 파일에
+보관한다. 프로필 하나만 쓰는 로컬 전용 앱이라 단일 JSON 객체로 충분하다.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_profile.json"
+
+
+def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
+    path = Path(path)
+    if not path.exists():
+        return None
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("저장된 포트폴리오 프로필 형식이 올바르지 않아요.")
+    return value
+
+
+def save(profile: dict[str, Any], path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    return profile
+
+
+def mark_reviewed(reviewed_at: str, path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
+    profile = load(path)
+    if profile is None:
+        raise ValueError("먼저 투자 프로필을 저장하세요.")
+    profile["last_reviewed_at"] = reviewed_at
+    return save(profile, path)

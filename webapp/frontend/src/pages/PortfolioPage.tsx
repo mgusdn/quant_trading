@@ -1,0 +1,525 @@
+import { useEffect, useState } from "react"
+import { ApiError, api } from "../api"
+import type {
+  AssetClass,
+  PortfolioPlanResponse,
+  PortfolioProfile,
+  PortfolioProfileResponse,
+  RiskLevel,
+} from "../types"
+
+
+const ASSET_ORDER: AssetClass[] = ["equity", "bond", "gold", "cash"]
+const ASSET_LABEL: Record<AssetClass, string> = {
+  equity: "주식", bond: "채권", gold: "금", cash: "현금",
+}
+const RISK_LABEL: Record<RiskLevel, string> = {
+  defensive: "방어형", moderate: "중간형", aggressive: "공격형",
+}
+const REGIME_LABEL = {
+  risk_on: "위험선호", neutral: "중립", risk_off: "위험회피", unavailable: "데이터 확인 필요",
+}
+
+const DEFAULT_PROFILE: PortfolioProfile = {
+  schema_version: 1,
+  age: 23,
+  primary_goal: "장기 자산 형성",
+  horizon_years: 20,
+  near_term_funds_separated: false,
+  emergency_fund_months: 0,
+  income_stability: "variable",
+  debt_status: "none",
+  max_loss_tolerance: "up_to_10",
+  loss_reaction: "sell_some",
+  experience_level: "none",
+  confirmed_risk_level: null,
+  classification_overrides: {},
+}
+
+function message(error: unknown): string {
+  return error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error)
+}
+
+function formatWon(value: number | undefined): string {
+  return value === undefined ? "—" : `${Math.round(value).toLocaleString("ko-KR")}원`
+}
+
+function AllocationTable({ plan }: { plan: PortfolioPlanResponse }) {
+  return (
+    <div className="allocation-list">
+      {ASSET_ORDER.map((asset) => {
+        const strategic = plan.allocation.strategic[asset]
+        const tilt = plan.allocation.tilt[asset]
+        const final = plan.allocation.final[asset]
+        return (
+          <div className="allocation-row" key={asset}>
+            <div className="allocation-row-head">
+              <strong>{ASSET_LABEL[asset]}</strong>
+              <span>
+                기본 {strategic.toFixed(0)}%
+                {tilt !== 0 && <em className={tilt > 0 ? "rise" : "fall"}> {tilt > 0 ? "+" : ""}{tilt}%p</em>}
+                <b>{final.toFixed(0)}%</b>
+              </span>
+            </div>
+            <div className="allocation-track" aria-label={`${ASSET_LABEL[asset]} 최종 ${final}%`}>
+              <span className={`allocation-fill ${asset}`} style={{ width: `${final}%` }} />
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function ProfileForm({
+  value,
+  assessment,
+  saving,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  value: PortfolioProfile
+  assessment: PortfolioProfileResponse["assessment"]
+  saving: boolean
+  onChange: (next: PortfolioProfile) => void
+  onSave: () => void
+  onCancel?: () => void
+}) {
+  const set = <K extends keyof PortfolioProfile>(key: K, next: PortfolioProfile[K]) => {
+    const changed = { ...value, [key]: next }
+    if (key !== "confirmed_risk_level" && key !== "classification_overrides") {
+      changed.confirmed_risk_level = null
+    }
+    onChange(changed)
+  }
+  const recommendedIndex = assessment
+    ? (["defensive", "moderate", "aggressive"] as RiskLevel[]).indexOf(assessment.recommended_risk_level)
+    : 2
+
+  return (
+    <div className="card portfolio-form-card">
+      <div className="card-title">
+        <span>투자 프로필 설문</span>
+        <span className="hint">약 2분 · 이 기기에만 저장</span>
+      </div>
+      <div className="field-grid portfolio-field-grid">
+        <div className="field">
+          <label htmlFor="portfolio-age">나이</label>
+          <input id="portfolio-age" type="number" min={18} max={100} value={value.age}
+            onChange={(e) => set("age", Number(e.target.value))} />
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-goal">주요 투자 목표</label>
+          <input id="portfolio-goal" value={value.primary_goal}
+            onChange={(e) => set("primary_goal", e.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-horizon">투자 기간</label>
+          <select id="portfolio-horizon" value={value.horizon_years}
+            onChange={(e) => set("horizon_years", Number(e.target.value))}>
+            <option value={2}>3년 미만</option>
+            <option value={4}>3–4년</option>
+            <option value={7}>5–9년</option>
+            <option value={15}>10–19년</option>
+            <option value={20}>20년 이상</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-emergency">비상금 보유 기간</label>
+          <select id="portfolio-emergency" value={value.emergency_fund_months}
+            onChange={(e) => set("emergency_fund_months", Number(e.target.value))}>
+            <option value={0}>없음</option>
+            <option value={2}>3개월 미만</option>
+            <option value={4}>3–5개월</option>
+            <option value={6}>6개월 이상</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-income">소득 안정성</label>
+          <select id="portfolio-income" value={value.income_stability}
+            onChange={(e) => set("income_stability", e.target.value as PortfolioProfile["income_stability"])}>
+            <option value="unstable">불안정</option>
+            <option value="variable">변동적</option>
+            <option value="stable">안정적</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-debt">부채 상태</label>
+          <select id="portfolio-debt" value={value.debt_status}
+            onChange={(e) => set("debt_status", e.target.value as PortfolioProfile["debt_status"])}>
+            <option value="none">고금리 부채 없음</option>
+            <option value="manageable">관리 가능한 부채 있음</option>
+            <option value="high_interest">카드론·리볼빙 등 고금리 부채</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-loss">감당할 수 있는 최대 손실</label>
+          <select id="portfolio-loss" value={value.max_loss_tolerance}
+            onChange={(e) => set("max_loss_tolerance", e.target.value as PortfolioProfile["max_loss_tolerance"])}>
+            <option value="up_to_10">10% 이하</option>
+            <option value="up_to_25">11–25%</option>
+            <option value="over_25">25% 초과</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-reaction">20% 하락하면 할 행동</label>
+          <select id="portfolio-reaction" value={value.loss_reaction}
+            onChange={(e) => set("loss_reaction", e.target.value as PortfolioProfile["loss_reaction"])}>
+            <option value="sell_all">전량 매도</option>
+            <option value="sell_some">일부 매도</option>
+            <option value="hold">그대로 보유</option>
+            <option value="buy_more">추가 매수</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-experience">투자 경험</label>
+          <select id="portfolio-experience" value={value.experience_level}
+            onChange={(e) => set("experience_level", e.target.value as PortfolioProfile["experience_level"])}>
+            <option value="none">없음</option>
+            <option value="under_3y">3년 미만</option>
+            <option value="over_3y">3년 이상</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-confirmed">확정 위험등급</label>
+          <select id="portfolio-confirmed" value={value.confirmed_risk_level ?? ""}
+            onChange={(e) => set("confirmed_risk_level", (e.target.value || null) as RiskLevel | null)}>
+            <option value="">추천 결과 그대로</option>
+            {(["defensive", "moderate", "aggressive"] as RiskLevel[]).map((risk, index) => (
+              <option key={risk} value={risk} disabled={index > recommendedIndex}>{RISK_LABEL[risk]}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+      <label className="portfolio-check">
+        <input type="checkbox" checked={value.near_term_funds_separated}
+          onChange={(e) => set("near_term_funds_separated", e.target.checked)} />
+        <span>비상금과 3년 안에 사용할 돈을 투자자금에서 분리했습니다.</span>
+      </label>
+      <div className="btn-row" style={{ marginTop: 18 }}>
+        <button className="btn" onClick={onSave} disabled={saving || !value.primary_goal.trim()}>
+          {saving ? <span className="spinner" /> : "분석하고 저장"}
+        </button>
+        {onCancel && <button className="btn btn-secondary" onClick={onCancel}>취소</button>}
+      </div>
+    </div>
+  )
+}
+
+export function PortfolioPage() {
+  const [profile, setProfile] = useState<PortfolioProfile>(DEFAULT_PROFILE)
+  const [assessment, setAssessment] = useState<PortfolioProfileResponse["assessment"]>(null)
+  const [plan, setPlan] = useState<PortfolioPlanResponse | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [includeAccount, setIncludeAccount] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const loadPlan = async (account = includeAccount) => {
+    const next = await api.portfolioPlan(account)
+    setPlan(next)
+    setAssessment(next.assessment)
+  }
+
+  useEffect(() => {
+    let active = true
+    api.portfolioProfile()
+      .then(async (response) => {
+        if (!active) return
+        if (response.profile) {
+          setProfile(response.profile)
+          setAssessment(response.assessment)
+          try {
+            const next = await api.portfolioPlan(false)
+            if (active) setPlan(next)
+          } catch (e) {
+            if (active) setError(message(e))
+          }
+        } else {
+          setEditing(true)
+        }
+      })
+      .catch((e) => active && setError(message(e)))
+      .finally(() => active && setLoading(false))
+    return () => { active = false }
+  }, [])
+
+  const saveProfile = async () => {
+    setWorking(true)
+    setError(null)
+    try {
+      const saved = await api.savePortfolioProfile(profile)
+      if (saved.profile) setProfile(saved.profile)
+      setAssessment(saved.assessment)
+      setEditing(false)
+      await loadPlan()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const refreshMarket = async () => {
+    setWorking(true)
+    setError(null)
+    try {
+      await api.refreshPortfolioMarket()
+      await loadPlan()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const completeReview = async () => {
+    setWorking(true)
+    setError(null)
+    try {
+      const response = await api.completePortfolioReview()
+      setProfile(response.profile)
+      await loadPlan()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const classify = async (symbol: string, asset: AssetClass) => {
+    const next = {
+      ...profile,
+      classification_overrides: { ...profile.classification_overrides, [symbol]: asset },
+    }
+    setProfile(next)
+    setWorking(true)
+    setError(null)
+    try {
+      const saved = await api.savePortfolioProfile(next)
+      if (saved.profile) setProfile(saved.profile)
+      await loadPlan(true)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  if (loading) return <div className="empty">포트폴리오 프로필을 불러오는 중...</div>
+
+  return (
+    <div className="page-enter">
+      <div className="page-header">
+        <div>
+          <span className="eyebrow">내 자산배분</span>
+          <h1>내 포트폴리오</h1>
+          <div className="page-sub">종목을 고르기 전에 내 상황에 맞는 자산군 비중과 조정 시점을 먼저 정합니다.</div>
+        </div>
+        {!editing && (
+          <div className="btn-row">
+            <button className="btn btn-secondary" onClick={() => setEditing(true)}>프로필 다시 평가</button>
+            <button className="btn btn-secondary" onClick={refreshMarket} disabled={working}>
+              {working ? <span className="spinner" /> : "시장 데이터 업데이트"}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {error && <div className="error-box" style={{ marginBottom: 16 }}>{error}</div>}
+
+      {editing && (
+        <ProfileForm value={profile} assessment={assessment} saving={working}
+          onChange={setProfile} onSave={saveProfile} onCancel={plan ? () => setEditing(false) : undefined} />
+      )}
+
+      {!editing && plan && (
+        <>
+          <div className={`portfolio-status ${plan.assessment.status === "ready" ? "ready" : "blocked"}`}>
+            <div>
+              <span className="eyebrow">투자 준비 상태</span>
+              <h2>{plan.assessment.status === "ready" ? "자산배분을 시작할 수 있어요" : "투자 전에 먼저 준비할 항목이 있어요"}</h2>
+            </div>
+            <span className={`badge lg ${plan.assessment.status === "ready" ? "accent" : "warning"}`}>
+              {RISK_LABEL[plan.assessment.confirmed_risk_level]}
+            </span>
+          </div>
+
+          {plan.assessment.blockers.length > 0 && (
+            <div className="card">
+              <div className="card-title"><span>먼저 할 일</span></div>
+              <ol className="portfolio-action-list">
+                {plan.assessment.blockers.map((item) => <li key={item}>{item}</li>)}
+              </ol>
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-title">
+              <span>위험등급 판정</span>
+              <span className="hint">능력과 성향 중 더 보수적인 결과</span>
+            </div>
+            <div className="stat-grid portfolio-score-grid">
+              <div className="stat">
+                <div className="stat-label">재무 감내능력</div>
+                <div className="stat-value">{plan.assessment.capacity_score}점 · {RISK_LABEL[plan.assessment.capacity_level]}</div>
+              </div>
+              <div className="stat">
+                <div className="stat-label">심리·경험</div>
+                <div className="stat-value">{plan.assessment.willingness_score}점 · {RISK_LABEL[plan.assessment.willingness_level]}</div>
+              </div>
+              <div className="stat">
+                <div className="stat-label">최종 등급</div>
+                <div className="stat-value">{RISK_LABEL[plan.assessment.confirmed_risk_level]}</div>
+              </div>
+            </div>
+            {plan.assessment.reasons.map((reason) => (
+              <div className="surface-note" key={reason} style={{ marginTop: 8 }}>
+                <span className="surface-note-dot" /><span>{reason}</span>
+              </div>
+            ))}
+          </div>
+
+          <div className="card">
+            <div className="card-title">
+              <span>최종 목표비중</span>
+              <span className={`badge ${plan.market_regime.regime === "risk_off" ? "warning" : "neutral"}`}>
+                시장 {REGIME_LABEL[plan.market_regime.regime]}
+              </span>
+            </div>
+            <AllocationTable plan={plan} />
+            <div className="surface-note" style={{ marginTop: 18 }}>
+              <span className="surface-note-dot" />
+              <span>{plan.market_regime.reason} {plan.market_regime.data_as_of && `(기준 ${plan.market_regime.data_as_of})`}</span>
+            </div>
+            <div className="hint" style={{ marginTop: 10 }}>{plan.market_regime.policy_note}</div>
+            {plan.market_regime.evidence.length > 0 && (
+              <div className="regime-evidence">
+                {plan.market_regime.evidence.map((row) => (
+                  <span key={row.month}>{row.month} · 종가 {row.close.toFixed(2)} / 10개월선 {row.sma_10m.toFixed(2)}</span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="card">
+            <div className="card-title">
+              <span>분기 리밸런싱</span>
+              <span className={`badge ${plan.review.is_due ? "accent" : "neutral"}`}>
+                {plan.review.is_due ? "점검할 때예요" : `다음 점검 ${plan.review.next_review_date}`}
+              </span>
+            </div>
+            <label className="portfolio-check compact">
+              <input type="checkbox" checked={includeAccount}
+                onChange={(e) => setIncludeAccount(e.target.checked)} />
+              <span>토스 계좌를 포함해 현재 비중과 참고금액 계산</span>
+            </label>
+            <div className="btn-row" style={{ margin: "14px 0" }}>
+              <button className="btn btn-secondary" disabled={working} onClick={() => {
+                setWorking(true); setError(null)
+                loadPlan(includeAccount).catch((e) => setError(message(e))).finally(() => setWorking(false))
+              }}>현재 상태 다시 계산</button>
+              {plan.review.is_due && (
+                <button className="btn" disabled={working} onClick={completeReview}>분기 점검 완료</button>
+              )}
+            </div>
+
+            {!plan.account && <div className="empty">계좌를 제외한 목표 포트폴리오만 보고 있어요.</div>}
+            {plan.account && !plan.account.connected && (
+              <div className="surface-note"><span className="surface-note-dot" /><span>
+                토스 계좌를 연결하지 못했어요. 목표비중은 그대로 사용할 수 있어요.<br />{plan.account.error}
+              </span></div>
+            )}
+            {plan.account?.connected && (
+              <>
+                <div className="hint" style={{ marginBottom: 10 }}>
+                  분석 대상 총액 {formatWon(plan.account.total_value_krw)} · 목표에서 5%p 이상 벗어난 자산군만 표시
+                </div>
+                <div className="table-wrap mobile-cards">
+                  <table>
+                    <thead><tr><th>자산군</th><th>현재</th><th>목표</th><th>차이</th><th>참고 행동</th></tr></thead>
+                    <tbody>
+                      {ASSET_ORDER.map((asset) => {
+                        const current = plan.account?.current_weights?.[asset] ?? 0
+                        const target = plan.allocation.final[asset]
+                        const suggestion = plan.account?.suggestions?.find((row) => row.asset_class === asset)
+                        return (
+                          <tr key={asset}>
+                            <td data-label="자산군">{ASSET_LABEL[asset]}</td>
+                            <td data-label="현재">{current.toFixed(1)}%</td>
+                            <td data-label="목표">{target.toFixed(1)}%</td>
+                            <td data-label="차이" className={current > target ? "rise" : current < target ? "fall" : ""}>
+                              {current - target > 0 ? "+" : ""}{(current - target).toFixed(1)}%p
+                            </td>
+                            <td data-label="참고 행동">
+                              {suggestion
+                                ? `${suggestion.action === "INCREASE" ? "늘리기" : "줄이기"} ${formatWon(suggestion.amount_krw)}${suggestion.preferred_symbol ? ` · ${suggestion.preferred_symbol} 예시` : ""}`
+                                : <span className="hint">허용 범위</span>}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {plan.account.warnings?.map((warning) => (
+                  <div className="surface-note" key={warning} style={{ marginTop: 8 }}>
+                    <span className="surface-note-dot" /><span>{warning}</span>
+                  </div>
+                ))}
+                {(plan.account.unclassified?.length ?? 0) > 0 && (
+                  <div className="classification-box">
+                    <strong>미분류 보유자산</strong>
+                    <p className="hint">자산군을 지정하면 잘못된 비중 계산 없이 리밸런싱 제안을 다시 만들어요.</p>
+                    {plan.account.unclassified?.map((item) => (
+                      <label className="classification-row" key={item.symbol}>
+                        <span>{item.name ?? item.symbol} <small>{item.symbol}</small></span>
+                        <select defaultValue="" disabled={working}
+                          onChange={(e) => e.target.value && classify(item.symbol, e.target.value as AssetClass)}>
+                          <option value="">자산군 선택</option>
+                          {ASSET_ORDER.map((asset) => <option value={asset} key={asset}>{ASSET_LABEL[asset]}</option>)}
+                        </select>
+                      </label>
+                    ))}
+                  </div>
+                )}
+                {plan.account.connected && !plan.account.actionable && (plan.account.unclassified?.length ?? 0) === 0 && (
+                  <div className="empty">투자 준비 항목을 해결하고 분기 점검일이 되면 금액 제안을 표시해요.</div>
+                )}
+              </>
+            )}
+          </div>
+
+          {plan.instruments.length > 0 && (
+            <div className="card">
+              <div className="card-title">
+                <span>자산군별 ETF 예시</span>
+                <span className="hint">미국 우선 · 국내 대안</span>
+              </div>
+              <div className="instrument-grid">
+                {ASSET_ORDER.map((asset) => (
+                  <div className="instrument-card" key={asset}>
+                    <strong>{ASSET_LABEL[asset]}</strong>
+                    {plan.instruments.filter((item) => item.asset_class === asset).map((item) => (
+                      <a href={item.url} target="_blank" rel="noreferrer" key={item.symbol}>
+                        <span><b>{item.symbol}</b> · {item.name}</span>
+                        <small>{item.market === "US" ? "미국 우선" : "국내 대안"} · {item.note}</small>
+                      </a>
+                    ))}
+                    {asset === "cash" && <small>원화·달러 현금 보유도 현금 비중으로 계산해요.</small>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="surface-note portfolio-disclaimer">
+            <span className="surface-note-dot" /><span>{plan.disclaimer}</span>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

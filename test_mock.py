@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, cache, notify_telegram, order, rebalance, screen, tax
+from toss import TossClient, market, account, backtest, cache, notify_telegram, order, portfolio, rebalance, screen, tax
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
@@ -316,6 +316,198 @@ def test_rebalance_compute_plan_treats_new_symbol_as_zero_current_weight():
     assert by_symbol["069500"]["action"] == "BUY"
     assert by_symbol["069500"]["current_pct"] == 0.0
     print("✅ rebalance.compute_rebalance_plan: holdings에 없는 신규 종목 현재비중 0% 취급 OK")
+
+
+def _portfolio_profile(**overrides):
+    value = {
+        "schema_version": 1,
+        "age": 23,
+        "primary_goal": "장기 자산 형성",
+        "horizon_years": 25,
+        "near_term_funds_separated": True,
+        "emergency_fund_months": 6,
+        "income_stability": "stable",
+        "debt_status": "none",
+        "max_loss_tolerance": "over_25",
+        "loss_reaction": "hold",
+        "experience_level": "none",
+        "confirmed_risk_level": None,
+        "classification_overrides": {},
+    }
+    value.update(overrides)
+    return value
+
+
+def test_portfolio_assessment_uses_more_conservative_axis_and_blocks_upward_override():
+    novice = portfolio.assess_profile(_portfolio_profile())
+    assert novice["capacity_level"] == "aggressive"
+    assert novice["willingness_level"] == "moderate"
+    assert novice["recommended_risk_level"] == "moderate"
+
+    experienced = portfolio.assess_profile(_portfolio_profile(experience_level="over_3y"))
+    assert experienced["recommended_risk_level"] == "aggressive"
+
+    try:
+        portfolio.assess_profile(_portfolio_profile(confirmed_risk_level="aggressive"))
+        raise AssertionError("추천보다 높은 등급은 거부해야 해요")
+    except ValueError as e:
+        assert "올릴 수 없" in str(e)
+    print("✅ portfolio.assess_profile: 감내능력/성향 중 보수적 등급 + 상향 선택 거부 OK")
+
+
+def test_portfolio_assessment_score_boundaries():
+    capacity_cases = [
+        (_portfolio_profile(age=60, horizon_years=4, emergency_fund_months=6), 0, "defensive"),
+        (_portfolio_profile(age=45, horizon_years=4, emergency_fund_months=6), 1, "moderate"),
+        (_portfolio_profile(age=30, horizon_years=20, emergency_fund_months=4,
+                            income_stability="variable"), 4, "moderate"),
+        (_portfolio_profile(age=30, horizon_years=20, emergency_fund_months=6,
+                            income_stability="variable"), 5, "aggressive"),
+    ]
+    for profile_value, score, level in capacity_cases:
+        result = portfolio.assess_profile(profile_value)
+        assert result["capacity_score"] == score
+        assert result["capacity_level"] == level
+
+    willingness_cases = [
+        ({"max_loss_tolerance": "up_to_10", "loss_reaction": "sell_all", "experience_level": "none"}, 0, "defensive"),
+        ({"max_loss_tolerance": "over_25", "loss_reaction": "sell_all", "experience_level": "none"}, 2, "defensive"),
+        ({"max_loss_tolerance": "up_to_25", "loss_reaction": "sell_some", "experience_level": "under_3y"}, 3, "moderate"),
+        ({"max_loss_tolerance": "over_25", "loss_reaction": "hold", "experience_level": "none"}, 4, "moderate"),
+        ({"max_loss_tolerance": "over_25", "loss_reaction": "hold", "experience_level": "under_3y"}, 5, "aggressive"),
+    ]
+    for overrides, score, level in willingness_cases:
+        result = portfolio.assess_profile(_portfolio_profile(**overrides))
+        assert result["willingness_score"] == score
+        assert result["willingness_level"] == level
+    print("✅ portfolio.assess_profile: 재무·심리 점수 모든 등급 경계값 OK")
+
+
+def test_portfolio_assessment_preparation_blockers_disable_ready_status():
+    result = portfolio.assess_profile(_portfolio_profile(
+        horizon_years=2, emergency_fund_months=1,
+        near_term_funds_separated=False, debt_status="high_interest",
+    ))
+    assert result["status"] == "action_required"
+    assert len(result["blockers"]) == 4
+    print("✅ portfolio.assess_profile: 단기자금/기간/비상금/고금리부채 준비 단계 OK")
+
+
+def test_portfolio_allocations_sum_to_100_for_every_profile_and_regime():
+    for risk in portfolio.RISK_LEVELS:
+        for regime in portfolio.REGIME_TILTS:
+            allocation = portfolio.target_allocation(risk, regime)
+            assert abs(sum(allocation["final"].values()) - 100.0) < 1e-9
+            assert all(value >= 0 for value in allocation["final"].values())
+    aggressive_on = portfolio.target_allocation("aggressive", "risk_on")
+    assert aggressive_on["final"] == {"equity": 85.0, "bond": 7.0, "gold": 3.0, "cash": 5.0}
+    print("✅ portfolio.target_allocation: 모든 등급/국면 합 100% + 음수 없음 OK")
+
+
+def test_portfolio_market_regime_uses_completed_months_and_ignores_current_month():
+    months = [
+        (2025, 10), (2025, 11), (2025, 12), (2026, 1), (2026, 2), (2026, 3),
+        (2026, 4), (2026, 5), (2026, 6), (2026, 7), (2026, 8),
+    ]
+    candles = [
+        {"timestamp": f"{year:04d}-{month:02d}-28T00:00:00+00:00", "closePrice": 100 + i * 10}
+        for i, (year, month) in enumerate(months)
+    ]
+    # 진행 중인 9월의 급락은 판정에 들어가면 안 된다.
+    candles.append({"timestamp": "2026-09-02T00:00:00+00:00", "closePrice": 1})
+    result = portfolio.analyze_market_regime(candles, as_of=date(2026, 9, 4))
+    assert result["regime"] == "risk_on"
+    assert result["data_as_of"] == "2026-08-28"
+    assert [row["month"] for row in result["evidence"]] == ["2026-07", "2026-08"]
+
+    stale = portfolio.analyze_market_regime(candles[:-2], as_of=date(2026, 9, 4))
+    assert stale["regime"] == "unavailable" and stale["is_stale"] is True
+
+    # 마지막 두 달이 서로 다른 쪽이면 중립이며, 현재 달과 미래 데이터는 무시한다.
+    mixed = [dict(row) for row in candles[:-1]]
+    mixed[-1]["closePrice"] = 1
+    mixed.extend([
+        {"timestamp": "2026-09-30T00:00:00+00:00", "closePrice": 9999},
+        {"timestamp": "2027-01-31T00:00:00+00:00", "closePrice": 9999},
+    ])
+    neutral = portfolio.analyze_market_regime(mixed, as_of=date(2026, 9, 4))
+    assert neutral["regime"] == "neutral"
+    assert [row["month"] for row in neutral["evidence"]] == ["2026-07", "2026-08"]
+    print("✅ portfolio.analyze_market_regime: 완료 월만 사용 + 두 달 확인 + 오래된 데이터 차단 OK")
+
+
+def test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning():
+    months = [
+        (2025, 1), (2025, 2), (2025, 3), (2025, 4), (2025, 5), (2025, 6),
+        (2025, 7), (2025, 8), (2025, 9), (2025, 10), (2025, 11), (2025, 12),
+        (2026, 1), (2026, 2),
+    ]
+    closes = [100] * 9 + [110, 120, 80, 70, 75]
+    candles = [
+        {"timestamp": f"{year:04d}-{month:02d}-28T00:00:00+00:00", "closePrice": close}
+        for (year, month), close in zip(months, closes)
+    ]
+    # 진행 중인 달 급등은 직전 신호와 성과 양쪽에서 빠져야 한다.
+    candles.append({"timestamp": "2026-03-01T00:00:00+00:00", "closePrice": 9999})
+    result = portfolio.evaluate_market_overlay(candles, "moderate", as_of=date(2026, 3, 4))
+    assert result["observation_months"] == 3
+    assert result["data_to"] == "2026-02"
+    assert result["baseline"]["turnover_pct"] == 0
+    assert result["overlay"]["turnover_pct"] > 0
+    assert result["baseline"]["max_drawdown_pct"] >= 0
+    assert result["overlay"]["max_drawdown_pct"] >= 0
+    assert "최적화" in result["assumption"]
+    print("✅ portfolio.evaluate_market_overlay: 기본비중 대비 MDD·회전율 별도 비교 + 미래참조 없음 OK")
+
+
+def test_portfolio_account_classification_threshold_and_safety_blocks():
+    target = {"equity": 50.0, "bond": 25.0, "gold": 15.0, "cash": 10.0}
+    holdings = [
+        {"symbol": "AAPL", "name": "Apple", "quantity": "5", "lastPrice": "10", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "25", "lastPrice": "1", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "15", "lastPrice": "1", "currency": "KRW"},
+    ]
+    exact = portfolio.analyze_account(
+        holdings, 10, 0, None, target, security_types={"AAPL": "STOCK"}, threshold_pct=5,
+    )
+    assert exact["actionable"] is True
+    # 주식 50%로 목표와 같고 나머지도 목표와 같아 제안이 없다.
+    assert exact["suggestions"] == []
+    assert any("AAPL" in warning and "집중도" in warning for warning in exact["warnings"])
+
+    drift_holdings = [{"symbol": "AAPL", "quantity": "55", "lastPrice": "1", "currency": "KRW"}]
+    drift = portfolio.analyze_account(
+        drift_holdings, 45, 0, None,
+        {"equity": 50.0, "bond": 0.0, "gold": 0.0, "cash": 50.0},
+        security_types={"AAPL": "STOCK"}, threshold_pct=5,
+    )
+    assert len(drift["suggestions"]) == 2
+    assert all(abs(abs(row["diff_pct"]) - 5) < 1e-9 for row in drift["suggestions"])
+
+    unknown = portfolio.analyze_account(
+        [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None, target, security_types={"MYSTERY": "ETF"},
+    )
+    assert unknown["actionable"] is False
+    assert unknown["suggestions"] == [] and unknown["unclassified"][0]["symbol"] == "MYSTERY"
+
+    fx_failed = portfolio.analyze_account(
+        [{"symbol": "AAPL", "quantity": "1", "lastPrice": "100", "currency": "USD"}],
+        1000, 10, None, target, security_types={"AAPL": "STOCK"},
+    )
+    assert fx_failed["actionable"] is False and fx_failed["excluded_symbols"] == ["AAPL"]
+    assert any("환율" in warning for warning in fx_failed["warnings"])
+
+    empty = portfolio.analyze_account([], 0, 0, None, target)
+    assert empty["total_value_krw"] == 0 and empty["suggestions"] == []
+    assert empty["actionable"] is False
+
+    paused = portfolio.analyze_account(
+        holdings, 10, 0, None, target,
+        security_types={"AAPL": "STOCK"}, can_rebalance=False,
+    )
+    assert paused["suggestions"] == [] and paused["actionable"] is False
+    print("✅ portfolio.analyze_account: 일반주/ETF/현금/환율 실패/빈 계좌/제안 차단 OK")
 
 
 def test_sma():
@@ -2368,6 +2560,13 @@ if __name__ == "__main__":
     test_rebalance_compute_plan_rejects_target_weights_not_summing_to_one()
     test_rebalance_compute_plan_excludes_diffs_within_threshold()
     test_rebalance_compute_plan_treats_new_symbol_as_zero_current_weight()
+    test_portfolio_assessment_uses_more_conservative_axis_and_blocks_upward_override()
+    test_portfolio_assessment_score_boundaries()
+    test_portfolio_assessment_preparation_blockers_disable_ready_status()
+    test_portfolio_allocations_sum_to_100_for_every_profile_and_regime()
+    test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
+    test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
+    test_portfolio_account_classification_threshold_and_safety_blocks()
     test_sma()
     test_ma_crossover_round_trip()
     test_ma_crossover_fees_and_slippage_reduce_return()

@@ -102,7 +102,7 @@ export function AccountPage({
   const items = holdings.data?.items ?? []
   const anyLoading = holdings.loading || buyingPower.loading
   const anyError = holdings.error || buyingPower.error
-  const diagnosis = buildDiagnosis(items, buyingPower.data, holdings.data?.marketValue?.amount)
+  const diagnosis = buildDiagnosis(items, buyingPower.data ?? undefined, holdings.data?.marketValue?.amount)
 
   return (
     <div className="page-enter">

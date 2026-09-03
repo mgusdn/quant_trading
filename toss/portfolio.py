@@ -1,0 +1,567 @@
+"""개인 맞춤 자산배분 엔진.
+
+설문 응답, 캐시된 VT 일봉, 선택적으로 연결한 계좌 보유내역을 받아 설명 가능한
+목표 비중과 리밸런싱 *제안*만 만든다. 네트워크 호출과 주문 실행은 이 모듈에 없다.
+"""
+from __future__ import annotations
+
+from calendar import monthrange
+from datetime import date, datetime
+from typing import Any
+
+
+RISK_LEVELS = ("defensive", "moderate", "aggressive")
+ASSET_CLASSES = ("equity", "bond", "gold", "cash")
+
+RISK_LABELS = {
+    "defensive": "방어형",
+    "moderate": "중간형",
+    "aggressive": "공격형",
+}
+
+MARKET_POLICY_NOTE = (
+    "10개월 이동평균은 이미 나온 가격을 보는 후행 규칙이라 급변에 늦을 수 있고, "
+    "횡보장에서는 비중을 되돌리는 휩쏘가 반복될 수 있어요. 시장 예측이나 수익 보장 규칙이 아니에요."
+)
+ASSET_LABELS = {
+    "equity": "주식",
+    "bond": "채권",
+    "gold": "금",
+    "cash": "현금",
+}
+
+BASE_ALLOCATIONS: dict[str, dict[str, float]] = {
+    "defensive": {"equity": 35.0, "bond": 40.0, "gold": 10.0, "cash": 15.0},
+    "moderate": {"equity": 60.0, "bond": 25.0, "gold": 10.0, "cash": 5.0},
+    "aggressive": {"equity": 80.0, "bond": 10.0, "gold": 5.0, "cash": 5.0},
+}
+
+REGIME_TILTS: dict[str, dict[str, float]] = {
+    "risk_on": {"equity": 5.0, "bond": -3.0, "gold": -2.0, "cash": 0.0},
+    "neutral": {asset: 0.0 for asset in ASSET_CLASSES},
+    "risk_off": {"equity": -5.0, "bond": 3.0, "gold": 2.0, "cash": 0.0},
+    "unavailable": {asset: 0.0 for asset in ASSET_CLASSES},
+}
+
+# 상품을 자동 선택하지 않고, 자산군 분류와 "구현 예시"에만 쓰는 고정 레지스트리다.
+# 상품 정보가 바뀔 수 있으므로 확인일과 공식 페이지를 함께 둔다.
+INSTRUMENTS: list[dict[str, Any]] = [
+    {
+        "asset_class": "equity", "market": "US", "symbol": "VT",
+        "name": "Vanguard Total World Stock ETF", "primary": True,
+        "verified_at": "2026-09-04",
+        "url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
+        "note": "미국을 포함한 전 세계 주식시장에 분산하는 예시예요.",
+    },
+    {
+        "asset_class": "bond", "market": "US", "symbol": "BND",
+        "name": "Vanguard Total Bond Market ETF", "primary": True,
+        "verified_at": "2026-09-04",
+        "url": "https://investor.vanguard.com/investment-products/etfs/profile/bnd",
+        "note": "미국 투자등급 채권시장에 폭넓게 분산하는 예시예요.",
+    },
+    {
+        "asset_class": "gold", "market": "US", "symbol": "IAU",
+        "name": "iShares Gold Trust", "primary": True,
+        "verified_at": "2026-09-04",
+        "url": "https://www.ishares.com/us/products/239561/ishares-gold-trust-fund",
+        "note": "금 현물 가격 노출을 위한 예시예요.",
+    },
+    {
+        "asset_class": "cash", "market": "US", "symbol": "SGOV",
+        "name": "iShares 0-3 Month Treasury Bond ETF", "primary": True,
+        "verified_at": "2026-09-04",
+        "url": "https://www.ishares.com/us/products/314116/ishares-0-3-month-treasury-bond-etf",
+        "note": "현금 자체가 아니라 초단기 미국 국채 ETF인 현금성 대안이에요.",
+    },
+    {
+        "asset_class": "equity", "market": "KR", "symbol": "379800",
+        "name": "KODEX 미국S&P500", "primary": False,
+        "verified_at": "2026-09-04",
+        "url": "https://www.samsungfund.com/etf/product/view.do?id=2ETFE4",
+        "note": "VT와 달리 미국 대형주 중심이라 동일한 상품은 아니에요.",
+    },
+    {
+        "asset_class": "bond", "market": "KR", "symbol": "273130",
+        "name": "KODEX 종합채권(AA-이상) 액티브", "primary": False,
+        "verified_at": "2026-09-04",
+        "url": "https://www.samsungfund.com/etf/product/view.do?id=2ETF88",
+        "note": "국내 우량채권에 투자하는 대안 예시예요.",
+    },
+    {
+        "asset_class": "gold", "market": "KR", "symbol": "411060",
+        "name": "ACE KRX금현물", "primary": False,
+        "verified_at": "2026-09-04",
+        "url": "https://kind.krx.co.kr/disclosure/etfisudetail.do?method=searchEtfIsuSummary&strIsurCd=41106",
+        "note": "원화 환산 KRX 금현물지수를 추종하는 대안 예시예요.",
+    },
+]
+
+INSTRUMENT_ASSET_CLASS = {str(i["symbol"]): str(i["asset_class"]) for i in INSTRUMENTS}
+
+
+def _risk_from_score(score: int, thresholds: tuple[int, int]) -> str:
+    if score <= thresholds[0]:
+        return "defensive"
+    if score <= thresholds[1]:
+        return "moderate"
+    return "aggressive"
+
+
+def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    """설문을 재무 감내능력과 심리·경험으로 나눠 보수적으로 합친다."""
+    age = int(profile["age"])
+    horizon = int(profile["horizon_years"])
+    emergency = float(profile["emergency_fund_months"])
+    if not 18 <= age <= 100:
+        raise ValueError("age 는 18~100 사이여야 해요.")
+    if not 0 <= horizon <= 80:
+        raise ValueError("horizon_years 는 0~80 사이여야 해요.")
+    if emergency < 0:
+        raise ValueError("emergency_fund_months 는 0 이상이어야 해요.")
+
+    income = str(profile["income_stability"])
+    debt = str(profile["debt_status"])
+    loss = str(profile["max_loss_tolerance"])
+    reaction = str(profile["loss_reaction"])
+    experience = str(profile["experience_level"])
+    if income not in {"unstable", "variable", "stable"}:
+        raise ValueError("income_stability 값이 올바르지 않아요.")
+    if debt not in {"none", "manageable", "high_interest"}:
+        raise ValueError("debt_status 값이 올바르지 않아요.")
+    if loss not in {"up_to_10", "up_to_25", "over_25"}:
+        raise ValueError("max_loss_tolerance 값이 올바르지 않아요.")
+    if reaction not in {"sell_all", "sell_some", "hold", "buy_more"}:
+        raise ValueError("loss_reaction 값이 올바르지 않아요.")
+    if experience not in {"none", "under_3y", "over_3y"}:
+        raise ValueError("experience_level 값이 올바르지 않아요.")
+
+    capacity_parts = {
+        "age": 2 if age <= 29 else 1 if age <= 44 else 0 if age <= 59 else -1,
+        "horizon": -2 if horizon <= 4 else -1 if horizon <= 9 else 1 if horizon <= 19 else 2,
+        "emergency_fund": 1 if emergency >= 6 else 0,
+        "income_stability": {"unstable": -2, "variable": 0, "stable": 1}[income],
+        "debt": {"none": 1, "manageable": -1, "high_interest": 0}[debt],
+    }
+    willingness_parts = {
+        "max_loss_tolerance": {"up_to_10": 0, "up_to_25": 1, "over_25": 2}[loss],
+        "loss_reaction": {"sell_all": 0, "sell_some": 1, "hold": 2, "buy_more": 2}[reaction],
+        "experience": {"none": 0, "under_3y": 1, "over_3y": 2}[experience],
+    }
+    capacity_score = sum(capacity_parts.values())
+    willingness_score = sum(willingness_parts.values())
+    capacity_level = _risk_from_score(capacity_score, (0, 4))
+    willingness_level = _risk_from_score(willingness_score, (2, 4))
+    recommended = RISK_LEVELS[min(RISK_LEVELS.index(capacity_level), RISK_LEVELS.index(willingness_level))]
+
+    blockers: list[str] = []
+    if not bool(profile.get("near_term_funds_separated", False)):
+        blockers.append("3년 안에 쓸 돈과 비상금을 투자자금에서 먼저 분리하세요.")
+    if horizon < 3:
+        blockers.append("투자기간이 3년 미만이면 이 자산배분 서비스보다 원금 변동이 작은 수단을 먼저 검토하세요.")
+    if emergency < 3:
+        blockers.append("최소 3개월치 비상금을 먼저 마련하세요.")
+    if debt == "high_interest":
+        blockers.append("카드론·리볼빙 등 고금리 부채를 먼저 줄이세요.")
+
+    confirmed = profile.get("confirmed_risk_level") or recommended
+    if confirmed not in RISK_LEVELS:
+        raise ValueError("confirmed_risk_level 값이 올바르지 않아요.")
+    if RISK_LEVELS.index(str(confirmed)) > RISK_LEVELS.index(recommended):
+        raise ValueError(
+            f"추천 등급({RISK_LABELS[recommended]})보다 높은 위험등급으로 올릴 수 없어요. "
+            "재무 상황이나 설문 응답을 다시 확인하세요."
+        )
+
+    reasons = [
+        f"재무 감내능력 {capacity_score}점 → {RISK_LABELS[capacity_level]}",
+        f"심리·경험 {willingness_score}점 → {RISK_LABELS[willingness_level]}",
+        f"둘 중 더 보수적인 {RISK_LABELS[recommended]}을 추천했어요.",
+    ]
+    if confirmed != recommended:
+        reasons.append(f"사용자가 위험등급을 {RISK_LABELS[confirmed]}으로 낮췄어요.")
+
+    return {
+        "status": "action_required" if blockers else "ready",
+        "blockers": blockers,
+        "capacity_score": capacity_score,
+        "capacity_parts": capacity_parts,
+        "capacity_level": capacity_level,
+        "willingness_score": willingness_score,
+        "willingness_parts": willingness_parts,
+        "willingness_level": willingness_level,
+        "recommended_risk_level": recommended,
+        "confirmed_risk_level": confirmed,
+        "reasons": reasons,
+    }
+
+
+def target_allocation(risk_level: str, regime: str = "neutral") -> dict[str, Any]:
+    if risk_level not in BASE_ALLOCATIONS:
+        raise ValueError(f"risk_level 은 {RISK_LEVELS} 중 하나여야 해요.")
+    if regime not in REGIME_TILTS:
+        raise ValueError("regime 값이 올바르지 않아요.")
+    strategic = BASE_ALLOCATIONS[risk_level].copy()
+    tilt = REGIME_TILTS[regime].copy()
+    final = {asset: strategic[asset] + tilt[asset] for asset in ASSET_CLASSES}
+    if any(value < 0 for value in final.values()) or abs(sum(final.values()) - 100.0) > 1e-9:
+        raise AssertionError("최종 목표비중 계산 결과가 올바르지 않아요.")
+    return {"strategic": strategic, "tilt": tilt, "final": final}
+
+
+def _parse_timestamp(value: Any) -> datetime:
+    raw = str(value or "").replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"캔들 timestamp 형식이 올바르지 않아요: {value}") from exc
+
+
+def _previous_month(day: date) -> tuple[int, int]:
+    return (day.year - 1, 12) if day.month == 1 else (day.year, day.month - 1)
+
+
+def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = None) -> dict[str, Any]:
+    """완료된 월말 종가와 10개월 SMA 두 번으로 VT 국면을 판정한다.
+
+    진행 중인 달의 캔들은 버리고, 최신 완료 월 데이터가 없으면 오래된 신호를 적용하지 않는다.
+    """
+    as_of = as_of or date.today()
+    current_month = (as_of.year, as_of.month)
+    month_ends: dict[tuple[int, int], tuple[datetime, float]] = {}
+    for candle in sorted(candles, key=lambda c: str(c.get("timestamp", ""))):
+        timestamp = _parse_timestamp(candle.get("timestamp"))
+        key = (timestamp.year, timestamp.month)
+        if key >= current_month:
+            continue
+        try:
+            close = float(candle["closePrice"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("VT 캔들의 closePrice 를 숫자로 읽을 수 없어요.") from exc
+        prior = month_ends.get(key)
+        if prior is None or timestamp > prior[0]:
+            month_ends[key] = (timestamp, close)
+
+    ordered = [(key, *month_ends[key]) for key in sorted(month_ends)]
+    expected = _previous_month(as_of)
+    if not ordered:
+        return _unavailable_regime("VT 월말 데이터가 없어요.")
+    if ordered[-1][0] != expected:
+        return _unavailable_regime(
+            f"최신 완료 월({expected[0]}-{expected[1]:02d}) 데이터가 없어 시장 조정을 적용하지 않았어요.",
+            data_as_of=ordered[-1][1].date().isoformat(),
+        )
+    if len(ordered) < 11:
+        return _unavailable_regime(
+            f"10개월 추세를 두 번 확인하려면 완료 월 11개가 필요한데 {len(ordered)}개뿐이에요.",
+            data_as_of=ordered[-1][1].date().isoformat(),
+        )
+
+    evidence = []
+    states: list[str] = []
+    for index in (-2, -1):
+        absolute = len(ordered) + index
+        window = ordered[absolute - 9:absolute + 1]
+        sma = sum(row[2] for row in window) / 10
+        key, timestamp, close = ordered[absolute]
+        state = "above" if close > sma else "below" if close < sma else "equal"
+        states.append(state)
+        evidence.append({
+            "month": f"{key[0]}-{key[1]:02d}",
+            "close": round(close, 6),
+            "sma_10m": round(sma, 6),
+            "position": state,
+        })
+
+    if states == ["above", "above"]:
+        regime = "risk_on"
+        reason = "완료된 두 달의 VT 월말 종가가 모두 10개월 이동평균 위라 주식 비중을 5%p만 높였어요."
+    elif states == ["below", "below"]:
+        regime = "risk_off"
+        reason = "완료된 두 달의 VT 월말 종가가 모두 10개월 이동평균 아래라 주식 비중을 5%p만 낮췄어요."
+    else:
+        regime = "neutral"
+        reason = "두 달 연속 같은 추세가 확인되지 않아 장기 기본비중을 유지했어요."
+    return {
+        "regime": regime,
+        "data_as_of": ordered[-1][1].date().isoformat(),
+        "reason": reason,
+        "policy_note": MARKET_POLICY_NOTE,
+        "evidence": evidence,
+        "is_stale": False,
+    }
+
+
+def _unavailable_regime(reason: str, data_as_of: str | None = None) -> dict[str, Any]:
+    return {
+        "regime": "unavailable",
+        "data_as_of": data_as_of,
+        "reason": reason,
+        "policy_note": MARKET_POLICY_NOTE,
+        "evidence": [],
+        "is_stale": True,
+    }
+
+
+def _historical_regime(month_ends: list[tuple[tuple[int, int], datetime, float]], signal_index: int) -> str:
+    """signal_index까지 나온 정보만 써서 다음 달에 적용할 국면을 계산한다."""
+    if signal_index < 10:
+        raise ValueError("두 달 확인을 포함한 10개월 추세에는 완료 월 11개가 필요해요.")
+    states: list[str] = []
+    for index in (signal_index - 1, signal_index):
+        window = month_ends[index - 9:index + 1]
+        sma = sum(row[2] for row in window) / 10
+        close = month_ends[index][2]
+        states.append("above" if close > sma else "below" if close < sma else "equal")
+    if states == ["above", "above"]:
+        return "risk_on"
+    if states == ["below", "below"]:
+        return "risk_off"
+    return "neutral"
+
+
+def _max_drawdown_pct(curve: list[float]) -> float:
+    peak = curve[0]
+    worst = 0.0
+    for value in curve:
+        peak = max(peak, value)
+        if peak > 0:
+            worst = max(worst, (peak - value) / peak * 100)
+    return worst
+
+
+def evaluate_market_overlay(
+    candles: list[dict[str, Any]],
+    risk_level: str,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """고정 시장 조정의 MDD·회전율을 기본비중과 같은 구간에서 비교한다.
+
+    VT만으로 실행할 수 있는 정책 회귀 진단이라 비주식 자산의 월수익률은 0%로 두는 보수적인
+    단순화다. 신호는 직전 두 완료 월로 만들고 그 다음 달 수익률에만 적용해 미래참조를 막는다.
+    숫자를 탐색하거나 수익률에 맞춰 조정 폭을 바꾸지 않는다.
+    """
+    if risk_level not in BASE_ALLOCATIONS:
+        raise ValueError(f"risk_level 은 {RISK_LEVELS} 중 하나여야 해요.")
+    as_of = as_of or date.today()
+    current_month = (as_of.year, as_of.month)
+    by_month: dict[tuple[int, int], tuple[datetime, float]] = {}
+    for candle in sorted(candles, key=lambda c: str(c.get("timestamp", ""))):
+        timestamp = _parse_timestamp(candle.get("timestamp"))
+        key = (timestamp.year, timestamp.month)
+        if key >= current_month:
+            continue
+        try:
+            close = float(candle["closePrice"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("VT 캔들의 closePrice 를 숫자로 읽을 수 없어요.") from exc
+        if close <= 0:
+            raise ValueError("VT 종가는 0보다 커야 해요.")
+        previous = by_month.get(key)
+        if previous is None or timestamp > previous[0]:
+            by_month[key] = (timestamp, close)
+    month_ends = [(key, *by_month[key]) for key in sorted(by_month)]
+    if len(month_ends) < 12:
+        raise ValueError(
+            f"시장 조정 회귀 진단에는 완료 월 12개가 필요한데 {len(month_ends)}개뿐이에요."
+        )
+
+    strategic = BASE_ALLOCATIONS[risk_level]
+    baseline_curve = [1.0]
+    overlay_curve = [1.0]
+    previous_weights = strategic
+    overlay_turnover = 0.0
+    observations: list[dict[str, Any]] = []
+
+    # i월 수익에는 i-1월까지 확정된 신호만 적용한다.
+    for i in range(11, len(month_ends)):
+        regime = _historical_regime(month_ends, i - 1)
+        weights = target_allocation(risk_level, regime)["final"]
+        vt_return = month_ends[i][2] / month_ends[i - 1][2] - 1
+        baseline_return = strategic["equity"] / 100 * vt_return
+        overlay_return = weights["equity"] / 100 * vt_return
+        baseline_curve.append(baseline_curve[-1] * (1 + baseline_return))
+        overlay_curve.append(overlay_curve[-1] * (1 + overlay_return))
+        overlay_turnover += sum(
+            abs(weights[asset] - previous_weights[asset]) for asset in ASSET_CLASSES
+        ) / 2
+        previous_weights = weights
+        key = month_ends[i][0]
+        observations.append({
+            "month": f"{key[0]}-{key[1]:02d}",
+            "applied_regime": regime,
+            "vt_return_pct": vt_return * 100,
+            "equity_weight_pct": weights["equity"],
+        })
+
+    return {
+        "risk_level": risk_level,
+        "observation_months": len(observations),
+        "data_from": observations[0]["month"],
+        "data_to": observations[-1]["month"],
+        "baseline": {
+            "max_drawdown_pct": _max_drawdown_pct(baseline_curve),
+            "turnover_pct": 0.0,
+        },
+        "overlay": {
+            "max_drawdown_pct": _max_drawdown_pct(overlay_curve),
+            "turnover_pct": overlay_turnover,
+        },
+        "assumption": (
+            "VT 월수익률에는 각 시점의 주식 비중만 곱하고 채권·금·현금 수익률은 0%로 둔 "
+            "정책 회귀 진단이에요. 실제 포트폴리오 성과 예측이 아니며 파라미터 최적화에 쓰지 않아요."
+        ),
+    }
+
+
+def instrument_examples() -> list[dict[str, Any]]:
+    return [item.copy() for item in INSTRUMENTS]
+
+
+def build_security_type_map(stocks: list[dict[str, Any]]) -> dict[str, str]:
+    return {
+        str(item.get("symbol")): str(item.get("securityType") or "").upper()
+        for item in stocks if item.get("symbol")
+    }
+
+
+def analyze_account(
+    holdings_items: list[dict[str, Any]],
+    buying_power_krw: float,
+    buying_power_usd: float,
+    exchange_rate: float | None,
+    target_weights: dict[str, float],
+    *,
+    security_types: dict[str, str] | None = None,
+    classification_overrides: dict[str, str] | None = None,
+    threshold_pct: float = 5.0,
+    can_rebalance: bool = True,
+) -> dict[str, Any]:
+    """보유자산을 자산군으로 합치고 목표 대비 차이와 참고금액을 계산한다."""
+    if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
+        raise ValueError("target_weights 는 주식·채권·금·현금 합이 100이어야 해요.")
+    if threshold_pct < 0:
+        raise ValueError("threshold_pct 는 0 이상이어야 해요.")
+    security_types = security_types or {}
+    overrides = classification_overrides or {}
+    invalid = {symbol: value for symbol, value in overrides.items() if value not in ASSET_CLASSES}
+    if invalid:
+        raise ValueError(f"자산군 분류 값이 올바르지 않아요: {invalid}")
+
+    values = {asset: 0.0 for asset in ASSET_CLASSES}
+    unclassified: list[dict[str, Any]] = []
+    excluded_symbols: list[str] = []
+    positions: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    total_known = 0.0
+
+    for item in holdings_items:
+        symbol = str(item.get("symbol") or "").upper()
+        try:
+            native_value = float(item.get("quantity")) * float(item.get("lastPrice"))
+        except (TypeError, ValueError):
+            unclassified.append({"symbol": symbol or "알 수 없음", "name": item.get("name"), "reason": "평가금액 계산 불가"})
+            continue
+        currency = str(item.get("currency") or "KRW").upper()
+        if currency == "KRW":
+            value_krw = native_value
+        elif exchange_rate is not None:
+            value_krw = native_value * exchange_rate
+        else:
+            excluded_symbols.append(symbol)
+            continue
+        total_known += value_krw
+        asset_class = overrides.get(symbol) or INSTRUMENT_ASSET_CLASS.get(symbol)
+        security_type = security_types.get(symbol, "")
+        if asset_class is None and security_type == "STOCK":
+            asset_class = "equity"
+        if asset_class is None:
+            unclassified.append({
+                "symbol": symbol, "name": item.get("name"), "value_krw": value_krw,
+                "security_type": security_type or None,
+                "reason": "ETF 또는 종목의 자산군을 확인해야 해요.",
+            })
+        else:
+            values[asset_class] += value_krw
+        positions.append({
+            "symbol": symbol, "name": item.get("name"), "value_krw": value_krw,
+            "asset_class": asset_class, "security_type": security_type,
+        })
+
+    if buying_power_usd and exchange_rate is None:
+        warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
+        account_complete = False
+        cash_value = max(float(buying_power_krw), 0.0)
+    else:
+        account_complete = not excluded_symbols
+        cash_value = max(float(buying_power_krw), 0.0) + max(float(buying_power_usd), 0.0) * float(exchange_rate or 0.0)
+    values["cash"] += cash_value
+    total_value = total_known + cash_value
+
+    for position in positions:
+        if (total_value > 0 and position["security_type"] == "STOCK"
+                and position["value_krw"] / total_value * 100 > 10.0):
+            pct = position["value_krw"] / total_value * 100
+            warnings.append(f"{position['symbol']} 한 종목이 전체의 {pct:.1f}%라 집중도가 높아요.")
+
+    current_weights = {
+        asset: (values[asset] / total_value * 100 if total_value > 0 else 0.0)
+        for asset in ASSET_CLASSES
+    }
+    actionable = bool(can_rebalance and account_complete and not unclassified and total_value > 0)
+    if unclassified:
+        warnings.append("미분류 보유자산의 자산군을 지정하기 전에는 리밸런싱 금액을 제안하지 않아요.")
+    if excluded_symbols:
+        warnings.append(f"환율을 알 수 없어 {', '.join(excluded_symbols)} 평가금액을 제외했어요.")
+
+    suggestions: list[dict[str, Any]] = []
+    if actionable:
+        for asset in ASSET_CLASSES:
+            diff = current_weights[asset] - target_weights[asset]
+            if abs(diff) + 1e-9 < threshold_pct:
+                continue
+            primary = next((i for i in INSTRUMENTS if i["asset_class"] == asset and i["primary"]), None)
+            suggestions.append({
+                "asset_class": asset,
+                "current_pct": current_weights[asset],
+                "target_pct": target_weights[asset],
+                "diff_pct": diff,
+                "action": "REDUCE" if diff > 0 else "INCREASE",
+                "amount_krw": abs(diff) / 100 * total_value,
+                "preferred_symbol": primary["symbol"] if primary and diff < 0 else None,
+                "reason": (
+                    f"{ASSET_LABELS[asset]} 비중이 목표보다 {abs(diff):.1f}%p "
+                    f"{'높아요' if diff > 0 else '낮아요'}."
+                ),
+            })
+        suggestions.sort(key=lambda row: abs(row["diff_pct"]), reverse=True)
+
+    return {
+        "actionable": actionable,
+        "total_value_krw": total_value,
+        "values_krw": values,
+        "current_weights": current_weights,
+        "target_weights": target_weights,
+        "suggestions": suggestions,
+        "unclassified": unclassified,
+        "excluded_symbols": excluded_symbols,
+        "warnings": warnings,
+        "note": "가용 현금의 목표 비중을 먼저 남기고 부족한 자산군에 배분한 뒤, 필요한 경우에만 과다 자산군 축소를 검토하세요.",
+    }
+
+
+def next_quarterly_review(last_reviewed_at: str | None, today: date | None = None) -> dict[str, Any]:
+    today = today or date.today()
+    if last_reviewed_at:
+        try:
+            last = date.fromisoformat(last_reviewed_at[:10])
+        except ValueError as exc:
+            raise ValueError("last_reviewed_at 날짜 형식이 올바르지 않아요.") from exc
+        month = last.month + 3
+        year = last.year + (month - 1) // 12
+        month = (month - 1) % 12 + 1
+        day = min(last.day, monthrange(year, month)[1])
+        due = date(year, month, day)
+    else:
+        due = today
+    return {"last_reviewed_at": last_reviewed_at, "next_review_date": due.isoformat(), "is_due": today >= due}

@@ -281,6 +281,130 @@ export interface RebalancePlanResponse {
   note?: string
 }
 
+export type RiskLevel = "defensive" | "moderate" | "aggressive"
+export type AssetClass = "equity" | "bond" | "gold" | "cash"
+export type MarketRegime = "risk_on" | "neutral" | "risk_off" | "unavailable"
+
+export interface PortfolioProfile {
+  schema_version: number
+  age: number
+  primary_goal: string
+  horizon_years: number
+  near_term_funds_separated: boolean
+  emergency_fund_months: number
+  income_stability: "unstable" | "variable" | "stable"
+  debt_status: "none" | "manageable" | "high_interest"
+  max_loss_tolerance: "up_to_10" | "up_to_25" | "over_25"
+  loss_reaction: "sell_all" | "sell_some" | "hold" | "buy_more"
+  experience_level: "none" | "under_3y" | "over_3y"
+  confirmed_risk_level: RiskLevel | null
+  classification_overrides: Record<string, AssetClass>
+  last_reviewed_at?: string
+  updated_at?: string
+}
+
+export interface PortfolioAssessment {
+  status: "ready" | "action_required"
+  blockers: string[]
+  capacity_score: number
+  capacity_parts: Record<string, number>
+  capacity_level: RiskLevel
+  willingness_score: number
+  willingness_parts: Record<string, number>
+  willingness_level: RiskLevel
+  recommended_risk_level: RiskLevel
+  confirmed_risk_level: RiskLevel
+  reasons: string[]
+}
+
+export interface PortfolioProfileResponse {
+  profile: PortfolioProfile | null
+  assessment: PortfolioAssessment | null
+}
+
+export interface AllocationSet {
+  strategic: Record<AssetClass, number>
+  tilt: Record<AssetClass, number>
+  final: Record<AssetClass, number>
+}
+
+export interface RegimeEvidence {
+  month: string
+  close: number
+  sma_10m: number
+  position: "above" | "below" | "equal"
+}
+
+export interface PortfolioMarketRegime {
+  regime: MarketRegime
+  data_as_of: string | null
+  reason: string
+  policy_note: string
+  evidence: RegimeEvidence[]
+  is_stale: boolean
+}
+
+export interface PortfolioInstrument {
+  asset_class: AssetClass
+  market: "US" | "KR"
+  symbol: string
+  name: string
+  primary: boolean
+  verified_at: string
+  url: string
+  note: string
+}
+
+export interface PortfolioSuggestion {
+  asset_class: AssetClass
+  current_pct: number
+  target_pct: number
+  diff_pct: number
+  action: "INCREASE" | "REDUCE"
+  amount_krw: number
+  preferred_symbol: string | null
+  reason: string
+}
+
+export interface UnclassifiedHolding {
+  symbol: string
+  name?: string | null
+  value_krw?: number
+  security_type?: string | null
+  reason: string
+}
+
+export interface PortfolioAccountAnalysis {
+  connected: boolean
+  error?: string
+  actionable: boolean
+  total_value_krw?: number
+  values_krw?: Record<AssetClass, number>
+  current_weights?: Record<AssetClass, number>
+  target_weights?: Record<AssetClass, number>
+  suggestions?: PortfolioSuggestion[]
+  unclassified?: UnclassifiedHolding[]
+  excluded_symbols?: string[]
+  warnings?: string[]
+  note?: string
+}
+
+export interface PortfolioPlanResponse {
+  generated_at: string
+  assessment: PortfolioAssessment
+  allocation: AllocationSet
+  market_regime: PortfolioMarketRegime
+  review: {
+    last_reviewed_at: string | null
+    next_review_date: string
+    is_due: boolean
+  }
+  instruments: PortfolioInstrument[]
+  account: PortfolioAccountAnalysis | null
+  warnings: string[]
+  disclaimer: string
+}
+
 /** 오늘 브리핑 표의 행 하나 — /api/brief 응답. */
 export interface BriefRow {
   symbol: string

@@ -31,6 +31,9 @@ data/watchlist.json
 # 계좌 손익 히스토리 — 개인 데이터, git 제외
 data/account_history.json
 
+# 개인 맞춤 포트폴리오 설문·분류·점검일 — 개인 데이터, git 제외
+data/portfolio_profile.json
+
 # 웹 대시보드
 webapp/frontend/node_modules/
 webapp/frontend/dist/
