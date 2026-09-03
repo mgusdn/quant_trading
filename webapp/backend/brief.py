@@ -78,3 +78,57 @@ def analyze_symbol(symbol: str, cache_dir: Path | str) -> dict[str, Any]:
 
     _memo[key] = result
     return result
+
+
+def _to_float(value: Any) -> float | None:
+    """토스 API 는 숫자를 문자열로 내려준다 — 빈 값/None/파싱 실패는 전부 None."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _row(symbol: str, name: str | None, held: bool,
+         holding: dict[str, Any] | None, cache_dir: Path | str) -> dict[str, Any]:
+    analysis = analyze_symbol(symbol, cache_dir)
+    return {
+        "symbol": symbol,
+        "name": name,
+        "held": held,
+        "quantity": (holding or {}).get("quantity"),
+        "profit_loss_rate": _to_float(((holding or {}).get("profitLoss") or {}).get("rate")),
+        **analysis,
+    }
+
+
+def build_rows(
+    holdings_items: list[dict[str, Any]],
+    watchlist_items: list[dict[str, Any]],
+    cache_dir: Path | str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """보유 ∪ 관심 종목 행을 만들고, 캐시가 없어 계산하지 못한 심볼 목록을 함께 돌려준다.
+
+    같은 종목이 양쪽에 있으면 보유 쪽 정보를 쓴다(손익을 보여줄 수 있으므로).
+    """
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for item in holdings_items:
+        symbol = item.get("symbol")
+        if not symbol or symbol in seen:
+            continue
+        rows.append(_row(symbol, item.get("name"), True, item, cache_dir))
+        seen.add(symbol)
+
+    for item in watchlist_items:
+        symbol = item.get("symbol")
+        if not symbol or symbol in seen:
+            continue
+        rows.append(_row(symbol, item.get("name"), False, None, cache_dir))
+        seen.add(symbol)
+
+    rows.sort(key=lambda r: (VERDICT_ORDER[r["verdict"]], not r["held"], r["symbol"]))
+    missing = [r["symbol"] for r in rows if r["verdict"] == "unknown"]
+    return rows, missing

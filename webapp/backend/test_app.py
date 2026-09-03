@@ -756,6 +756,60 @@ def test_brief_analyze_symbol_reports_insufficient_candles():
     print("✅ brief.analyze_symbol: 캔들 부족 시 에러 문구 OK")
 
 
+def test_brief_build_rows_merges_and_sorts():
+    """보유∪관심을 중복 없이 합치고, 판단 우선순위 → 보유 → 심볼 순으로 정렬한다."""
+    import brief
+    with tempfile.TemporaryDirectory() as td:
+        for sym in ("HELD", "BOTH", "WATCH"):
+            cache.save_candles(sym, "1d", _bars(300), cache_dir=td)
+
+        holdings = [
+            {"symbol": "HELD", "name": "보유종목", "quantity": "4",
+             "profitLoss": {"rate": "-0.0479"}},
+            {"symbol": "BOTH", "name": "겹치는종목", "quantity": "1",
+             "profitLoss": {"rate": "0.1"}},
+        ]
+        watchlist = [
+            {"symbol": "BOTH", "name": "겹치는종목"},
+            {"symbol": "WATCH", "name": "관심종목"},
+            {"symbol": "NOCACHE", "name": "캐시없음"},
+        ]
+
+        rows, missing = brief.build_rows(holdings, watchlist, cache_dir=td)
+
+        # BOTH 가 보유·관심 양쪽에 있어도 행은 하나뿐이고, 보유로 표시된다.
+        assert len(rows) == 4, rows
+        both = [r for r in rows if r["symbol"] == "BOTH"]
+        assert len(both) == 1 and both[0]["held"] is True, both
+
+        # 보유 종목만 손익이 채워진다.
+        held_row = next(r for r in rows if r["symbol"] == "HELD")
+        assert held_row["profit_loss_rate"] == -0.0479, held_row
+        watch_row = next(r for r in rows if r["symbol"] == "WATCH")
+        assert watch_row["held"] is False and watch_row["profit_loss_rate"] is None, watch_row
+
+        # 캐시 없는 종목은 맨 아래 + missing 에 포함.
+        assert missing == ["NOCACHE"], missing
+        assert rows[-1]["symbol"] == "NOCACHE", rows[-1]
+
+        # 정렬은 판단 우선순위가 1순위.
+        orders = [brief.VERDICT_ORDER[r["verdict"]] for r in rows]
+        assert orders == sorted(orders), orders
+    print("✅ brief.build_rows: 보유∪관심 병합·손익·정렬·missing OK")
+
+
+def test_brief_build_rows_survives_bad_profit_loss_rate():
+    """토스 API 는 숫자를 문자열로 준다 — 빈 문자열이나 None 이 와도 죽지 않는다."""
+    import brief
+    with tempfile.TemporaryDirectory() as td:
+        cache.save_candles("A", "1d", _bars(300), cache_dir=td)
+        holdings = [{"symbol": "A", "name": "가", "quantity": "1",
+                     "profitLoss": {"rate": ""}}]
+        rows, _missing = brief.build_rows(holdings, [], cache_dir=td)
+        assert rows[0]["profit_loss_rate"] is None, rows[0]
+    print("✅ brief.build_rows: 손익률이 빈 값이어도 None 처리 OK")
+
+
 if __name__ == "__main__":
     test_health()
     test_telegram_status_reflects_env_configuration()
@@ -798,4 +852,6 @@ if __name__ == "__main__":
     test_watchlist_crud_endpoints()
     test_brief_analyze_symbol_from_cache_only()
     test_brief_analyze_symbol_reports_insufficient_candles()
+    test_brief_build_rows_merges_and_sorts()
+    test_brief_build_rows_survives_bad_profit_loss_rate()
     print("\n모든 웹 백엔드 테스트 통과 🎉")
