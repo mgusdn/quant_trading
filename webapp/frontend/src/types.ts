@@ -402,6 +402,7 @@ export interface PortfolioAccountAnalysis {
   connected: boolean
   error?: string
   actionable: boolean
+  account_complete?: boolean
   total_value_krw?: number
   values_krw?: Record<AssetClass, number>
   current_weights?: Record<AssetClass, number>
@@ -411,6 +412,18 @@ export interface PortfolioAccountAnalysis {
   excluded_symbols?: string[]
   warnings?: string[]
   note?: string
+  scope_guard?: {
+    status: "incomplete" | "needs_input" | "empty" | "below_declared" | "above_declared" | "aligned"
+    can_use_account_amounts: boolean
+    declared_investable_assets_krw: number
+    account_total_value_krw: number
+    difference_krw: number
+    tolerance_pct: number
+    allowed_min_krw: number
+    allowed_max_krw: number
+    message: string
+  }
+  loss_guard?: PortfolioCapitalGuard
 }
 
 export interface PortfolioContributionPlan {
@@ -468,7 +481,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "historical_loss" | "goal_paths" | "behavior_record"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "historical_loss" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -509,22 +522,24 @@ export interface PortfolioStressScenario {
   remaining_amount_krw: number | null
 }
 
+export interface PortfolioCapitalGuard {
+  status: "blocked" | "needs_inputs" | "within_limits" | "over_limits"
+  loss_budget_krw: number
+  worst_loss_pct: number
+  worst_loss_amount_krw: number | null
+  declared_tolerance_ceiling_pct: number | null
+  full_amount_within_declared_tolerance: boolean | null
+  full_amount_within_fixed_shock_budget: boolean | null
+  fixed_shock_reference_principal_krw: number | null
+  principal_over_reference_krw: number | null
+  message: string
+}
+
 export interface PortfolioStressTest {
   investable_assets_krw: number
   scenarios: PortfolioStressScenario[]
   worst_scenario_id: string
-  capital_guard: {
-    status: "blocked" | "needs_inputs" | "within_limits" | "over_limits"
-    loss_budget_krw: number
-    worst_loss_pct: number
-    worst_loss_amount_krw: number | null
-    declared_tolerance_ceiling_pct: number | null
-    full_amount_within_declared_tolerance: boolean | null
-    full_amount_within_fixed_shock_budget: boolean | null
-    fixed_shock_reference_principal_krw: number | null
-    principal_over_reference_krw: number | null
-    message: string
-  }
+  capital_guard: PortfolioCapitalGuard
   decision_prompt: string
   method_note: string
 }

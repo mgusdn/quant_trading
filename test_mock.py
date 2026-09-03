@@ -1298,7 +1298,7 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     exact = portfolio.analyze_account(
         holdings, 10, 0, None, target, security_types={"AAPL": "STOCK"}, threshold_pct=5,
     )
-    assert exact["actionable"] is True
+    assert exact["actionable"] is True and exact["account_complete"] is True
     # 주식 50%로 목표와 같고 나머지도 목표와 같아 제안이 없다.
     assert exact["suggestions"] == []
     assert any("AAPL" in warning and "집중도" in warning for warning in exact["warnings"])
@@ -1338,6 +1338,38 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert paused["suggestions"] == [] and paused["actionable"] is False
     assert paused["note"] == "손실 가드 통과 전 금액 제안 중지"
     print("✅ portfolio.analyze_account: 일반주/ETF/현금/환율 실패/빈 계좌/제안 차단 OK")
+
+
+def test_portfolio_account_scope_guard_requires_same_analysis_principal():
+    aligned = portfolio.build_account_scope_guard(10_000_000, 10_500_000)
+    assert aligned["status"] == "aligned"
+    assert aligned["can_use_account_amounts"] is True
+    assert aligned["allowed_min_krw"] == 9_500_000
+    assert aligned["allowed_max_krw"] == 10_500_000
+
+    below = portfolio.build_account_scope_guard(10_000_000, 1_000_000)
+    assert below["status"] == "below_declared"
+    assert below["can_use_account_amounts"] is False
+    assert "다른 계좌" in below["message"]
+    above = portfolio.build_account_scope_guard(10_000_000, 100_000_000)
+    assert above["status"] == "above_declared"
+    assert above["difference_krw"] == 90_000_000
+    assert "보호자금" in above["message"]
+    missing = portfolio.build_account_scope_guard(0, 10_000_000)
+    assert missing["status"] == "needs_input"
+    empty = portfolio.build_account_scope_guard(10_000_000, 0)
+    assert empty["status"] == "empty"
+    incomplete = portfolio.build_account_scope_guard(
+        10_000_000, 10_000_000, account_complete=False,
+    )
+    assert incomplete["status"] == "incomplete"
+
+    try:
+        portfolio.build_account_scope_guard(10_000_000, 10_000_000, tolerance_pct=20.1)
+        raise AssertionError("account scope tolerance over 20% must be rejected")
+    except ValueError as error:
+        assert "0~20%" in str(error)
+    print("✅ portfolio.build_account_scope_guard: 계좌·손실검사 원금 ±5% 일치 강제 OK")
 
 
 def test_sma():
@@ -3407,6 +3439,7 @@ if __name__ == "__main__":
     test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
     test_portfolio_account_classification_threshold_and_safety_blocks()
+    test_portfolio_account_scope_guard_requires_same_analysis_principal()
     test_sma()
     test_ma_crossover_round_trip()
     test_ma_crossover_fees_and_slippage_reduce_return()

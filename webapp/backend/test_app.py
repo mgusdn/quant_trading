@@ -1270,7 +1270,10 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
 
 
 def test_portfolio_plan_connected_account_classifies_and_suggests():
-    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
+    profile = _portfolio_profile(
+        experience_level="over_3y", investable_assets_krw=100_000,
+        max_loss_budget_krw=40_000,
+    )
     holdings = {
         "items": [
             {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "10000", "currency": "KRW"},
@@ -1301,11 +1304,70 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     account_body = response.json()["account"]
     assert response.json()["stress_test"]["capital_guard"]["status"] == "within_limits"
     assert response.json()["large_allocation_readiness"]["status"] == "evidence_needed"
+    account_checks = {
+        row["id"]: row for row in response.json()["large_allocation_readiness"]["criteria"]
+        if row["id"].startswith("account_")
+    }
+    assert set(account_checks) == {"account_scope", "account_loss"}
+    assert all(row["status"] == "passed" for row in account_checks.values())
     assert account_body["connected"] is True and account_body["actionable"] is True
+    assert account_body["scope_guard"]["status"] == "aligned"
+    assert account_body["loss_guard"]["status"] == "within_limits"
     assert account_body["current_weights"]["equity"] == 80.0
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 연결 계좌 자산군 집계/제안 + 주문 호출 없음 OK")
+
+
+def test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger():
+    profile = _portfolio_profile(
+        experience_level="over_3y", investable_assets_krw=10_000_000,
+        max_loss_budget_krw=4_000_000,
+    )
+    holdings = {"items": [
+        {"symbol": "AAPL", "name": "Apple", "quantity": "8000",
+         "lastPrice": "10000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "1000",
+         "lastPrice": "10000", "currency": "KRW"},
+    ]}
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+
+    def buying_power(_client, currency):
+        return 10_000_000 if currency == "KRW" else 0
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
+    assert body["account"]["total_value_krw"] == 100_000_000
+    assert body["account"]["scope_guard"]["status"] == "above_declared"
+    assert body["account"]["scope_guard"]["can_use_account_amounts"] is False
+    assert body["account"]["loss_guard"]["status"] == "over_limits"
+    gate = body["large_allocation_readiness"]
+    assert gate["status"] == "blocked"
+    assert gate["can_consider_large_allocation"] is False
+    gate_checks = {row["id"]: row["status"] for row in gate["criteria"]}
+    assert gate_checks["account_scope"] == "blocked"
+    assert gate_checks["account_loss"] == "blocked"
+    assert body["account"]["actionable"] is False
+    assert body["account"]["suggestions"] == []
+    assert "분석 범위를 맞추기 전" in body["account"]["note"]
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 0
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 작은 원금 검사 후 큰 계좌 금액 제안 우회 차단 OK")
 
 
 def test_portfolio_plan_loss_guard_blocks_account_amount_suggestions():
@@ -1719,6 +1781,7 @@ if __name__ == "__main__":
     test_portfolio_plan_without_account_returns_target_and_no_orders()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_connected_account_classifies_and_suggests()
+    test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger()
     test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
     test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews()

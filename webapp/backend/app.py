@@ -982,6 +982,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             warnings.append(market_regime["reason"])
 
         account_analysis: dict[str, Any] | None = None
+        account_safety_ready: bool | None = None
+        account_safety_reason: str | None = None
         if include_account:
             try:
                 client = get_client()
@@ -992,20 +994,60 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     exchange_rate = market.get_exchange_rate(client)
                 except Exception:  # noqa: BLE001
                     exchange_rate = None
+                holdings_items = holdings.get("items", [])
+                security_types = _load_security_types()
+                preliminary_account = portfolio.analyze_account(
+                    holdings_items, buying_krw, buying_usd, exchange_rate,
+                    allocation["final"], security_types=security_types,
+                    classification_overrides=saved.get("classification_overrides", {}),
+                    threshold_pct=5.0, can_rebalance=False,
+                    blocked_reason="연결 계좌의 분석 범위와 손실예산을 확인하고 있어요.",
+                )
+                scope_guard = portfolio.build_account_scope_guard(
+                    saved.get("investable_assets_krw", 0),
+                    preliminary_account["total_value_krw"],
+                    account_complete=preliminary_account["account_complete"],
+                )
+                account_stress = portfolio.build_stress_test(
+                    preliminary_account["total_value_krw"], allocation["final"],
+                    max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
+                    declared_loss_tolerance=saved.get("max_loss_tolerance"),
+                    can_invest=assessment["status"] == "ready",
+                )
+                account_loss_guard = account_stress["capital_guard"]
+                account_safety_ready = bool(
+                    capital_ready
+                    and scope_guard["can_use_account_amounts"]
+                    and account_loss_guard["status"] == "within_limits"
+                )
+                if not capital_ready:
+                    account_safety_reason = capital_pause_reason
+                elif not scope_guard["can_use_account_amounts"]:
+                    account_safety_reason = scope_guard["message"]
+                elif account_loss_guard["status"] != "within_limits":
+                    account_safety_reason = (
+                        "연결 계좌 실제 총액 기준으로 다시 계산한 결과, "
+                        + account_loss_guard["message"]
+                    )
+                else:
+                    account_safety_reason = None
+                rebalance_blocked_reason = (
+                    account_safety_reason
+                    or f"다음 분기 점검일({review['next_review_date']}) 전에는 금액 제안을 만들지 않아요."
+                )
+                final_account = portfolio.analyze_account(
+                    holdings_items, buying_krw, buying_usd, exchange_rate,
+                    allocation["final"], security_types=security_types,
+                    classification_overrides=saved.get("classification_overrides", {}),
+                    threshold_pct=5.0,
+                    can_rebalance=account_safety_ready and review["is_due"],
+                    blocked_reason=rebalance_blocked_reason,
+                )
                 account_analysis = {
                     "connected": True,
-                    **portfolio.analyze_account(
-                        holdings.get("items", []), buying_krw, buying_usd, exchange_rate,
-                        allocation["final"], security_types=_load_security_types(),
-                        classification_overrides=saved.get("classification_overrides", {}),
-                        threshold_pct=5.0,
-                        can_rebalance=capital_ready and review["is_due"],
-                        blocked_reason=(
-                            capital_pause_reason
-                            if not capital_ready else
-                            f"다음 분기 점검일({review['next_review_date']}) 전에는 금액 제안을 만들지 않아요."
-                        ),
-                    ),
+                    **final_account,
+                    "scope_guard": scope_guard,
+                    "loss_guard": account_loss_guard,
                 }
             except Exception as e:  # noqa: BLE001
                 account_analysis = {
@@ -1014,18 +1056,31 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     "actionable": False,
                 }
 
+        if account_analysis and account_analysis.get("connected"):
+            large_allocation_readiness = (
+                portfolio.add_account_checks_to_large_allocation_readiness(
+                    large_allocation_readiness,
+                    account_analysis["scope_guard"],
+                    account_analysis["loss_guard"],
+                )
+            )
         account_values = None
         if (account_analysis and account_analysis.get("connected")
                 and not account_analysis.get("unclassified")
                 and not account_analysis.get("excluded_symbols")):
             account_values = account_analysis.get("values_krw")
+        contribution_can_invest = capital_ready
+        contribution_blocked_reason = capital_pause_reason
+        if account_analysis and account_analysis.get("connected"):
+            contribution_can_invest = bool(account_safety_ready)
+            contribution_blocked_reason = account_safety_reason
         contribution_plan = portfolio.build_contribution_plan(
             saved.get("monthly_contribution_krw", 0),
             saved.get("monthly_contribution_day", 25),
             allocation["final"],
             current_values_krw=account_values,
-            can_invest=capital_ready,
-            blocked_reason=capital_pause_reason,
+            can_invest=contribution_can_invest,
+            blocked_reason=contribution_blocked_reason,
         )
         if stress_test["capital_guard"]["status"] == "over_limits":
             warnings.append(stress_test["capital_guard"]["message"])

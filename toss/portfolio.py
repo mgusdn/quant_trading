@@ -22,6 +22,7 @@ GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 MIN_DISTINCT_RISKY_RETURNS = 6
 GOAL_TARGET_BASES = ("today", "future_nominal")
+ACCOUNT_SCOPE_TOLERANCE_PCT = 5.0
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -984,6 +985,51 @@ def build_large_allocation_readiness(
             "보장하지 않아요. 사전 검토 조건을 누락하지 않게 하는 절차 가드예요."
         ),
     }
+
+
+def add_account_checks_to_large_allocation_readiness(
+    readiness: dict[str, Any],
+    scope_guard: dict[str, Any],
+    account_loss_guard: dict[str, Any],
+) -> dict[str, Any]:
+    """계좌를 조회한 경우 큰 비중 게이트에도 실제 분석 원금 검사를 붙인다."""
+    scope_ready = bool(scope_guard.get("can_use_account_amounts"))
+    loss_ready = account_loss_guard.get("status") == "within_limits"
+    account_criteria = [
+        {
+            "id": "account_scope",
+            "label": "연결 계좌 분석 범위",
+            "status": "passed" if scope_ready else "blocked",
+            "detail": str(scope_guard.get("message") or "연결 계좌 분석 범위를 확인해야 해요."),
+        },
+        {
+            "id": "account_loss",
+            "label": "연결 계좌 실제 손실예산",
+            "status": "passed" if loss_ready else "blocked",
+            "detail": str(
+                account_loss_guard.get("message")
+                or "연결 계좌 실제 총액으로 손실예산을 다시 검사해야 해요."
+            ),
+        },
+    ]
+    criteria = [*readiness.get("criteria", []), *account_criteria]
+    result = {
+        **readiness,
+        "criteria": criteria,
+        "checks_passed": sum(1 for criterion in criteria if criterion.get("status") == "passed"),
+        "checks_total": len(criteria),
+    }
+    if not scope_ready or not loss_ready:
+        result.update({
+            "status": "blocked",
+            "can_consider_large_allocation": False,
+            "headline": "연결 계좌의 분석 범위와 손실 기준을 먼저 맞추세요",
+            "next_action": next(
+                criterion["detail"] for criterion in account_criteria
+                if criterion["status"] == "blocked"
+            ),
+        })
+    return result
 
 
 def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str, Any]:
@@ -1986,6 +2032,94 @@ def build_security_type_map(stocks: list[dict[str, Any]]) -> dict[str, str]:
     }
 
 
+def build_account_scope_guard(
+    declared_investable_assets_krw: float,
+    account_total_value_krw: float,
+    *,
+    account_complete: bool = True,
+    tolerance_pct: float = ACCOUNT_SCOPE_TOLERANCE_PCT,
+) -> dict[str, Any]:
+    """손실 검사의 원금과 계좌 리밸런싱 원금이 같은 범위인지 확인한다."""
+    declared_value = float(declared_investable_assets_krw)
+    observed_value = float(account_total_value_krw)
+    if (not math.isfinite(declared_value) or not math.isfinite(observed_value)
+            or declared_value < 0 or observed_value < 0):
+        raise ValueError("투자 가능 자산과 계좌 분석 총액은 유한한 0 이상의 값이어야 해요.")
+    declared = int(round(declared_value))
+    observed = int(round(observed_value))
+    if not math.isfinite(float(tolerance_pct)) or not 0 <= tolerance_pct <= 20:
+        raise ValueError("계좌 범위 허용 오차는 0~20% 사이여야 해요.")
+
+    lower = int(round(declared * (1 - tolerance_pct / 100)))
+    upper = int(round(declared * (1 + tolerance_pct / 100)))
+    common = {
+        "declared_investable_assets_krw": declared,
+        "account_total_value_krw": observed,
+        "difference_krw": observed - declared,
+        "tolerance_pct": float(tolerance_pct),
+        "allowed_min_krw": max(lower, 0),
+        "allowed_max_krw": upper,
+    }
+    if not account_complete:
+        return {
+            **common,
+            "status": "incomplete",
+            "can_use_account_amounts": False,
+            "message": (
+                "환율 누락 등으로 연결 계좌 총액이 완전하지 않아요. 전체 분석 범위를 확인하기 전에는 "
+                "리밸런싱과 월 적립 참고금액을 만들지 않아요."
+            ),
+        }
+    if declared == 0:
+        return {
+            **common,
+            "status": "needs_input",
+            "can_use_account_amounts": False,
+            "message": (
+                "프로필의 투자 가능 자산을 먼저 입력하세요. 연결 계좌 총액과 같은 원금으로 손실을 "
+                "검사하기 전에는 금액 제안을 만들지 않아요."
+            ),
+        }
+    if observed == 0:
+        return {
+            **common,
+            "status": "empty",
+            "can_use_account_amounts": False,
+            "message": "연결 계좌에서 분석할 자산을 찾지 못해 금액 제안을 만들지 않아요.",
+        }
+    if observed < lower:
+        return {
+            **common,
+            "status": "below_declared",
+            "can_use_account_amounts": False,
+            "message": (
+                f"연결 계좌 분석 총액 {observed:,}원이 프로필의 투자 가능 자산 {declared:,}원보다 "
+                f"허용 오차(±{tolerance_pct:g}%) 밖에서 작아요. 다른 계좌나 투자 대기자금이 빠졌는지 "
+                "확인하고 분석 범위를 맞추기 전에는 금액 제안을 만들지 않아요."
+            ),
+        }
+    if observed > upper:
+        return {
+            **common,
+            "status": "above_declared",
+            "can_use_account_amounts": False,
+            "message": (
+                f"연결 계좌 분석 총액 {observed:,}원이 프로필의 투자 가능 자산 {declared:,}원보다 "
+                f"허용 오차(±{tolerance_pct:g}%) 밖에서 커요. 보호자금이 섞였는지 확인하고 분석 범위를 "
+                "맞추기 전에는 금액 제안을 만들지 않아요."
+            ),
+        }
+    return {
+        **common,
+        "status": "aligned",
+        "can_use_account_amounts": True,
+        "message": (
+            f"연결 계좌 총액이 프로필의 투자 가능 자산과 ±{tolerance_pct:g}% 범위에서 맞아요. "
+            "실제 계좌 총액으로 손실예산을 한 번 더 검사해요."
+        ),
+    }
+
+
 def analyze_account(
     holdings_items: list[dict[str, Any]],
     buying_power_krw: float,
@@ -2100,6 +2234,7 @@ def analyze_account(
 
     return {
         "actionable": actionable,
+        "account_complete": account_complete,
         "total_value_krw": total_value,
         "values_krw": values,
         "current_weights": current_weights,

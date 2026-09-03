@@ -1076,6 +1076,20 @@ export function PortfolioPage() {
                 <div className="hint" style={{ marginBottom: 10 }}>
                   분석 대상 총액 {formatWon(plan.account.total_value_krw)} · 목표에서 5%p 이상 벗어난 자산군만 표시
                 </div>
+                {plan.account.scope_guard && (
+                  <div className={`surface-note ${plan.account.scope_guard.can_use_account_amounts ? "" : "warning-note"}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span><strong>계좌 분석 범위:</strong> {plan.account.scope_guard.message}</span>
+                  </div>
+                )}
+                {plan.account.loss_guard && (
+                  <div className={`surface-note ${plan.account.loss_guard.status === "within_limits" ? "" : "warning-note"}`}
+                    style={{ marginBottom: 10 }}>
+                    <span className="surface-note-dot" />
+                    <span><strong>연결 계좌 손실 재검사:</strong> {plan.account.loss_guard.message}</span>
+                  </div>
+                )}
                 <div className="table-wrap mobile-cards">
                   <table>
                     <thead><tr><th>자산군</th><th>현재</th><th>목표</th><th>차이</th><th>참고 행동</th></tr></thead>
@@ -1124,7 +1138,10 @@ export function PortfolioPage() {
                     ))}
                   </div>
                 )}
-                {plan.account.connected && !plan.account.actionable && (plan.account.unclassified?.length ?? 0) === 0 && (
+                {plan.account.connected && !plan.account.actionable
+                  && (plan.account.unclassified?.length ?? 0) === 0
+                  && (plan.account.scope_guard?.can_use_account_amounts ?? true)
+                  && (!plan.account.loss_guard || plan.account.loss_guard.status === "within_limits") && (
                   <div className="empty">{plan.account.note ?? "분기 점검 조건을 충족하면 금액 제안을 표시해요."}</div>
                 )}
               </>
