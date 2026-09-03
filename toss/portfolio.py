@@ -17,6 +17,8 @@ from typing import Any
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
 OPERATING_POLICY_VERSION = 2
+GOAL_COST_STRESS_PCT = 1.0
+GOAL_COST_HEADROOM_CAP_PCT = 20.0
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -786,7 +788,11 @@ def build_large_allocation_readiness(
     goal_history = historical_evidence.get("goal_history", {})
     goal_history_status = goal_history.get("status")
     goal_paths_evaluated = goal_history_status == "evaluated"
-    goal_ready = goal_paths_evaluated and bool(goal_history.get("all_observed_paths_hit"))
+    goal_ready = (
+        goal_paths_evaluated
+        and bool(goal_history.get("all_observed_paths_hit"))
+        and bool(goal_history.get("cost_headroom_passed"))
+    )
     goal_blocked = goal_paths_evaluated and not goal_ready
     goal_detail = str(
         goal_history.get("message")
@@ -1167,6 +1173,13 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "missed_windows": 0,
             "target_hit_windows_pct": None,
             "all_observed_paths_hit": False,
+            "cost_stress_annual_pct": GOAL_COST_STRESS_PCT,
+            "cost_stress_target_hit_windows": 0,
+            "cost_stress_missed_windows": 0,
+            "cost_stress_worst_final_amount_krw": None,
+            "max_annual_cost_drag_pct": None,
+            "cost_headroom_capped": False,
+            "cost_headroom_passed": False,
             "worst_final_amount_krw": None,
             "p10_final_amount_krw": None,
             "median_final_amount_krw": None,
@@ -1248,6 +1261,13 @@ def _analyze_historical_goal_paths(
         "missed_windows": 0,
         "target_hit_windows_pct": None,
         "all_observed_paths_hit": False,
+        "cost_stress_annual_pct": GOAL_COST_STRESS_PCT,
+        "cost_stress_target_hit_windows": 0,
+        "cost_stress_missed_windows": 0,
+        "cost_stress_worst_final_amount_krw": None,
+        "max_annual_cost_drag_pct": None,
+        "cost_headroom_capped": False,
+        "cost_headroom_passed": False,
         "worst_final_amount_krw": None,
         "p10_final_amount_krw": None,
         "median_final_amount_krw": None,
@@ -1260,8 +1280,10 @@ def _analyze_historical_goal_paths(
         "methodology_note": (
             "각 과거 시작월에 같은 초기금·월말 적립금·기본비중을 적용하고, 부족 자산군 우선 적립과 "
             "분기 5%p 리밸런싱을 가정한 명목 원화 경로예요. 서로 겹치는 경로는 독립 표본이 아니며 "
-            "세금·비용·물가·시장 조정은 제외했어요. 관측 도달률은 미래 달성확률이나 수익 보장이 아니고, "
-            "미달 시 위험등급 상향보다 적립금·기간·목표금액을 먼저 조정해야 해요."
+            "세금·거래비용·물가·시장 조정은 제외했어요. 연 1%는 실제 비용 추정치가 아니라 저장된 "
+            "총수익률에서 매년 추가로 차감하는 제품 내부의 지속비용 충격이에요. 관측 비용 여유와 "
+            "도달률은 미래 달성확률이나 수익 보장이 아니고, 미달 시 위험등급 상향보다 "
+            "적립금·기간·목표금액과 실제 상품 비용을 먼저 조정해야 해요."
         ),
     }
     if target_amount_krw <= 0 or horizon_months <= 0:
@@ -1287,55 +1309,94 @@ def _analyze_historical_goal_paths(
             ),
         }
 
-    final_amounts: list[float] = []
-    for start_index in range(available_windows):
-        balances = {
-            asset: starting_amount_krw * target_weights[asset] / 100
-            for asset in ASSET_CLASSES
-        }
-        for month_key, asset_returns in parsed_rows[start_index:start_index + horizon_months]:
-            for asset in ASSET_CLASSES:
-                balances[asset] *= 1 + asset_returns[asset] / 100
-
-            if monthly_contribution_krw > 0:
-                total_after_contribution = sum(balances.values()) + monthly_contribution_krw
-                deficits = {
-                    asset: max(
-                        total_after_contribution * target_weights[asset] / 100 - balances[asset],
-                        0.0,
-                    )
-                    for asset in ASSET_CLASSES
-                }
-                total_deficit = sum(deficits.values())
-                allocation_basis = (
-                    deficits if total_deficit > 0 else
-                    {asset: target_weights[asset] for asset in ASSET_CLASSES}
-                )
-                basis_total = sum(allocation_basis.values())
-                for asset in ASSET_CLASSES:
-                    balances[asset] += (
-                        monthly_contribution_krw * allocation_basis[asset] / basis_total
-                    )
-
-            total = sum(balances.values())
-            current_weights = {
-                asset: balances[asset] / total * 100 if total > 0 else target_weights[asset]
+    def simulate(annual_cost_drag_pct: float) -> list[float]:
+        annual_keep_rate = 1 - annual_cost_drag_pct / 100
+        monthly_cost_multiplier = annual_keep_rate ** (1 / 12)
+        final_amounts: list[float] = []
+        for start_index in range(available_windows):
+            balances = {
+                asset: starting_amount_krw * target_weights[asset] / 100
                 for asset in ASSET_CLASSES
             }
-            if month_key[1] in {3, 6, 9, 12} and any(
-                abs(current_weights[asset] - target_weights[asset]) + 1e-9 >= threshold_pct
-                for asset in ASSET_CLASSES
-            ):
-                balances = {
-                    asset: total * target_weights[asset] / 100
+            for month_key, asset_returns in parsed_rows[start_index:start_index + horizon_months]:
+                for asset in ASSET_CLASSES:
+                    balances[asset] *= (
+                        (1 + asset_returns[asset] / 100) * monthly_cost_multiplier
+                    )
+
+                if monthly_contribution_krw > 0:
+                    total_after_contribution = sum(balances.values()) + monthly_contribution_krw
+                    deficits = {
+                        asset: max(
+                            total_after_contribution * target_weights[asset] / 100 - balances[asset],
+                            0.0,
+                        )
+                        for asset in ASSET_CLASSES
+                    }
+                    total_deficit = sum(deficits.values())
+                    allocation_basis = (
+                        deficits if total_deficit > 0 else
+                        {asset: target_weights[asset] for asset in ASSET_CLASSES}
+                    )
+                    basis_total = sum(allocation_basis.values())
+                    for asset in ASSET_CLASSES:
+                        balances[asset] += (
+                            monthly_contribution_krw * allocation_basis[asset] / basis_total
+                        )
+
+                total = sum(balances.values())
+                current_weights = {
+                    asset: balances[asset] / total * 100 if total > 0 else target_weights[asset]
                     for asset in ASSET_CLASSES
                 }
-        final_amounts.append(sum(balances.values()))
+                if month_key[1] in {3, 6, 9, 12} and any(
+                    abs(current_weights[asset] - target_weights[asset]) + 1e-9 >= threshold_pct
+                    for asset in ASSET_CLASSES
+                ):
+                    balances = {
+                        asset: total * target_weights[asset] / 100
+                        for asset in ASSET_CLASSES
+                    }
+            final_amounts.append(sum(balances.values()))
+        return final_amounts
+
+    final_amounts = simulate(0.0)
 
     hit_windows = sum(1 for value in final_amounts if value >= target_amount_krw)
     missed_windows = len(final_amounts) - hit_windows
     rounded_finals = [int(round(value)) for value in final_amounts]
     status = "evaluated" if len(final_amounts) >= minimum_windows else "few_windows"
+    cost_stress_finals: list[float] = []
+    cost_stress_hit_windows = 0
+    cost_stress_missed_windows = 0
+    cost_stress_worst_final: int | None = None
+    max_annual_cost_drag: float | None = None
+    cost_headroom_capped = False
+    cost_headroom_passed = False
+    if status == "evaluated":
+        cost_stress_finals = simulate(GOAL_COST_STRESS_PCT)
+        cost_stress_hit_windows = sum(
+            1 for value in cost_stress_finals if value >= target_amount_krw
+        )
+        cost_stress_missed_windows = len(cost_stress_finals) - cost_stress_hit_windows
+        cost_stress_worst_final = int(round(min(cost_stress_finals)))
+        cost_headroom_passed = cost_stress_missed_windows == 0
+        if missed_windows:
+            max_annual_cost_drag = 0.0
+        else:
+            low_drag = 0.0
+            high_drag = GOAL_COST_HEADROOM_CAP_PCT
+            if min(simulate(high_drag)) >= target_amount_krw:
+                max_annual_cost_drag = high_drag
+                cost_headroom_capped = True
+            else:
+                for _ in range(36):
+                    midpoint = (low_drag + high_drag) / 2
+                    if min(simulate(midpoint)) >= target_amount_krw:
+                        low_drag = midpoint
+                    else:
+                        high_drag = midpoint
+                max_annual_cost_drag = low_drag
     if status == "few_windows":
         message = (
             f"목표기간 전체 경로가 {len(final_amounts)}개뿐이에요. 큰 비중 검토에는 서로 다른 "
@@ -1346,10 +1407,16 @@ def _analyze_historical_goal_paths(
             f"과거 시작월 {len(final_amounts)}개 중 {missed_windows}개에서 목표금액에 미달했어요. "
             "위험을 높이기보다 적립금·기간·목표금액을 먼저 다시 정하세요."
         )
+    elif cost_stress_missed_windows:
+        message = (
+            f"비용 차감 전에는 {len(final_amounts)}개 경로가 모두 목표에 도달했지만, 저장된 총수익률에서 "
+            f"연 {GOAL_COST_STRESS_PCT:.0f}%를 추가 차감하면 {cost_stress_missed_windows}개가 미달해요. "
+            "큰 비중 투입보다 실제 상품 비용과 적립 계획을 먼저 다시 확인하세요."
+        )
     else:
         message = (
-            f"과거 시작월 {len(final_amounts)}개에서는 모두 목표금액에 도달했어요. "
-            "겹치는 과거 경로일 뿐 미래 달성확률이나 보장은 아니에요."
+            f"과거 시작월 {len(final_amounts)}개는 연 {GOAL_COST_STRESS_PCT:.0f}% 추가 지속비용 충격에서도 "
+            "모두 목표금액에 도달했어요. 겹치는 과거 경로일 뿐 미래 달성확률이나 보장은 아니에요."
         )
     first_end = horizon_months - 1
     last_start = len(parsed_rows) - horizon_months
@@ -1361,6 +1428,14 @@ def _analyze_historical_goal_paths(
         "missed_windows": missed_windows,
         "target_hit_windows_pct": round(hit_windows / len(final_amounts) * 100, 4),
         "all_observed_paths_hit": missed_windows == 0,
+        "cost_stress_target_hit_windows": cost_stress_hit_windows,
+        "cost_stress_missed_windows": cost_stress_missed_windows,
+        "cost_stress_worst_final_amount_krw": cost_stress_worst_final,
+        "max_annual_cost_drag_pct": (
+            round(max_annual_cost_drag, 4) if max_annual_cost_drag is not None else None
+        ),
+        "cost_headroom_capped": cost_headroom_capped,
+        "cost_headroom_passed": cost_headroom_passed,
         "worst_final_amount_krw": min(rounded_finals),
         "p10_final_amount_krw": int(round(_percentile(final_amounts, 10))),
         "median_final_amount_krw": int(round(median(final_amounts))),

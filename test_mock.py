@@ -848,6 +848,25 @@ def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_start
     assert reached["all_observed_paths_hit"] is True
     assert reached["worst_final_amount_krw"] == 1_200_000
     assert reached["worst_shortfall_krw"] == 0
+    assert reached["cost_stress_missed_windows"] == 13
+    assert reached["cost_headroom_passed"] is False
+    assert reached["max_annual_cost_drag_pct"] == 0
+
+    robust = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(132, start_year=2015, value=1.2),
+        portfolio.BASE_ALLOCATIONS["moderate"],
+        source_name="합성 비용여유", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, goal_target_krw=100_000_000,
+        goal_monthly_contribution_krw=300_000, goal_horizon_months=120,
+        as_of=date(2026, 9, 4),
+    )["goal_history"]
+    assert robust["status"] == "evaluated"
+    assert robust["cost_stress_target_hit_windows"] == robust["window_count"] == 13
+    assert robust["cost_stress_missed_windows"] == 0
+    assert robust["cost_stress_worst_final_amount_krw"] >= 100_000_000
+    assert robust["max_annual_cost_drag_pct"] > portfolio.GOAL_COST_STRESS_PCT
+    assert robust["cost_headroom_passed"] is True
+    assert "실제 비용 추정치가 아니라" in robust["methodology_note"]
 
     missed = portfolio.analyze_total_return_history(
         _portfolio_total_return_rows(132, start_year=2015, value=0.0),
@@ -860,6 +879,8 @@ def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_start
     assert missed["window_count"] == missed["missed_windows"] == 13
     assert missed["target_hit_windows_pct"] == 0
     assert missed["worst_shortfall_krw"] == 10_000_000
+    assert missed["max_annual_cost_drag_pct"] == 0
+    assert missed["cost_headroom_passed"] is False
     assert "위험등급 상향" in missed["methodology_note"]
     assert "미래 달성확률" in missed["methodology_note"]
 
@@ -1045,6 +1066,25 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert any(
         row["id"] == "goal_paths" and row["status"] == "blocked"
         for row in goal_blocked["criteria"]
+    )
+
+    fragile_goal_history = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(132, start_year=2015, value=0.0),
+        portfolio.BASE_ALLOCATIONS["aggressive"],
+        source_name="합성 비용취약", includes_distributions=True, return_currency="KRW",
+        investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
+        declared_loss_tolerance="over_25", goal_target_krw=10_000_000,
+        goal_horizon_months=120, as_of=date(2026, 9, 4),
+    )
+    assert fragile_goal_history["goal_history"]["all_observed_paths_hit"] is True
+    assert fragile_goal_history["goal_history"]["cost_headroom_passed"] is False
+    cost_blocked = portfolio.build_large_allocation_readiness(
+        assessment, stress, fragile_goal_history, four_reviews,
+    )
+    assert cost_blocked["status"] == "blocked"
+    assert any(
+        row["id"] == "goal_paths" and "연 1%" in row["detail"]
+        for row in cost_blocked["criteria"]
     )
 
     stale_review = portfolio.build_large_allocation_readiness(

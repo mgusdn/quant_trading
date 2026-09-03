@@ -1280,7 +1280,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     evidence = {
         "source_name": "합성 안정 경로", "return_currency": "KRW",
         "includes_distributions": True,
-        "rows": _portfolio_evidence_rows(132, start_year=2015),
+        "rows": _portfolio_evidence_rows(132, value=1.2, start_year=2015),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     regime = {
@@ -1307,6 +1307,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert response.json()["adherence"]["completed_reviews"] == 4
     assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
+    assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 충분한 증거·4회 준수 후에만 큰 비중 별도 검토 게이트 OK")
@@ -1330,7 +1331,7 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     evidence = {
         "source_name": "합성 안정 경로", "return_currency": "KRW",
         "includes_distributions": True,
-        "rows": _portfolio_evidence_rows(132, start_year=2015),
+        "rows": _portfolio_evidence_rows(132, value=1.2, start_year=2015),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     regime = {

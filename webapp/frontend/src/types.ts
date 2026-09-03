@@ -543,6 +543,13 @@ export interface PortfolioHistoricalGoalPaths {
   missed_windows: number
   target_hit_windows_pct: number | null
   all_observed_paths_hit: boolean
+  cost_stress_annual_pct: number
+  cost_stress_target_hit_windows: number
+  cost_stress_missed_windows: number
+  cost_stress_worst_final_amount_krw: number | null
+  max_annual_cost_drag_pct: number | null
+  cost_headroom_capped: boolean
+  cost_headroom_passed: boolean
   worst_final_amount_krw: number | null
   p10_final_amount_krw: number | null
   median_final_amount_krw: number | null

@@ -87,6 +87,11 @@ function formatReturnPct(value: number | null): string {
   return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)}%`
 }
 
+function formatCostHeadroom(value: number | null, capped: boolean): string {
+  if (value === null) return "—"
+  return `${capped ? "≥" : ""}${value.toFixed(1)}%/년`
+}
+
 function parseTotalReturnCsv(text: string): PortfolioTotalReturnRow[] {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((line) => line.trim())
   if (lines.length < 2) throw new Error("CSV에 헤더와 월별 데이터가 필요해요.")
@@ -780,7 +785,7 @@ export function PortfolioPage() {
                     <div className="stability-title">
                       <strong>목표기간 과거 경로 검사</strong>
                       <span className={`badge ${plan.historical_evidence.goal_history.status === "evaluated"
-                        && plan.historical_evidence.goal_history.all_observed_paths_hit ? "accent" : "warning"}`}>
+                        && plan.historical_evidence.goal_history.cost_headroom_passed ? "accent" : "warning"}`}>
                         {GOAL_HISTORY_LABEL[plan.historical_evidence.goal_history.status]}
                       </span>
                     </div>
@@ -793,6 +798,16 @@ export function PortfolioPage() {
                         <div><span>관측 도달 경로</span><strong>{plan.historical_evidence.goal_history.target_hit_windows}/{plan.historical_evidence.goal_history.window_count}</strong></div>
                         <div><span>최악 종료금액</span><strong>{formatWon(plan.historical_evidence.goal_history.worst_final_amount_krw)}</strong></div>
                         <div><span>최악 부족액</span><strong>{formatWon(plan.historical_evidence.goal_history.worst_shortfall_krw)}</strong></div>
+                        {plan.historical_evidence.goal_history.status === "evaluated" && (
+                          <>
+                            <div><span>연 {plan.historical_evidence.goal_history.cost_stress_annual_pct.toFixed(0)}% 비용충격 도달</span><strong>{plan.historical_evidence.goal_history.cost_stress_target_hit_windows}/{plan.historical_evidence.goal_history.window_count}</strong></div>
+                            <div><span>비용충격 최악 종료</span><strong>{formatWon(plan.historical_evidence.goal_history.cost_stress_worst_final_amount_krw)}</strong></div>
+                            <div><span>관측 연간 비용여유</span><strong>{formatCostHeadroom(
+                              plan.historical_evidence.goal_history.max_annual_cost_drag_pct,
+                              plan.historical_evidence.goal_history.cost_headroom_capped,
+                            )}</strong></div>
+                          </>
+                        )}
                       </div>
                     )}
                     {plan.historical_evidence.goal_history.first_window_from && (
