@@ -532,6 +532,19 @@ export interface PortfolioHistoricalEvidence {
     longest_underwater_months: number
     current_underwater_months: number
     rebalance_events: number
+    rolling_horizons: Array<{
+      years: number
+      months: number
+      window_count: number
+      worst_annualized_return_pct: number | null
+      p10_annualized_return_pct: number | null
+      median_annualized_return_pct: number | null
+      p90_annualized_return_pct: number | null
+      best_annualized_return_pct: number | null
+      negative_windows: number
+      negative_windows_pct: number | null
+      sample_quality: "unavailable" | "few_windows" | "repeated"
+    }>
   } | null
   historical_guard: {
     status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"

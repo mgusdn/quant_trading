@@ -59,6 +59,12 @@ function formatWon(value: number | undefined): string {
   return value === undefined ? "—" : `${Math.round(value).toLocaleString("ko-KR")}원`
 }
 
+function formatReturnPct(value: number | null): string {
+  if (value === null) return "—"
+  const rounded = Math.abs(value) < 0.05 ? 0 : value
+  return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)}%`
+}
+
 function parseTotalReturnCsv(text: string): PortfolioTotalReturnRow[] {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((line) => line.trim())
   if (lines.length < 2) throw new Error("CSV에 헤더와 월별 데이터가 필요해요.")
@@ -672,15 +678,44 @@ export function PortfolioPage() {
               </div>
             )}
             {plan.historical_evidence.metrics && (
-              <div className="evidence-metrics">
-                <div><span>관측 CAGR</span><strong>{plan.historical_evidence.metrics.cagr_pct.toFixed(1)}%</strong></div>
-                <div><span>연환산 변동성</span><strong>{plan.historical_evidence.metrics.annualized_volatility_pct.toFixed(1)}%</strong></div>
-                <div><span>관측 최대낙폭</span><strong>{plan.historical_evidence.metrics.max_drawdown_pct === 0
-                  ? "0.0%" : `-${plan.historical_evidence.metrics.max_drawdown_pct.toFixed(1)}%`}</strong></div>
-                <div><span>최악의 12개월</span><strong>{plan.historical_evidence.metrics.worst_12m_pct.toFixed(1)}%</strong></div>
-                <div><span>12개월 손실 구간</span><strong>{plan.historical_evidence.metrics.negative_12m_windows_pct.toFixed(1)}%</strong></div>
-                <div><span>최장 회복 대기</span><strong>{plan.historical_evidence.metrics.longest_underwater_months}개월</strong></div>
-              </div>
+              <>
+                <div className="evidence-metrics">
+                  <div><span>관측 CAGR</span><strong>{plan.historical_evidence.metrics.cagr_pct.toFixed(1)}%</strong></div>
+                  <div><span>연환산 변동성</span><strong>{plan.historical_evidence.metrics.annualized_volatility_pct.toFixed(1)}%</strong></div>
+                  <div><span>관측 최대낙폭</span><strong>{plan.historical_evidence.metrics.max_drawdown_pct === 0
+                    ? "0.0%" : `-${plan.historical_evidence.metrics.max_drawdown_pct.toFixed(1)}%`}</strong></div>
+                  <div><span>최악의 12개월</span><strong>{plan.historical_evidence.metrics.worst_12m_pct.toFixed(1)}%</strong></div>
+                  <div><span>12개월 손실 구간</span><strong>{plan.historical_evidence.metrics.negative_12m_windows_pct.toFixed(1)}%</strong></div>
+                  <div><span>최장 회복 대기</span><strong>{plan.historical_evidence.metrics.longest_underwater_months}개월</strong></div>
+                </div>
+                <div className="stability-section">
+                  <div className="stability-title">
+                    <strong>다기간 수익 일관성</strong>
+                    <span>서로 겹치는 월별 구간·연환산</span>
+                  </div>
+                  <div className="table-wrap stability-table">
+                    <table>
+                      <thead><tr><th>기간</th><th>구간 수</th><th>최악</th><th>하위 10%</th><th>중앙</th><th>손실 구간</th></tr></thead>
+                      <tbody>
+                        {plan.historical_evidence.metrics.rolling_horizons.map((horizon) => (
+                          <tr key={horizon.months}>
+                            <td data-label="기간"><strong>{horizon.years}년</strong>
+                              {horizon.sample_quality === "few_windows" && <small className="stability-sample-warning">구간 적음</small>}
+                            </td>
+                            <td data-label="구간 수">{horizon.window_count}개</td>
+                            <td data-label="최악" className={(horizon.worst_annualized_return_pct ?? 0) < 0 ? "fall" : ""}>
+                              {formatReturnPct(horizon.worst_annualized_return_pct)}</td>
+                            <td data-label="하위 10%">{formatReturnPct(horizon.p10_annualized_return_pct)}</td>
+                            <td data-label="중앙">{formatReturnPct(horizon.median_annualized_return_pct)}</td>
+                            <td data-label="손실 구간">{horizon.negative_windows_pct === null
+                              ? "—" : `${horizon.negative_windows}/${horizon.window_count} · ${horizon.negative_windows_pct.toFixed(1)}%`}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
             )}
             <div className={`historical-guard ${plan.historical_evidence.historical_guard.status}`}>
               <strong>{plan.historical_evidence.historical_guard.status === "over_observed_limits"

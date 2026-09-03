@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from calendar import monthrange
 from datetime import date, datetime
-from statistics import pstdev
+from statistics import median, pstdev
 from typing import Any
 
 
@@ -938,6 +938,22 @@ def _next_month_key(value: tuple[int, int]) -> tuple[int, int]:
     return (year + 1, 1) if month == 12 else (year, month + 1)
 
 
+def _percentile(values: list[float], percentile: float) -> float:
+    """정렬된 표본 사이를 선형 보간해 기술 통계용 백분위수를 계산한다."""
+    if not values:
+        raise ValueError("백분위수를 계산할 값이 필요해요.")
+    if not 0 <= percentile <= 100:
+        raise ValueError("percentile 은 0~100 사이여야 해요.")
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentile / 100
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    fraction = position - lower
+    return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
+
+
 def analyze_total_return_history(
     rows: list[dict[str, Any]],
     target_weights: dict[str, float],
@@ -1086,6 +1102,42 @@ def analyze_total_return_history(
     cagr = ((curve[-1] ** (1 / years)) - 1) * 100
     volatility = pstdev(monthly_returns) * math.sqrt(12) * 100 if len(monthly_returns) > 1 else 0.0
     worst_month = min(monthly_returns) * 100
+    rolling_horizons = []
+    for horizon_months in (12, 36, 60, 120):
+        annualized_returns = [
+            (curve[index] / curve[index - horizon_months]) ** (12 / horizon_months) * 100 - 100
+            for index in range(horizon_months, len(curve))
+        ]
+        window_count = len(annualized_returns)
+        if not annualized_returns:
+            rolling_horizons.append({
+                "years": horizon_months // 12,
+                "months": horizon_months,
+                "window_count": 0,
+                "worst_annualized_return_pct": None,
+                "p10_annualized_return_pct": None,
+                "median_annualized_return_pct": None,
+                "p90_annualized_return_pct": None,
+                "best_annualized_return_pct": None,
+                "negative_windows": 0,
+                "negative_windows_pct": None,
+                "sample_quality": "unavailable",
+            })
+            continue
+        negative_windows = sum(1 for value in annualized_returns if value < 0)
+        rolling_horizons.append({
+            "years": horizon_months // 12,
+            "months": horizon_months,
+            "window_count": window_count,
+            "worst_annualized_return_pct": round(min(annualized_returns), 4),
+            "p10_annualized_return_pct": round(_percentile(annualized_returns, 10), 4),
+            "median_annualized_return_pct": round(median(annualized_returns), 4),
+            "p90_annualized_return_pct": round(_percentile(annualized_returns, 90), 4),
+            "best_annualized_return_pct": round(max(annualized_returns), 4),
+            "negative_windows": negative_windows,
+            "negative_windows_pct": round(negative_windows / window_count * 100, 4),
+            "sample_quality": "repeated" if window_count >= 12 else "few_windows",
+        })
 
     quality_issues: list[str] = []
     if len(monthly_returns) < minimum_months:
@@ -1152,6 +1204,7 @@ def analyze_total_return_history(
             "longest_underwater_months": longest_underwater,
             "current_underwater_months": current_underwater,
             "rebalance_events": rebalance_events,
+            "rolling_horizons": rolling_horizons,
         },
         "historical_guard": {
             "status": guard_status,
@@ -1161,6 +1214,7 @@ def analyze_total_return_history(
         "methodology_note": (
             "사용자가 총수익이라고 확인한 월별 자료로 기본비중을 시작해 분기 말 5%p 이탈 때만 "
             "리밸런싱한 가상 과거 경로예요. 세금·거래비용은 제외하며 시장 조정 규칙은 적용하지 않아요. "
+            "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
         ),
     }

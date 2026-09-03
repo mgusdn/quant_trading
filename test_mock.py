@@ -624,6 +624,13 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert metrics["negative_12m_windows"] > 0
     assert metrics["longest_underwater_months"] > 0
     assert metrics["rebalance_events"] == 0
+    horizons = {row["years"]: row for row in metrics["rolling_horizons"]}
+    assert {years: row["window_count"] for years, row in horizons.items()} == {
+        1: 109, 3: 85, 5: 61, 10: 1,
+    }
+    assert horizons[1]["negative_windows"] > 0
+    assert horizons[10]["sample_quality"] == "few_windows"
+    assert horizons[10]["negative_windows_pct"] in {0.0, 100.0}
     assert result["historical_guard"]["status"] == "over_observed_limits"
     assert result["historical_guard"]["observed_loss_amount_krw"] == 2_000_000
     assert "손실예산 1,500,000원을 초과" in result["historical_guard"]["message"]
@@ -648,6 +655,10 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert monotonic["metrics"]["max_drawdown_pct"] == 0.0
     assert monotonic["metrics"]["longest_underwater_months"] == 0
     assert monotonic["historical_guard"]["status"] == "within_observed_history"
+    for row in monotonic["metrics"]["rolling_horizons"]:
+        assert row["negative_windows"] == 0
+        assert math.isclose(row["worst_annualized_return_pct"], 12.6825, abs_tol=1e-4)
+        assert row["worst_annualized_return_pct"] == row["median_annualized_return_pct"]
     print("✅ portfolio.analyze_total_return_history: 총수익 경로·MDD·원화 손실 가드 OK")
 
 
@@ -670,6 +681,10 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
     )
     assert limited["status"] == "limited"
     assert limited["historical_guard"]["status"] == "insufficient_evidence"
+    limited_horizons = {row["years"]: row for row in limited["metrics"]["rolling_horizons"]}
+    assert limited_horizons[1]["window_count"] == 13
+    assert limited_horizons[3]["sample_quality"] == "unavailable"
+    assert limited_horizons[3]["worst_annualized_return_pct"] is None
     usd = portfolio.analyze_total_return_history(
         _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
         source_name="달러 기준", includes_distributions=True, return_currency="USD",
