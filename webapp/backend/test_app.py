@@ -1310,9 +1310,12 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     )
     holdings = {
         "items": [
-            {"symbol": "VT", "name": "VT", "quantity": "7", "lastPrice": "10000", "currency": "KRW"},
-            {"symbol": "AAPL", "name": "Apple", "quantity": "1", "lastPrice": "10000", "currency": "KRW"},
-            {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "10000", "currency": "KRW"},
+            {"symbol": "VT", "name": "VT", "quantity": "7", "lastPrice": "10000",
+             "averagePurchasePrice": "10000", "currency": "KRW"},
+            {"symbol": "AAPL", "name": "Apple", "quantity": "1", "lastPrice": "10000",
+             "averagePurchasePrice": "10000", "currency": "KRW"},
+            {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "10000",
+             "averagePurchasePrice": "10000", "currency": "KRW"},
         ]
     }
     regime = {
@@ -1344,12 +1347,14 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
         if row["id"].startswith("account_")
     }
     assert set(account_checks) == {
-        "account_scope", "account_loss", "account_classification", "account_concentration",
+        "account_scope", "account_loss", "account_current_loss",
+        "account_classification", "account_concentration",
     }
     assert all(row["status"] == "passed" for row in account_checks.values())
     assert account_body["connected"] is True and account_body["actionable"] is True
     assert account_body["scope_guard"]["status"] == "aligned"
     assert account_body["loss_guard"]["status"] == "within_limits"
+    assert account_body["current_loss_guard"]["status"] == "within_limits"
     assert account_body["concentration_guard"]["status"] == "within_limit"
     assert account_body["current_weights"]["equity"] == 80.0
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
@@ -1364,9 +1369,9 @@ def test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger():
     )
     holdings = {"items": [
         {"symbol": "AAPL", "name": "Apple", "quantity": "8000",
-         "lastPrice": "10000", "currency": "KRW"},
+         "lastPrice": "10000", "averagePurchasePrice": "10000", "currency": "KRW"},
         {"symbol": "BND", "name": "BND", "quantity": "1000",
-         "lastPrice": "10000", "currency": "KRW"},
+         "lastPrice": "10000", "averagePurchasePrice": "10000", "currency": "KRW"},
     ]}
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1411,8 +1416,10 @@ def test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger():
 def test_portfolio_plan_loss_guard_blocks_account_amount_suggestions():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=2_000_000)
     holdings = {"items": [
-        {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "10000", "currency": "KRW"},
-        {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "10000", "currency": "KRW"},
+        {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "10000",
+         "averagePurchasePrice": "10000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "10000",
+         "averagePurchasePrice": "10000", "currency": "KRW"},
     ]}
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1439,6 +1446,59 @@ def test_portfolio_plan_loss_guard_blocks_account_amount_suggestions():
     print("✅ /api/portfolio-plan: 손실 가드 미통과 시 월 적립·계좌 금액 제안 동시 차단 OK")
 
 
+def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
+    profile = _portfolio_profile(
+        experience_level="over_3y", investable_assets_krw=10_000_000,
+        max_loss_budget_krw=4_000_000,
+    )
+    holdings = {"items": [
+        {
+            "symbol": "VT", "name": "VT", "quantity": "8", "lastPrice": "1000000",
+            "averagePurchasePrice": "1600000", "currency": "KRW",
+        },
+        {
+            "symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "1000000",
+            "averagePurchasePrice": "1000000", "currency": "KRW",
+        },
+    ]}
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+
+    def buying_power(_client, currency):
+        return 1_000_000 if currency == "KRW" else 0
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    current_loss = body["account"]["current_loss_guard"]
+    assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
+    assert body["account"]["loss_guard"]["status"] == "within_limits"
+    assert current_loss["status"] == "over_limits"
+    assert current_loss["current_unrealized_loss_krw"] == 4_800_000
+    assert current_loss["loss_budget_krw"] == 4_000_000
+    assert body["account"]["actionable"] is False
+    assert body["account"]["suggestions"] == []
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 0
+    gate = body["large_allocation_readiness"]
+    checks = {row["id"]: row["status"] for row in gate["criteria"]}
+    assert gate["status"] == "blocked" and gate["can_consider_large_allocation"] is False
+    assert checks["account_current_loss"] == "blocked"
+    assert "4,800,000원" in body["account"]["note"]
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 현재 미실현 손실예산 초과 시 신규 금액·큰 비중 검토 차단 OK")
+
+
 def test_portfolio_plan_preparation_blockers_suppress_suggestions():
     profile = _portfolio_profile(
         horizon_years=2, emergency_fund_months=1,
@@ -1449,7 +1509,8 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
     }
     holdings = {"items": [
-        {"symbol": "AAPL", "name": "Apple", "quantity": "100", "lastPrice": "1000", "currency": "KRW"},
+        {"symbol": "AAPL", "name": "Apple", "quantity": "100", "lastPrice": "1000",
+         "averagePurchasePrice": "1000", "currency": "KRW"},
     ]}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
@@ -1525,8 +1586,10 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     create_order.assert_not_called()
 
     concentrated_holdings = {"items": [
-        {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "1000000", "currency": "KRW"},
-        {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "1000000", "currency": "KRW"},
+        {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
     ]}
 
     def concentrated_buying_power(_client, currency):
@@ -1551,10 +1614,11 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 10
-    assert concentrated_gate["checks_total"] == 11
+    assert concentrated_gate["checks_passed"] == 11
+    assert concentrated_gate["checks_total"] == 12
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
+    assert concentrated_checks["account_current_loss"] == "passed"
     assert concentrated_checks["account_classification"] == "passed"
     assert concentrated_checks["account_concentration"] == "blocked"
     assert concentrated_body["account"]["concentration_guard"]["status"] == "over_limit"
@@ -1688,9 +1752,9 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     }
     holdings = {"items": [
         {"symbol": "AAPL", "name": "Apple", "quantity": "8",
-         "lastPrice": "10000", "currency": "KRW"},
+         "lastPrice": "10000", "averagePurchasePrice": "10000", "currency": "KRW"},
         {"symbol": "BND", "name": "BND", "quantity": "1",
-         "lastPrice": "10000", "currency": "KRW"},
+         "lastPrice": "10000", "averagePurchasePrice": "10000", "currency": "KRW"},
     ]}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
@@ -1858,6 +1922,7 @@ if __name__ == "__main__":
     test_portfolio_plan_connected_account_classifies_and_suggests()
     test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger()
     test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()
+    test_portfolio_plan_current_unrealized_loss_blocks_new_amounts()
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
     test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_reviews()
     test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_baseline()

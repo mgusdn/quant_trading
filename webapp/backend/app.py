@@ -995,6 +995,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 except Exception:  # noqa: BLE001
                     exchange_rate = None
                 holdings_items = holdings.get("items", [])
+                current_loss_guard = portfolio.build_current_unrealized_loss_guard(
+                    holdings_items, exchange_rate,
+                    saved.get("max_loss_budget_krw", 0),
+                )
                 security_types = _load_security_types()
                 preliminary_account = portfolio.analyze_account(
                     holdings_items, buying_krw, buying_usd, exchange_rate,
@@ -1019,6 +1023,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     capital_ready
                     and scope_guard["can_use_account_amounts"]
                     and account_loss_guard["status"] == "within_limits"
+                    and current_loss_guard["status"] == "within_limits"
                 )
                 if not capital_ready:
                     account_safety_reason = capital_pause_reason
@@ -1029,6 +1034,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                         "연결 계좌 실제 총액 기준으로 다시 계산한 결과, "
                         + account_loss_guard["message"]
                     )
+                elif current_loss_guard["status"] != "within_limits":
+                    account_safety_reason = current_loss_guard["message"]
                 else:
                     account_safety_reason = None
                 rebalance_blocked_reason = (
@@ -1048,6 +1055,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     **final_account,
                     "scope_guard": scope_guard,
                     "loss_guard": account_loss_guard,
+                    "current_loss_guard": current_loss_guard,
                 }
             except Exception as e:  # noqa: BLE001
                 account_analysis = {
@@ -1062,6 +1070,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     large_allocation_readiness,
                     account_analysis["scope_guard"],
                     account_analysis["loss_guard"],
+                    account_analysis["current_loss_guard"],
                     account_analysis,
                 )
             )

@@ -993,11 +993,13 @@ def add_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     scope_guard: dict[str, Any],
     account_loss_guard: dict[str, Any],
+    current_loss_guard: dict[str, Any],
     account_analysis: dict[str, Any],
 ) -> dict[str, Any]:
     """계좌를 조회한 경우 큰 비중 게이트에 실제 보유구조 검사를 붙인다."""
     scope_ready = bool(scope_guard.get("can_use_account_amounts"))
     loss_ready = account_loss_guard.get("status") == "within_limits"
+    current_loss_ready = current_loss_guard.get("status") == "within_limits"
     unclassified = account_analysis.get("unclassified") or []
     excluded_symbols = account_analysis.get("excluded_symbols") or []
     classification_ready = bool(
@@ -1040,11 +1042,20 @@ def add_account_checks_to_large_allocation_readiness(
         },
         {
             "id": "account_loss",
-            "label": "연결 계좌 실제 손실예산",
+            "label": "연결 계좌 고정 충격",
             "status": "passed" if loss_ready else "blocked",
             "detail": str(
                 account_loss_guard.get("message")
                 or "연결 계좌 실제 총액으로 손실예산을 다시 검사해야 해요."
+            ),
+        },
+        {
+            "id": "account_current_loss",
+            "label": "현재 미실현 손실",
+            "status": "passed" if current_loss_ready else "blocked",
+            "detail": str(
+                current_loss_guard.get("message")
+                or "현재 보유분의 미실현 손실을 손실예산과 비교해야 해요."
             ),
         },
         {
@@ -1067,7 +1078,10 @@ def add_account_checks_to_large_allocation_readiness(
         "checks_passed": sum(1 for criterion in criteria if criterion.get("status") == "passed"),
         "checks_total": len(criteria),
     }
-    if not scope_ready or not loss_ready or not classification_ready or not concentration_ready:
+    if (
+        not scope_ready or not loss_ready or not current_loss_ready
+        or not classification_ready or not concentration_ready
+    ):
         result.update({
             "status": "blocked",
             "can_consider_large_allocation": False,
@@ -2191,6 +2205,129 @@ def build_account_scope_guard(
         "message": (
             f"연결 계좌 총액이 프로필의 투자 가능 자산과 ±{tolerance_pct:g}% 범위에서 맞아요. "
             "실제 계좌 총액으로 손실예산을 한 번 더 검사해요."
+        ),
+    }
+
+
+def build_current_unrealized_loss_guard(
+    holdings_items: list[dict[str, Any]],
+    exchange_rate: float | None,
+    max_loss_budget_krw: float,
+) -> dict[str, Any]:
+    """매입단가 대비 현재 미실현 손익을 원화로 합쳐 사용자의 손실예산과 비교한다.
+
+    실현손익·입출금·세금·수수료·과거 고점 대비 낙폭은 알 수 없으므로 포함하지 않는다.
+    한 종목이라도 매입단가나 환율이 없으면 부분 합계로 통과시키지 않는다.
+    """
+    budget_value = float(max_loss_budget_krw or 0)
+    if not math.isfinite(budget_value) or budget_value < 0:
+        raise ValueError("원화 손실예산은 유한한 0 이상의 값이어야 해요.")
+    if exchange_rate is not None:
+        rate = float(exchange_rate)
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("환율은 유한한 0보다 큰 값이어야 해요.")
+    else:
+        rate = None
+
+    missing_symbols: list[str] = []
+    excluded_symbols: list[str] = []
+    position_results: list[dict[str, Any]] = []
+    total_profit_loss = 0.0
+    valued_positions = 0
+    for item in holdings_items:
+        symbol = str(item.get("symbol") or "알 수 없음").upper()
+        try:
+            quantity = float(item.get("quantity"))
+            last_price = float(item.get("lastPrice"))
+            average_price = float(item.get("averagePurchasePrice"))
+        except (TypeError, ValueError):
+            missing_symbols.append(symbol)
+            continue
+        if not all(math.isfinite(value) for value in (quantity, last_price, average_price)):
+            missing_symbols.append(symbol)
+            continue
+        if quantity < 0 or last_price < 0 or average_price < 0:
+            missing_symbols.append(symbol)
+            continue
+        if quantity == 0:
+            continue
+
+        currency = str(item.get("currency") or "KRW").upper()
+        if currency == "KRW":
+            currency_rate = 1.0
+        elif currency == "USD" and rate is not None:
+            currency_rate = rate
+        elif currency == "USD":
+            excluded_symbols.append(symbol)
+            continue
+        else:
+            missing_symbols.append(symbol)
+            continue
+
+        profit_loss_krw = quantity * (last_price - average_price) * currency_rate
+        total_profit_loss += profit_loss_krw
+        valued_positions += 1
+        position_results.append({
+            "symbol": symbol,
+            "profit_loss_krw": profit_loss_krw,
+        })
+
+    budget = int(round(budget_value))
+    net_profit_loss = int(round(total_profit_loss))
+    current_loss = max(-net_profit_loss, 0)
+    common = {
+        "loss_budget_krw": budget,
+        "net_unrealized_profit_loss_krw": net_profit_loss,
+        "current_unrealized_loss_krw": current_loss,
+        "valued_positions": valued_positions,
+        "position_results": position_results,
+        "missing_symbols": sorted(set(missing_symbols)),
+        "excluded_symbols": sorted(set(excluded_symbols)),
+        "coverage_complete": not missing_symbols and not excluded_symbols,
+        "method_boundary": (
+            "현재 보유분의 매입단가 대비 미실현 손익만 계산했어요. 실현손익·입출금·세금·수수료와 "
+            "과거 고점 대비 낙폭은 포함하지 않아 전체 투자손실이나 미래 최대손실을 뜻하지 않아요."
+        ),
+    }
+    if missing_symbols or excluded_symbols:
+        reasons: list[str] = []
+        if missing_symbols:
+            reasons.append(f"매입단가 또는 가격 확인 필요: {', '.join(sorted(set(missing_symbols)))}")
+        if excluded_symbols:
+            reasons.append(f"원화 환산 환율 필요: {', '.join(sorted(set(excluded_symbols)))}")
+        return {
+            **common,
+            "status": "incomplete",
+            "within_limit": False,
+            "message": (
+                f"현재 미실현 손실을 완전하게 계산할 수 없어요({'; '.join(reasons)}). "
+                "누락을 해결하기 전에는 신규 투입과 큰 비중 검토를 중지해요."
+            ),
+        }
+    if budget <= 0:
+        return {
+            **common,
+            "status": "needs_inputs",
+            "within_limit": False,
+            "message": "원화 손실예산을 입력해야 현재 미실현 손실과 비교할 수 있어요.",
+        }
+    if current_loss > budget:
+        return {
+            **common,
+            "status": "over_limits",
+            "within_limit": False,
+            "message": (
+                f"현재 순미실현손실 {current_loss:,}원이 손실예산 {budget:,}원을 넘어요. 신규 투입과 "
+                "금액 제안을 중지하고 생활자금·위험등급·보유 집중도를 먼저 다시 평가하세요."
+            ),
+        }
+    return {
+        **common,
+        "status": "within_limits",
+        "within_limit": True,
+        "message": (
+            f"현재 순미실현손실 {current_loss:,}원이 손실예산 {budget:,}원 안에 있어요. "
+            "실현손익과 과거 고점 낙폭을 포함한 전체 손실 보장은 아니에요."
         ),
     }
 

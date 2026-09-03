@@ -425,6 +425,23 @@ export interface PortfolioAccountAnalysis {
     positions: ConcentratedPosition[]
     message: string
   }
+  current_loss_guard?: {
+    status: "within_limits" | "over_limits" | "needs_inputs" | "incomplete"
+    within_limit: boolean
+    loss_budget_krw: number
+    net_unrealized_profit_loss_krw: number
+    current_unrealized_loss_krw: number
+    valued_positions: number
+    position_results: Array<{
+      symbol: string
+      profit_loss_krw: number
+    }>
+    missing_symbols: string[]
+    excluded_symbols: string[]
+    coverage_complete: boolean
+    message: string
+    method_boundary: string
+  }
   warnings?: string[]
   note?: string
   scope_guard?: {

@@ -1091,7 +1091,17 @@ export function PortfolioPage() {
                   <div className={`surface-note ${plan.account.loss_guard.status === "within_limits" ? "" : "warning-note"}`}
                     style={{ marginBottom: 10 }}>
                     <span className="surface-note-dot" />
-                    <span><strong>연결 계좌 손실 재검사:</strong> {plan.account.loss_guard.message}</span>
+                    <span><strong>연결 계좌 고정 충격 재검사:</strong> {plan.account.loss_guard.message}</span>
+                  </div>
+                )}
+                {plan.account.current_loss_guard && (
+                  <div className={`surface-note ${plan.account.current_loss_guard.within_limit ? "" : "warning-note"}`}
+                    style={{ marginBottom: 10 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>현재 미실현 손실:</strong> {plan.account.current_loss_guard.message}
+                      <small style={{ display: "block", marginTop: 4 }}>{plan.account.current_loss_guard.method_boundary}</small>
+                    </span>
                   </div>
                 )}
                 {plan.account.concentration_guard && (
@@ -1154,7 +1164,8 @@ export function PortfolioPage() {
                 {plan.account.connected && !plan.account.actionable
                   && (plan.account.unclassified?.length ?? 0) === 0
                   && (plan.account.scope_guard?.can_use_account_amounts ?? true)
-                  && (!plan.account.loss_guard || plan.account.loss_guard.status === "within_limits") && (
+                  && (!plan.account.loss_guard || plan.account.loss_guard.status === "within_limits")
+                  && (!plan.account.current_loss_guard || plan.account.current_loss_guard.status === "within_limits") && (
                   <div className="empty">{plan.account.note ?? "분기 점검 조건을 충족하면 금액 제안을 표시해요."}</div>
                 )}
               </>

@@ -1402,6 +1402,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     }
     scope = {"can_use_account_amounts": True, "message": "범위 일치"}
     loss = {"status": "within_limits", "message": "손실예산 안"}
+    current_loss = {"status": "within_limits", "message": "현재 미실현 손실예산 안"}
     target = {"equity": 80.0, "bond": 10.0, "gold": 5.0, "cash": 5.0}
     clean = portfolio.analyze_account(
         [
@@ -1412,11 +1413,11 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         5, 0, None, target,
     )
     allowed = portfolio.add_account_checks_to_large_allocation_readiness(
-        readiness, scope, loss, clean,
+        readiness, scope, loss, current_loss, clean,
     )
     assert allowed["status"] == "eligible_for_review"
     assert allowed["can_consider_large_allocation"] is True
-    assert allowed["checks_passed"] == allowed["checks_total"] == 5
+    assert allowed["checks_passed"] == allowed["checks_total"] == 6
 
     concentrated = portfolio.analyze_account(
         [
@@ -1426,7 +1427,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         10, 0, None, target, security_types={"AAPL": "STOCK"},
     )
     blocked = portfolio.add_account_checks_to_large_allocation_readiness(
-        readiness, scope, loss, concentrated,
+        readiness, scope, loss, current_loss, concentrated,
     )
     statuses = {row["id"]: row["status"] for row in blocked["criteria"]}
     assert blocked["status"] == "blocked" and blocked["can_consider_large_allocation"] is False
@@ -1439,7 +1440,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         0, 0, None, target, security_types={"MYSTERY": "ETF"},
     )
     unclassified = portfolio.add_account_checks_to_large_allocation_readiness(
-        readiness, scope, loss, unknown,
+        readiness, scope, loss, current_loss, unknown,
     )
     statuses = {row["id"]: row["status"] for row in unclassified["criteria"]}
     assert unclassified["status"] == "blocked"
@@ -1447,6 +1448,61 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert statuses["account_concentration"] == "blocked"
     assert "MYSTERY" in unclassified["next_action"]
     print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·개별 종목 10% 이내 강제 OK")
+
+
+def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
+    holdings = [
+        {
+            "symbol": "AAPL", "quantity": "3", "lastPrice": "100",
+            "averagePurchasePrice": "200", "currency": "KRW",
+        },
+        {
+            "symbol": "BND", "quantity": "1", "lastPrice": "200",
+            "averagePurchasePrice": "100", "currency": "KRW",
+        },
+    ]
+    exact = portfolio.build_current_unrealized_loss_guard(holdings, None, 200)
+    assert exact["status"] == "within_limits"
+    assert exact["net_unrealized_profit_loss_krw"] == -200
+    assert exact["current_unrealized_loss_krw"] == 200
+    assert exact["coverage_complete"] is True
+
+    over = portfolio.build_current_unrealized_loss_guard(holdings, None, 199)
+    assert over["status"] == "over_limits" and over["within_limit"] is False
+    assert "200원" in over["message"] and "199원" in over["message"]
+
+    usd = portfolio.build_current_unrealized_loss_guard([
+        {
+            "symbol": "VT", "quantity": "2", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "USD",
+        },
+    ], 1400, 30_000)
+    assert usd["status"] == "within_limits"
+    assert usd["current_unrealized_loss_krw"] == 28_000
+
+    missing_cost = portfolio.build_current_unrealized_loss_guard([
+        {"symbol": "AAPL", "quantity": "1", "lastPrice": "100", "currency": "KRW"},
+    ], None, 1_000)
+    assert missing_cost["status"] == "incomplete"
+    assert missing_cost["missing_symbols"] == ["AAPL"]
+
+    missing_fx = portfolio.build_current_unrealized_loss_guard([
+        {
+            "symbol": "VT", "quantity": "1", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "USD",
+        },
+    ], None, 1_000)
+    assert missing_fx["status"] == "incomplete"
+    assert missing_fx["excluded_symbols"] == ["VT"]
+
+    no_budget = portfolio.build_current_unrealized_loss_guard([], None, 0)
+    assert no_budget["status"] == "needs_inputs"
+    try:
+        portfolio.build_current_unrealized_loss_guard([], -1, 1_000)
+        raise AssertionError("0 이하 환율을 거부해야 해요")
+    except ValueError as error:
+        assert "0보다 큰" in str(error)
+    print("✅ portfolio 현재 미실현 손실 가드: 순손익·정확한 경계·매입단가·환율 누락 차단 OK")
 
 
 def test_portfolio_account_scope_guard_requires_same_analysis_principal():
@@ -3549,6 +3605,7 @@ if __name__ == "__main__":
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_portfolio_connected_account_gate_requires_classification_and_diversification()
+    test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis()
     test_portfolio_account_scope_guard_requires_same_analysis_principal()
     test_sma()
     test_ma_crossover_round_trip()
