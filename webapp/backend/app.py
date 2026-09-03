@@ -730,9 +730,15 @@ class PortfolioTotalReturnRow(BaseModel):
     cash: float
 
 
+class PortfolioAssetReturnRow(BaseModel):
+    month: str = Field(min_length=7, max_length=7)
+    total_return: float
+
+
 class PortfolioAssetSource(BaseModel):
     series_name: str = Field(min_length=1, max_length=120)
     source_url: str = Field(min_length=1, max_length=500)
+    rows: list[PortfolioAssetReturnRow] = Field(default_factory=list)
 
 
 class PortfolioEvidenceRequest(BaseModel):
@@ -797,6 +803,7 @@ def _portfolio_evidence_analysis(
             asset_sources=raw.get("asset_sources", {}),
             stored_dataset_sha256=raw.get("dataset_sha256"),
             require_stored_fingerprint=True,
+            require_source_snapshots=True,
             evaluation_basis="final_target",
             includes_distributions=raw.get("includes_distributions") is True,
             return_currency=raw.get("return_currency", ""),
@@ -905,6 +912,7 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             source_url=payload.get("source_url", ""),
             evidence_kind=payload["evidence_kind"],
             asset_sources=payload.get("asset_sources", {}),
+            require_source_snapshots=payload["evidence_kind"] == "observed",
             evaluation_basis="final_target",
             includes_distributions=payload["includes_distributions"],
             return_currency=payload["return_currency"],
@@ -922,6 +930,14 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             issues = analysis["evidence_integrity"]["asset_source_issues"]
             raise ValueError(
                 str(issues[0] if issues else "관측 자료의 자산군별 출처를 확인하세요.")
+            )
+        if payload["evidence_kind"] == "observed" and not (
+            analysis["evidence_integrity"]["source_snapshots_complete"]
+            and analysis["evidence_integrity"]["source_values_match"]
+        ):
+            issues = analysis["evidence_integrity"]["source_snapshot_issues"]
+            raise ValueError(
+                str(issues[0] if issues else "자산군별 원본 스냅샷을 확인하세요.")
             )
         payload["dataset_sha256"] = analysis["dataset_sha256"]
         analysis["stored_dataset_sha256"] = analysis["dataset_sha256"]

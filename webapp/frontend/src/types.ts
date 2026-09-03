@@ -625,6 +625,14 @@ export interface PortfolioHistoricalEvidence {
   asset_sources: Partial<Record<AssetClass, {
     series_name: string
     source_url: string
+    source_snapshot?: {
+      observation_months: number
+      period_from: string | null
+      period_to: string | null
+      snapshot_sha256: string | null
+      matches_dataset: boolean
+      mismatch_count: number | null
+    }
   }>>
   dataset_sha256: string | null
   stored_dataset_sha256: string | null
@@ -644,11 +652,14 @@ export interface PortfolioHistoricalEvidence {
   minimum_months: number
   quality_issues: string[]
   evidence_integrity: {
-    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "documented_observed"
+    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "documented_observed" | "source_matched_observed"
     meets_large_allocation_standard: boolean
     source_url_valid: boolean
     asset_sources_complete: boolean
     asset_source_issues: string[]
+    source_snapshots_complete: boolean
+    source_values_match: boolean
+    source_snapshot_issues: string[]
     fingerprint_status: "missing" | "not_required" | "match" | "mismatch"
     unique_return_counts: Record<AssetClass, number>
     all_asset_series_identical: boolean

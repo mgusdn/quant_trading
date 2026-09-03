@@ -849,9 +849,9 @@ def build_large_allocation_readiness(
     )
     evidence_integrity = historical_evidence.get("evidence_integrity", {})
     integrity_status = evidence_integrity.get("status", "missing")
-    integrity_ready = integrity_status == "documented_observed"
+    integrity_ready = integrity_status == "source_matched_observed"
     integrity_blocked = integrity_status in {
-        "hypothetical", "suspicious", "fingerprint_mismatch",
+        "hypothetical", "suspicious", "fingerprint_mismatch", "source_snapshot_mismatch",
     }
     integrity_detail = str(
         evidence_integrity.get("message")
@@ -927,7 +927,7 @@ def build_large_allocation_readiness(
             "detail": quality_detail,
         },
         {
-            "id": "evidence_integrity", "label": "실측 출처와 자료 형태",
+            "id": "evidence_integrity", "label": "실측 출처·원본 대조·자료 형태",
             "status": "passed" if integrity_ready else ("blocked" if integrity_blocked else "pending"),
             "detail": integrity_detail,
         },
@@ -1364,6 +1364,11 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "asset_source_issues": [
                 "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처가 필요해요."
             ],
+            "source_snapshots_complete": False,
+            "source_values_match": False,
+            "source_snapshot_issues": [
+                "주식·채권·금·현금 각각의 month,total_return 원본 스냅샷 CSV가 필요해요."
+            ],
             "fingerprint_status": "missing",
             "stored_dataset_sha256": None,
             "unique_return_counts": {asset: 0 for asset in ASSET_CLASSES},
@@ -1511,6 +1516,124 @@ def _dataset_sha256(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _source_snapshot_sha256(
+    parsed_rows: list[tuple[tuple[int, int], float]],
+) -> str:
+    canonical_rows = [
+        {
+            "month": f"{month_key[0]:04d}-{month_key[1]:02d}",
+            "total_return": value,
+        }
+        for month_key, value in parsed_rows
+    ]
+    encoded = json.dumps(
+        canonical_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _assess_source_snapshots(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    asset_sources: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, Any]], list[str], bool, bool]:
+    """자산군별 정규화 스냅샷의 월·값이 결합 데이터의 해당 열과 같은지 대조한다."""
+    raw_sources = asset_sources if isinstance(asset_sources, dict) else {}
+    expected_months = [month_key for month_key, _ in parsed_rows]
+    expected_values = {
+        asset: {month_key: values[asset] for month_key, values in parsed_rows}
+        for asset in ASSET_CLASSES
+    }
+    summaries: dict[str, dict[str, Any]] = {}
+    issues: list[str] = []
+    snapshots_complete = True
+    values_match = True
+    for asset in ASSET_CLASSES:
+        raw_source = raw_sources.get(asset)
+        raw_snapshot = raw_source.get("rows") if isinstance(raw_source, dict) else None
+        if not isinstance(raw_snapshot, list) or not raw_snapshot:
+            snapshots_complete = False
+            values_match = False
+            issues.append(
+                f"{ASSET_LABELS[asset]} month,total_return 원본 스냅샷 CSV가 없어요."
+            )
+            summaries[asset] = {
+                "observation_months": 0,
+                "period_from": None,
+                "period_to": None,
+                "snapshot_sha256": None,
+                "matches_dataset": False,
+                "mismatch_count": None,
+            }
+            continue
+        if len(raw_snapshot) > 1200:
+            snapshots_complete = False
+            values_match = False
+            issues.append(
+                f"{ASSET_LABELS[asset]} 원본 스냅샷은 최대 1200개월까지 저장할 수 있어요."
+            )
+            summaries[asset] = {
+                "observation_months": len(raw_snapshot),
+                "period_from": None,
+                "period_to": None,
+                "snapshot_sha256": None,
+                "matches_dataset": False,
+                "mismatch_count": None,
+            }
+            continue
+        snapshot_rows: list[tuple[tuple[int, int], float]] = []
+        snapshot_error: str | None = None
+        for row in raw_snapshot:
+            try:
+                month_key = _parse_month(row.get("month") if isinstance(row, dict) else None)
+                value = float(row["total_return"])
+                if not math.isfinite(value) or value <= -100.0:
+                    raise ValueError("총수익률 값이 올바르지 않아요.")
+            except (KeyError, TypeError, ValueError) as error:
+                snapshot_error = str(error)
+                break
+            snapshot_rows.append((month_key, value))
+        snapshot_rows.sort(key=lambda item: item[0])
+        month_keys = [month_key for month_key, _ in snapshot_rows]
+        duplicate_months = len(month_keys) != len(set(month_keys))
+        exact_months = month_keys == expected_months and not duplicate_months
+        mismatch_count = sum(
+            1
+            for month_key, value in snapshot_rows
+            if month_key in expected_values[asset]
+            and not math.isclose(value, expected_values[asset][month_key], abs_tol=1e-8)
+        )
+        matches_dataset = snapshot_error is None and exact_months and mismatch_count == 0
+        if snapshot_error is not None:
+            snapshots_complete = False
+            values_match = False
+            issues.append(f"{ASSET_LABELS[asset]} 원본 스냅샷을 읽을 수 없어요: {snapshot_error}")
+        elif not exact_months:
+            values_match = False
+            issues.append(
+                f"{ASSET_LABELS[asset]} 원본 스냅샷의 월 목록이 결합 CSV와 정확히 같아야 해요."
+            )
+        elif mismatch_count:
+            values_match = False
+            issues.append(
+                f"{ASSET_LABELS[asset]} 원본 스냅샷과 결합 CSV 값이 {mismatch_count}개월 달라요."
+            )
+        summaries[asset] = {
+            "observation_months": len(snapshot_rows),
+            "period_from": (
+                f"{snapshot_rows[0][0][0]:04d}-{snapshot_rows[0][0][1]:02d}"
+                if snapshot_rows else None
+            ),
+            "period_to": (
+                f"{snapshot_rows[-1][0][0]:04d}-{snapshot_rows[-1][0][1]:02d}"
+                if snapshot_rows else None
+            ),
+            "snapshot_sha256": _source_snapshot_sha256(snapshot_rows) if snapshot_rows else None,
+            "matches_dataset": matches_dataset,
+            "mismatch_count": mismatch_count if snapshot_error is None else None,
+        }
+    return summaries, issues, snapshots_complete, values_match
+
+
 def total_return_dataset_sha256(rows: list[dict[str, Any]]) -> str:
     """API 저장 전에 월별 수익률 행을 분석기와 같은 방식으로 정규화해 지문을 만든다."""
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
@@ -1542,6 +1665,7 @@ def _assess_evidence_integrity(
     asset_sources: dict[str, Any] | None,
     stored_dataset_sha256: str | None,
     require_stored_fingerprint: bool,
+    require_source_snapshots: bool,
 ) -> dict[str, Any]:
     """수익률 자료가 큰 비중 판단에 쓸 최소한의 출처·형태 조건을 갖췄는지 본다.
 
@@ -1558,6 +1682,12 @@ def _assess_evidence_integrity(
     source_url_valid = _is_public_https_url(normalized_url)
     normalized_asset_sources, asset_source_issues = _normalize_asset_sources(asset_sources)
     asset_sources_complete = not asset_source_issues
+    snapshot_summaries, source_snapshot_issues, source_snapshots_complete, source_values_match = (
+        _assess_source_snapshots(parsed_rows, asset_sources)
+    )
+    for asset, summary in snapshot_summaries.items():
+        if asset in normalized_asset_sources:
+            normalized_asset_sources[asset]["source_snapshot"] = summary
     dataset_sha256 = _dataset_sha256(parsed_rows)
     normalized_stored_fingerprint = str(stored_dataset_sha256 or "").strip().lower()
     stored_fingerprint_valid = (
@@ -1611,6 +1741,18 @@ def _assess_evidence_integrity(
             "현재 월별 수익률에서 다시 계산한 지문이 저장 당시 지문과 달라요. 앱 밖 편집·손상 또는 "
             "자료 교체 가능성이 있으므로 원본 CSV를 다시 확인하고 저장하세요."
         )
+    elif require_source_snapshots and not source_snapshots_complete:
+        status = "source_snapshot_missing"
+        message = (
+            (source_snapshot_issues[0] + " " if source_snapshot_issues else "")
+            + "네 자산군의 정규화 원본 스냅샷이 모두 있어야 결합 CSV의 값을 대조할 수 있어요."
+        )
+    elif require_source_snapshots and not source_values_match:
+        status = "source_snapshot_mismatch"
+        message = (
+            (source_snapshot_issues[0] + " " if source_snapshot_issues else "")
+            + "원본 스냅샷과 결합 CSV가 일치하기 전에는 큰 비중 판단에 사용하지 않아요."
+        )
     elif all_asset_series_identical or not risky_series_vary:
         status = "suspicious"
         reasons = []
@@ -1625,19 +1767,25 @@ def _assess_evidence_integrity(
             + "해 실제 시장 관측 자료 형태로 보기 어려워요. 원자료 열과 단위를 다시 확인하세요."
         )
     else:
-        status = "documented_observed"
+        status = "source_matched_observed" if source_values_match else "documented_observed"
         message = (
+            "네 자산군 원본 스냅샷의 모든 월·값이 결합 CSV와 일치하고 출처·데이터 지문을 기록했어요. "
+            "출처 웹사이트에서 직접 내려받았는지와 원자료의 진위·정확성을 인증한 것은 아니에요."
+            if source_values_match else
             "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처, 데이터 지문을 기록했어요. "
-            "원자료 내용을 내려받아 대조하거나 진위·정확성을 독립 인증한 것은 아니에요."
+            "원본 스냅샷을 대조하지 않아 큰 비중 판단에는 아직 사용하지 않아요."
         )
 
     return {
         "status": status,
-        "meets_large_allocation_standard": status == "documented_observed",
+        "meets_large_allocation_standard": status == "source_matched_observed",
         "source_url_valid": source_url_valid,
         "asset_sources_complete": asset_sources_complete,
         "asset_source_issues": asset_source_issues,
         "asset_sources": normalized_asset_sources,
+        "source_snapshots_complete": source_snapshots_complete,
+        "source_values_match": source_values_match,
+        "source_snapshot_issues": source_snapshot_issues,
         "dataset_sha256": dataset_sha256,
         "fingerprint_status": fingerprint_status,
         "stored_dataset_sha256": (
@@ -1897,6 +2045,7 @@ def analyze_total_return_history(
     asset_sources: dict[str, Any] | None = None,
     stored_dataset_sha256: str | None = None,
     require_stored_fingerprint: bool = False,
+    require_source_snapshots: bool = False,
     evaluation_basis: str = "provided_target",
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
@@ -2004,6 +2153,7 @@ def analyze_total_return_history(
         asset_sources=asset_sources,
         stored_dataset_sha256=stored_dataset_sha256,
         require_stored_fingerprint=require_stored_fingerprint,
+        require_source_snapshots=require_source_snapshots,
     )
 
     balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
@@ -2223,9 +2373,9 @@ def analyze_total_return_history(
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             f"큰 비중 근거에는 최신 완료월보다 최대 {maximum_data_lag_months}개월 늦은 자료까지만 "
             "사용하며 이 최신성 문턱은 수익 보장 기준이 아닌 갱신 누락 방지 규칙이에요. "
-            "자산군별 공개 HTTPS 출처와 저장·조회 때 대조하는 데이터 지문은 재현·손상 검출을 "
-            "위한 기록일 뿐 원문을 자동 대조하거나 진위를 인증하지 않으며, 과거 성과는 미래 "
-            "수익이나 최대손실을 보장하지 않아요."
+            "자산군별 원본 스냅샷의 월·값은 결합 CSV와 전수 대조하고 저장·조회 때 데이터 지문도 "
+            "비교해요. 다만 출처 웹사이트에서 직접 내려받은 파일인지와 진위를 인증하지 않으며, "
+            "과거 성과는 미래 수익이나 최대손실을 보장하지 않아요."
         ),
     }
 

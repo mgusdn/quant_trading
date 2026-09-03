@@ -780,8 +780,8 @@ def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=9):
     return rows
 
 
-def _portfolio_asset_sources():
-    return {
+def _portfolio_asset_sources(rows=None):
+    sources = {
         "equity": {
             "series_name": "VT 월별 총수익",
             "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
@@ -799,6 +799,13 @@ def _portfolio_asset_sources():
             "source_url": "https://www.ishares.com/us/products/314116/ishares-0-3-month-treasury-bond-etf",
         },
     }
+    if rows is not None:
+        for asset in portfolio.ASSET_CLASSES:
+            sources[asset]["rows"] = [
+                {"month": row["month"], "total_return": row[asset]}
+                for row in rows
+            ]
+    return sources
 
 
 def test_portfolio_total_return_history_describes_observed_risk_and_guards_capital():
@@ -962,14 +969,15 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
         "return_currency": "KRW",
         "as_of": date(2026, 9, 4),
     }
+    observed_rows = _portfolio_observed_like_rows(120, start_year=2016, start_month=9)
     unverified = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], **base_options,
     )
     assert unverified["evidence_integrity"]["status"] == "unverified"
 
     hypothetical = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="hypothetical", **base_options,
     )
     assert hypothetical["data_quality"] == "sufficient"
@@ -977,30 +985,35 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     assert "분석 연습" in hypothetical["evidence_integrity"]["message"]
 
     no_url = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed", **base_options,
     )
     assert no_url["evidence_integrity"]["status"] == "unverified"
 
+    copied_rows = _portfolio_total_return_rows()
     copied = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
+        copied_rows, portfolio.BASE_ALLOCATIONS["moderate"],
         evidence_kind="observed", source_url="https://www.portfoliovisualizer.com/",
-        asset_sources=_portfolio_asset_sources(), **base_options,
+        asset_sources=_portfolio_asset_sources(copied_rows), require_source_snapshots=True,
+        **base_options,
     )
     assert copied["evidence_integrity"]["status"] == "suspicious"
     assert copied["evidence_integrity"]["all_asset_series_identical"] is True
     assert copied["evidence_integrity"]["meets_large_allocation_standard"] is False
 
     observed = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
         source_url="https://www.portfoliovisualizer.com/",
-        asset_sources=_portfolio_asset_sources(), **base_options,
+        asset_sources=_portfolio_asset_sources(observed_rows), require_source_snapshots=True,
+        **base_options,
     )
     integrity = observed["evidence_integrity"]
-    assert integrity["status"] == "documented_observed"
+    assert integrity["status"] == "source_matched_observed"
     assert integrity["source_url_valid"] is True
     assert integrity["asset_sources_complete"] is True
+    assert integrity["source_snapshots_complete"] is True
+    assert integrity["source_values_match"] is True
     assert integrity["meets_large_allocation_standard"] is True
     assert len(observed["dataset_sha256"]) == 64
     assert observed["evidence_integrity"]["fingerprint_status"] == "not_required"
@@ -1008,36 +1021,54 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
         integrity["unique_return_counts"][asset] >= portfolio.MIN_DISTINCT_RISKY_RETURNS
         for asset in ("equity", "bond", "gold")
     )
-    assert "독립 인증한 것은 아니" in integrity["message"]
+    assert "인증한 것은 아니" in integrity["message"]
 
     sealed = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
-        asset_sources=_portfolio_asset_sources(),
+        asset_sources=_portfolio_asset_sources(observed_rows),
         stored_dataset_sha256=observed["dataset_sha256"],
-        require_stored_fingerprint=True, **base_options,
+        require_stored_fingerprint=True, require_source_snapshots=True, **base_options,
     )
-    assert sealed["evidence_integrity"]["status"] == "documented_observed"
+    assert sealed["evidence_integrity"]["status"] == "source_matched_observed"
     assert sealed["evidence_integrity"]["fingerprint_status"] == "match"
 
     unsealed = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
-        asset_sources=_portfolio_asset_sources(), require_stored_fingerprint=True,
+        asset_sources=_portfolio_asset_sources(observed_rows), require_stored_fingerprint=True,
+        require_source_snapshots=True,
         **base_options,
     )
     assert unsealed["evidence_integrity"]["status"] == "unsealed_observed"
     assert unsealed["evidence_integrity"]["meets_large_allocation_standard"] is False
 
     mismatched = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        observed_rows,
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
-        asset_sources=_portfolio_asset_sources(), stored_dataset_sha256="0" * 64,
-        require_stored_fingerprint=True, **base_options,
+        asset_sources=_portfolio_asset_sources(observed_rows), stored_dataset_sha256="0" * 64,
+        require_stored_fingerprint=True, require_source_snapshots=True, **base_options,
     )
     assert mismatched["evidence_integrity"]["status"] == "fingerprint_mismatch"
     assert mismatched["evidence_integrity"]["fingerprint_status"] == "mismatch"
     assert mismatched["evidence_integrity"]["meets_large_allocation_standard"] is False
+
+    missing_snapshots = portfolio.analyze_total_return_history(
+        observed_rows, portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        asset_sources=_portfolio_asset_sources(), require_source_snapshots=True,
+        **base_options,
+    )
+    assert missing_snapshots["evidence_integrity"]["status"] == "source_snapshot_missing"
+
+    source_mismatch = _portfolio_asset_sources(observed_rows)
+    source_mismatch["equity"]["rows"][0]["total_return"] += 0.01
+    mismatched_source = portfolio.analyze_total_return_history(
+        observed_rows, portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        asset_sources=source_mismatch, require_source_snapshots=True, **base_options,
+    )
+    assert mismatched_source["evidence_integrity"]["status"] == "source_snapshot_mismatch"
+    assert mismatched_source["evidence_integrity"]["source_values_match"] is False
+    assert "1개월 달라" in mismatched_source["evidence_integrity"]["message"]
 
     invalid_sources = _portfolio_asset_sources()
     invalid_sources["cash"] = {
@@ -1287,10 +1318,11 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert missing_amounts["status"] == "blocked"
     assert "입력" in missing_amounts["next_action"]
 
+    history_rows = _portfolio_observed_like_rows()
     history = portfolio.analyze_total_return_history(
-        _portfolio_observed_like_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
+        history_rows, portfolio.BASE_ALLOCATIONS["aggressive"],
         source_name="관측형 검증", source_url="https://www.portfoliovisualizer.com/",
-        asset_sources=_portfolio_asset_sources(),
+        asset_sources=_portfolio_asset_sources(history_rows), require_source_snapshots=True,
         evidence_kind="observed", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
@@ -1324,10 +1356,11 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
 
+    suspicious_rows = _portfolio_total_return_rows()
     suspicious_history = portfolio.analyze_total_return_history(
-        _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
+        suspicious_rows, portfolio.BASE_ALLOCATIONS["aggressive"],
         source_name="복제된 입력", source_url="https://www.portfoliovisualizer.com/",
-        asset_sources=_portfolio_asset_sources(),
+        asset_sources=_portfolio_asset_sources(suspicious_rows), require_source_snapshots=True,
         evidence_kind="observed", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),

@@ -59,7 +59,10 @@ const EVIDENCE_INTEGRITY_LABEL = {
   traceable_observed: "기존 출처 기록 보완 필요",
   unsealed_observed: "저장 지문 재확인 필요",
   fingerprint_mismatch: "데이터 지문 불일치",
+  source_snapshot_missing: "원본 스냅샷 필요",
+  source_snapshot_mismatch: "원본 값 불일치",
   documented_observed: "자산군별 출처 기록",
+  source_matched_observed: "원본 스냅샷 대조 완료",
 }
 
 type EvidenceAssetSources = Record<AssetClass, { series_name: string; source_url: string }>
@@ -141,6 +144,26 @@ function parseTotalReturnCsv(text: string): PortfolioTotalReturnRow[] {
     return {
       month: cells[0], equity: values[0], bond: values[1], gold: values[2], cash: values[3],
     }
+  })
+}
+
+function parseAssetReturnCsv(text: string, asset: AssetClass): Array<{ month: string; total_return: number }> {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((line) => line.trim())
+  if (lines.length < 2) throw new Error(`${ASSET_LABEL[asset]} 원본 CSV에 헤더와 월별 데이터가 필요해요.`)
+  const headers = lines[0].split(",").map((value) => value.trim().toLowerCase())
+  if (headers.length !== 2 || headers[0] !== "month" || headers[1] !== "total_return") {
+    throw new Error(`${ASSET_LABEL[asset]} 원본 CSV 첫 줄은 month,total_return 순서여야 해요.`)
+  }
+  return lines.slice(1).map((line, index) => {
+    const cells = line.split(",").map((value) => value.trim())
+    if (cells.length !== 2) {
+      throw new Error(`${ASSET_LABEL[asset]} 원본 CSV ${index + 2}번째 줄의 열 개수를 확인하세요.`)
+    }
+    const totalReturn = Number(cells[1])
+    if (!Number.isFinite(totalReturn)) {
+      throw new Error(`${ASSET_LABEL[asset]} 원본 CSV ${index + 2}번째 줄의 수익률은 숫자여야 해요.`)
+    }
+    return { month: cells[0], total_return: totalReturn }
   })
 }
 
@@ -385,6 +408,8 @@ export function PortfolioPage() {
   const [evidenceAssetSources, setEvidenceAssetSources] = useState<EvidenceAssetSources>(
     EMPTY_EVIDENCE_ASSET_SOURCES,
   )
+  const [evidenceAssetFiles, setEvidenceAssetFiles] = useState<Partial<Record<AssetClass, File | null>>>({})
+  const [evidenceAssetFileVersion, setEvidenceAssetFileVersion] = useState(0)
   const [evidenceCurrency, setEvidenceCurrency] = useState<"KRW" | "USD">("KRW")
   const [evidenceConfirmed, setEvidenceConfirmed] = useState(false)
   const evidenceFileInput = useRef<HTMLInputElement>(null)
@@ -514,16 +539,34 @@ export function PortfolioPage() {
     setError(null)
     try {
       const rows = parseTotalReturnCsv(await evidenceFile.text())
+      const assetSources: Partial<Record<AssetClass, {
+        series_name: string
+        source_url: string
+        rows: Array<{ month: string; total_return: number }>
+      }>> = {}
+      if (evidenceKind === "observed") {
+        for (const asset of ASSET_ORDER) {
+          const sourceFile = evidenceAssetFiles[asset]
+          if (!sourceFile) throw new Error(`${ASSET_LABEL[asset]} 원본 스냅샷 CSV가 필요해요.`)
+          assetSources[asset] = {
+            series_name: evidenceAssetSources[asset].series_name.trim(),
+            source_url: evidenceAssetSources[asset].source_url.trim(),
+            rows: parseAssetReturnCsv(await sourceFile.text(), asset),
+          }
+        }
+      }
       await api.savePortfolioEvidence({
         source_name: evidenceSource.trim(),
         source_url: evidenceSourceUrl.trim(),
         evidence_kind: evidenceKind,
-        asset_sources: evidenceKind === "observed" ? evidenceAssetSources : {},
+        asset_sources: assetSources,
         return_currency: evidenceCurrency,
         includes_distributions: true,
         rows,
       })
       setEvidenceFile(null)
+      setEvidenceAssetFiles({})
+      setEvidenceAssetFileVersion((current) => current + 1)
       setEvidenceConfirmed(false)
       if (evidenceFileInput.current) evidenceFileInput.current.value = ""
       await loadPlan()
@@ -541,6 +584,8 @@ export function PortfolioPage() {
     try {
       await api.clearPortfolioEvidence()
       setEvidenceFile(null)
+      setEvidenceAssetFiles({})
+      setEvidenceAssetFileVersion((current) => current + 1)
       setEvidenceConfirmed(false)
       if (evidenceFileInput.current) evidenceFileInput.current.value = ""
       await loadPlan()
@@ -558,6 +603,7 @@ export function PortfolioPage() {
   const evidenceAssetSourcesComplete = evidenceKind !== "observed" || ASSET_ORDER.every((asset) => (
     Boolean(evidenceAssetSources[asset].series_name.trim())
     && Boolean(evidenceAssetSources[asset].source_url.trim())
+    && Boolean(evidenceAssetFiles[asset])
   ))
 
   return (
@@ -868,6 +914,14 @@ export function PortfolioPage() {
                           {source.source_url.startsWith("https://")
                             ? <a href={source.source_url} target="_blank" rel="noreferrer">출처 열기</a>
                             : <small>공개 HTTPS 출처 필요</small>}
+                          {source.source_snapshot && (
+                            <small className={source.source_snapshot.matches_dataset ? "rise" : "fall"}>
+                              {source.source_snapshot.matches_dataset
+                                ? `원본 ${source.source_snapshot.observation_months}개월 · 결합 CSV 일치`
+                                : `원본 대조 실패${source.source_snapshot.mismatch_count
+                                  ? ` · ${source.source_snapshot.mismatch_count}개월 불일치` : ""}`}
+                            </small>
+                          )}
                         </div>
                       )
                     })}
@@ -1085,9 +1139,20 @@ export function PortfolioPage() {
                           [asset]: { ...current[asset], source_url: event.target.value },
                         }))} />
                     </label>
+                    <label>
+                      <span>원본 스냅샷 CSV</span>
+                      <input key={`${asset}-${evidenceAssetFileVersion}`} type="file" accept=".csv,text/csv"
+                        onChange={(event) => setEvidenceAssetFiles((current) => ({
+                          ...current,
+                          [asset]: event.target.files?.[0] ?? null,
+                        }))} />
+                    </label>
                   </div>
                 ))}
-                <div className="hint">페이지 주소를 기록하며 서버가 원문을 다운로드하거나 수익률 값과 대조하지는 않습니다.</div>
+                <div className="hint">
+                  원본 스냅샷 형식: month,total_return · 서버가 네 스냅샷의 월과 값을 결합 CSV의 각 열과 전부 대조합니다.
+                  웹페이지에서 직접 내려받은 파일인지까지 인증하지는 않습니다.
+                </div>
               </div>
             )}
             <label className="portfolio-check">
@@ -1099,7 +1164,7 @@ export function PortfolioPage() {
               CSV 형식: month,equity,bond,gold,cash · 월은 YYYY-MM, 수익률은 1.2 또는 -3.4처럼 % 단위
             </div>
             <div className="surface-note warning-note" style={{ marginTop: 8 }}>
-              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군 각각의 공개 HTTPS 출처, 데이터 지문, 자산군별 최소 변동 형태가 모두 필요합니다.</span>
+              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군의 공개 HTTPS 출처와 원본 스냅샷, 결합 CSV 전수 일치, 저장 지문, 최소 변동 형태가 모두 필요합니다.</span>
             </div>
             <div className="btn-row" style={{ marginTop: 12 }}>
               <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed || !evidenceAssetSourcesComplete}

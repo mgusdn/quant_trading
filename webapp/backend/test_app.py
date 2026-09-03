@@ -972,8 +972,8 @@ def _portfolio_observed_like_evidence_rows(
     return rows
 
 
-def _portfolio_asset_sources():
-    return {
+def _portfolio_asset_sources(rows=None):
+    sources = {
         "equity": {
             "series_name": "VT 월별 총수익",
             "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
@@ -991,6 +991,13 @@ def _portfolio_asset_sources():
             "source_url": "https://www.ishares.com/us/products/314116/ishares-0-3-month-treasury-bond-etf",
         },
     }
+    if rows is not None:
+        for asset in portfolio.ASSET_CLASSES:
+            sources[asset]["rows"] = [
+                {"month": row["month"], "total_return": row[asset]}
+                for row in rows
+            ]
+    return sources
 
 
 def test_portfolio_store_round_trip_and_review_date():
@@ -1067,6 +1074,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         "includes_distributions": True,
         "rows": _portfolio_observed_like_evidence_rows(120),
     }
+    payload["asset_sources"] = _portfolio_asset_sources(payload["rows"])
     captured = {}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "save",
@@ -1077,7 +1085,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 200, response.text
     evidence_body = response.json()["evidence"]
     assert evidence_body["data_quality"] == "sufficient"
-    assert evidence_body["evidence_integrity"]["status"] == "documented_observed"
+    assert evidence_body["evidence_integrity"]["status"] == "source_matched_observed"
+    assert evidence_body["evidence_integrity"]["source_snapshots_complete"] is True
+    assert evidence_body["evidence_integrity"]["source_values_match"] is True
     assert evidence_body["evidence_integrity"]["asset_sources_complete"] is True
     assert evidence_body["evidence_integrity"]["fingerprint_status"] == "match"
     assert len(evidence_body["dataset_sha256"]) == 64
@@ -1151,6 +1161,26 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 400
     assert "현금 출처" in response.json()["detail"]
 
+    missing_source_snapshots = {
+        **payload,
+        "asset_sources": _portfolio_asset_sources(),
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=missing_source_snapshots,
+        )
+    assert response.status_code == 400
+    assert "원본 스냅샷" in response.json()["detail"]
+
+    mismatched_source_snapshot = json.loads(json.dumps(payload))
+    mismatched_source_snapshot["asset_sources"]["equity"]["rows"][0]["total_return"] += 0.01
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=mismatched_source_snapshot,
+        )
+    assert response.status_code == 400
+    assert "1개월 달라" in response.json()["detail"]
+
     rejected = dict(payload)
     rejected["includes_distributions"] = False
     with mock.patch.object(portfolio_store, "load", return_value=profile):
@@ -1166,6 +1196,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         **payload,
         "rows": _portfolio_observed_like_evidence_rows(120, start_year=2010),
     }
+    stale_payload["asset_sources"] = _portfolio_asset_sources(stale_payload["rows"])
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -1273,6 +1304,7 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1643,6 +1675,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1669,7 +1702,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
     assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
-    assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "documented_observed"
+    assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "source_matched_observed"
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
 
@@ -1739,6 +1772,7 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1786,6 +1820,7 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
         "evidence_kind": "observed", "includes_distributions": True,
         "rows": evidence_rows, "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     regime = {
         "regime": "risk_on", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1840,6 +1875,7 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
         "includes_distributions": True, "rows": evidence_rows,
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,

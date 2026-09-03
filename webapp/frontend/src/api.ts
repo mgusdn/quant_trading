@@ -110,6 +110,7 @@ export const api = {
     asset_sources: Partial<Record<AssetClass, {
       series_name: string
       source_url: string
+      rows: Array<{ month: string; total_return: number }>
     }>>
     return_currency: "KRW" | "USD"
     includes_distributions: true
