@@ -991,7 +991,9 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert body["allocation"]["final"] == {"equity": 65.0, "bond": 22.0, "gold": 8.0, "cash": 5.0}
     assert body["account"] is None
     assert body["contribution_plan"]["monthly_amount_krw"] == 300000
-    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 300000
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
     stress = {row["id"]: row for row in body["stress_test"]["scenarios"]}
@@ -1024,11 +1026,13 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     guard = response.json()["stress_test"]["capital_guard"]
     assert guard["status"] == "needs_inputs"
     assert guard["loss_budget_krw"] == 0
+    assert response.json()["contribution_plan"]["status"] == "blocked"
+    assert sum(response.json()["contribution_plan"]["allocations_krw"].values()) == 0
     print("✅ /api/portfolio-plan: 기존 프로필의 원화 손실예산 누락 호환 OK")
 
 
 def test_portfolio_plan_connected_account_classifies_and_suggests():
-    profile = _portfolio_profile(experience_level="over_3y")
+    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
     holdings = {
         "items": [
             {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "10000", "currency": "KRW"},
@@ -1056,11 +1060,42 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
 
     assert response.status_code == 200, response.text
     account_body = response.json()["account"]
+    assert response.json()["stress_test"]["capital_guard"]["status"] == "within_limits"
     assert account_body["connected"] is True and account_body["actionable"] is True
     assert account_body["current_weights"]["equity"] == 80.0
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 연결 계좌 자산군 집계/제안 + 주문 호출 없음 OK")
+
+
+def test_portfolio_plan_loss_guard_blocks_account_amount_suggestions():
+    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=2_000_000)
+    holdings = {"items": [
+        {"symbol": "AAPL", "name": "Apple", "quantity": "8", "lastPrice": "10000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "10000", "currency": "KRW"},
+    ]}
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", return_value=0), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["stress_test"]["capital_guard"]["status"] == "over_limits"
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert body["account"]["actionable"] is False
+    assert body["account"]["suggestions"] == []
+    assert "전체 금액 투입은 보류" in body["account"]["note"]
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 손실 가드 미통과 시 월 적립·계좌 금액 제안 동시 차단 OK")
 
 
 def test_portfolio_plan_preparation_blockers_suppress_suggestions():
@@ -1190,6 +1225,7 @@ if __name__ == "__main__":
     test_portfolio_plan_without_account_returns_target_and_no_orders()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_connected_account_classifies_and_suggests()
+    test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()
     test_portfolio_plan_preparation_blockers_suppress_suggestions()
     test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     print("\n모든 웹 백엔드 테스트 통과 🎉")

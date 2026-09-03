@@ -479,8 +479,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert underweight["allocations_krw"]["equity"] == 0
     assert sum(underweight["allocations_krw"].values()) == 10_000
 
-    blocked = portfolio.build_contribution_plan(300_000, 25, target, can_invest=False)
+    blocked = portfolio.build_contribution_plan(
+        300_000, 25, target, can_invest=False, blocked_reason="손실 기준 확인 필요",
+    )
     assert blocked["status"] == "blocked" and sum(blocked["allocations_krw"].values()) == 0
+    assert blocked["reason"] == "손실 기준 확인 필요"
 
     policy = portfolio.build_operating_policy(_portfolio_profile(), "moderate")
     assert "보장하지 않" in policy["guarantee_boundary"]
@@ -624,8 +627,10 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     paused = portfolio.analyze_account(
         holdings, 10, 0, None, target,
         security_types={"AAPL": "STOCK"}, can_rebalance=False,
+        blocked_reason="손실 가드 통과 전 금액 제안 중지",
     )
     assert paused["suggestions"] == [] and paused["actionable"] is False
+    assert paused["note"] == "손실 가드 통과 전 금액 제안 중지"
     print("✅ portfolio.analyze_account: 일반주/ETF/현금/환율 실패/빈 계좌/제안 차단 OK")
 
 

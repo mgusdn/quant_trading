@@ -801,6 +801,19 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             assessment["confirmed_risk_level"], market_regime["regime"],
         )
         review = portfolio.next_quarterly_review(saved.get("last_reviewed_at"))
+        stress_test = portfolio.build_stress_test(
+            saved.get("investable_assets_krw", 0), allocation["final"],
+            max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
+            declared_loss_tolerance=saved.get("max_loss_tolerance"),
+            can_invest=assessment["status"] == "ready",
+        )
+        capital_ready = stress_test["capital_guard"]["status"] == "within_limits"
+        if assessment["status"] != "ready":
+            capital_pause_reason = "투자 준비 항목을 해결하기 전에는 신규 투입과 리밸런싱 금액 제안을 만들지 않아요."
+        elif not capital_ready:
+            capital_pause_reason = stress_test["capital_guard"]["message"]
+        else:
+            capital_pause_reason = None
         warnings: list[str] = []
         if market_regime["regime"] == "unavailable":
             warnings.append(market_regime["reason"])
@@ -823,7 +836,12 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                         allocation["final"], security_types=_load_security_types(),
                         classification_overrides=saved.get("classification_overrides", {}),
                         threshold_pct=5.0,
-                        can_rebalance=assessment["status"] == "ready" and review["is_due"],
+                        can_rebalance=capital_ready and review["is_due"],
+                        blocked_reason=(
+                            capital_pause_reason
+                            if not capital_ready else
+                            f"다음 분기 점검일({review['next_review_date']}) 전에는 금액 제안을 만들지 않아요."
+                        ),
                     ),
                 }
             except Exception as e:  # noqa: BLE001
@@ -843,13 +861,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             saved.get("monthly_contribution_day", 25),
             allocation["final"],
             current_values_krw=account_values,
-            can_invest=assessment["status"] == "ready",
-        )
-        stress_test = portfolio.build_stress_test(
-            saved.get("investable_assets_krw", 0), allocation["final"],
-            max_loss_budget_krw=saved.get("max_loss_budget_krw", 0),
-            declared_loss_tolerance=saved.get("max_loss_tolerance"),
-            can_invest=assessment["status"] == "ready",
+            can_invest=capital_ready,
+            blocked_reason=capital_pause_reason,
         )
         if stress_test["capital_guard"]["status"] == "over_limits":
             warnings.append(stress_test["capital_guard"]["message"])

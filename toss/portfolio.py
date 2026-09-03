@@ -439,6 +439,7 @@ def build_contribution_plan(
     *,
     current_values_krw: dict[str, float] | None = None,
     can_invest: bool = True,
+    blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """새 돈을 매도보다 먼저 부족 자산군에 배분하는 월 적립 규칙을 만든다."""
     if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
@@ -455,7 +456,7 @@ def build_contribution_plan(
             "contribution_day": int(contribution_day),
             "allocations_krw": {asset: 0 for asset in ASSET_CLASSES},
             "method": "none",
-            "reason": "투자 준비 항목을 해결하기 전에는 월 적립을 시작하지 않아요.",
+            "reason": blocked_reason or "투자 준비 항목을 해결하기 전에는 월 적립을 시작하지 않아요.",
         }
     if amount == 0:
         return {
@@ -757,6 +758,7 @@ def analyze_account(
     classification_overrides: dict[str, str] | None = None,
     threshold_pct: float = 5.0,
     can_rebalance: bool = True,
+    blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """보유자산을 자산군으로 합치고 목표 대비 차이와 참고금액을 계산한다."""
     if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
@@ -867,7 +869,11 @@ def analyze_account(
         "unclassified": unclassified,
         "excluded_symbols": excluded_symbols,
         "warnings": warnings,
-        "note": "가용 현금의 목표 비중을 먼저 남기고 부족한 자산군에 배분한 뒤, 필요한 경우에만 과다 자산군 축소를 검토하세요.",
+        "note": (
+            blocked_reason
+            if not can_rebalance and blocked_reason
+            else "가용 현금의 목표 비중을 먼저 남기고 부족한 자산군에 배분한 뒤, 필요한 경우에만 과다 자산군 축소를 검토하세요."
+        ),
     }
 
 

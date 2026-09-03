@@ -498,7 +498,7 @@ export function PortfolioPage() {
                 <strong>{({
                   blocked: "투자 준비 먼저",
                   needs_inputs: "입력 필요",
-                  within_limits: "두 손실 기준 안",
+                  within_limits: "입력한 손실 기준 안",
                   over_limits: "전체 투입 보류",
                 })[plan.stress_test.capital_guard.status]}</strong>
               </div>
@@ -628,7 +628,7 @@ export function PortfolioPage() {
                             <td data-label="참고 행동">
                               {suggestion
                                 ? `${suggestion.action === "INCREASE" ? "늘리기" : "줄이기"} ${formatWon(suggestion.amount_krw)}${suggestion.preferred_symbol ? ` · ${suggestion.preferred_symbol} 예시` : ""}`
-                                : <span className="hint">허용 범위</span>}
+                                : <span className="hint">{plan.account?.actionable ? "허용 범위" : "금액 제안 중지"}</span>}
                             </td>
                           </tr>
                         )
@@ -658,7 +658,7 @@ export function PortfolioPage() {
                   </div>
                 )}
                 {plan.account.connected && !plan.account.actionable && (plan.account.unclassified?.length ?? 0) === 0 && (
-                  <div className="empty">투자 준비 항목을 해결하고 분기 점검일이 되면 금액 제안을 표시해요.</div>
+                  <div className="empty">{plan.account.note ?? "분기 점검 조건을 충족하면 금액 제안을 표시해요."}</div>
                 )}
               </>
             )}
