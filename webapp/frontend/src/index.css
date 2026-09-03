@@ -16,6 +16,8 @@
   --rise-dim: #fdecee;
   --fall: #1b64da; /* 하락/손실 — 국내 시세 관례(파랑), 브랜드 블루보다 한 톤 짙게 */
   --fall-dim: #eaf1fe;
+  --warn: #b45309; /* 주의/위험 배지 — 상승/하락 색과 겹치지 않는 중립 경고색(호박색) */
+  --warn-dim: #fef3e2;
 
   --accent: #3182f6; /* 토스 시그니처 블루 */
   --accent-hover: #2272e8;
@@ -27,9 +29,9 @@
   --font-body: "PretendardVariable", "Pretendard", -apple-system, "Apple SD Gothic Neo", sans-serif;
   --font-mono: "PretendardVariable", "Pretendard", -apple-system, "Apple SD Gothic Neo", sans-serif;
 
-  --radius-sm: 10px;
-  --radius-md: 16px;
-  --radius-lg: 20px;
+  --radius-sm: 8px;
+  --radius-md: 8px;
+  --radius-lg: 8px;
 
   --shadow-card: 0 1px 2px rgba(25, 31, 40, 0.04), 0 12px 24px -16px rgba(25, 31, 40, 0.12);
   --shadow-pop: 0 4px 10px -2px rgba(49, 130, 246, 0.28);
@@ -74,7 +76,7 @@ h2,
 h3 {
   font-family: var(--font-display);
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: 0;
   margin: 0;
 }
 
@@ -114,6 +116,17 @@ button {
   padding: 12px 20px;
   background: var(--surface);
   border-bottom: 1px solid var(--border-soft);
+}
+
+.topbar-spacer {
+  flex: 1;
+}
+
+.topbar-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .nav-toggle {
@@ -240,7 +253,7 @@ button {
   font-family: var(--font-display);
   font-size: 15.5px;
   font-weight: 800;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
 }
 
 .brand-text span {
@@ -248,7 +261,7 @@ button {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-faint);
-  letter-spacing: 0.01em;
+  letter-spacing: 0;
 }
 
 .nav {
@@ -308,7 +321,9 @@ button {
 
 .main {
   padding: 32px 40px 64px;
+  width: 100%;
   max-width: 1200px;
+  margin: 0 auto;
 }
 
 .page-header {
@@ -328,13 +343,14 @@ button {
   color: var(--text-dim);
   font-size: 13.5px;
   margin-top: 5px;
+  max-width: 760px;
 }
 
 .eyebrow {
   font-family: var(--font-body);
   font-size: 12px;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   color: var(--accent);
 }
 
@@ -346,6 +362,7 @@ button {
   box-shadow: var(--shadow-card);
   border-radius: var(--radius-lg);
   padding: 24px;
+  min-width: 0;
 }
 
 .card + .card {
@@ -356,12 +373,13 @@ button {
   font-family: var(--font-display);
   font-size: 15px;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   margin-bottom: 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
 }
 
 .field-grid {
@@ -528,6 +546,7 @@ button {
   cursor: pointer;
   transition: background 0.12s ease, transform 0.05s ease;
   white-space: nowrap;
+  min-height: 40px;
 }
 
 .btn:hover {
@@ -581,6 +600,179 @@ button {
   display: flex;
   gap: 10px;
   align-items: center;
+  flex-wrap: wrap;
+}
+
+.section-tabs {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  margin: 0 0 18px;
+}
+
+.section-tab {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  min-height: 34px;
+  padding: 8px 14px;
+}
+
+.section-tab:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.section-tab.active {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.run-card {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) fit-content(360px);
+  gap: 16px;
+  align-items: end;
+}
+
+.run-card > .btn-row,
+.run-card > .surface-note {
+  min-width: 0;
+}
+
+.run-card > .btn-row {
+  justify-content: flex-end;
+}
+
+.run-card > .surface-note {
+  align-self: stretch;
+  max-width: 360px;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 700;
+  min-height: 28px;
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.status-pill.safe {
+  background: #edfdf5;
+  border-color: #c8f4dc;
+  color: #14804a;
+}
+
+.surface-note {
+  align-items: flex-start;
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  color: var(--text-dim);
+  display: flex;
+  gap: 10px;
+  line-height: 1.65;
+  min-width: 0;
+  overflow-wrap: break-word;
+  padding: 12px 14px;
+  word-break: keep-all;
+}
+
+.surface-note strong {
+  color: var(--text);
+}
+
+.surface-note-dot {
+  background: var(--accent);
+  border-radius: 999px;
+  flex: 0 0 auto;
+  height: 7px;
+  margin-top: 7px;
+  width: 7px;
+}
+
+.result-hero {
+  align-items: flex-end;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 16px;
+}
+
+.result-title {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.result-value {
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  text-align: right;
+}
+
+.insight-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.insight {
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+.insight-label {
+  color: var(--text-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  margin-bottom: 5px;
+}
+
+.insight-value {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.inline-cluster {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.chart-shell {
+  min-height: 220px;
 }
 
 /* ── 데이터 표기 ──────────────────────────────────────────────────── */
@@ -625,6 +817,7 @@ button {
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-md);
   padding: 14px 16px;
+  min-width: 0;
 }
 
 .stat-label {
@@ -639,9 +832,10 @@ button {
   font-family: var(--font-display);
   font-size: 20px;
   font-weight: 800;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 table {
@@ -668,23 +862,32 @@ tbody td {
 }
 
 tbody tr:hover {
-  background: var(--accent-dim);
+  background: #f6faff;
 }
 
 .table-wrap {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
   overflow-x: auto;
 }
 
+.table-wrap table {
+  min-width: 680px;
+}
+
 .badge {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
   font-family: var(--font-body);
   font-size: 11px;
   font-weight: 700;
   padding: 4px 10px;
-  border-radius: 999px;
+  border-radius: 8px;
   border: none;
   background: var(--surface-2);
   color: var(--text-dim);
+  line-height: 1.35;
+  white-space: nowrap;
 }
 
 .badge.rise {
@@ -700,6 +903,164 @@ tbody tr:hover {
 .badge.accent {
   color: var(--accent);
   background: var(--accent-dim);
+}
+
+.badge.warning {
+  color: var(--warn);
+  background: var(--warn-dim);
+}
+
+.badge.neutral {
+  color: var(--text-dim);
+  background: var(--surface-2);
+}
+
+.badge.lg {
+  font-size: 13px;
+  padding: 7px 14px;
+  border-radius: 10px;
+}
+
+/* ── 오늘 판단 카드 ────────────────────────────────────────────────
+ * "쉬운 모드"/전략 상세 결과 최상단에 두는 판단 요약 카드.
+ * .verdict-card 뒤에 톤 클래스(watch/buy/sell/risk)를 붙여 색을 정한다. */
+.verdict-card {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.verdict-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-faint);
+}
+
+.verdict-value {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.verdict-desc {
+  font-size: 13.5px;
+  color: var(--text-dim);
+  line-height: 1.65;
+  word-break: keep-all;
+}
+
+.verdict-card.watch {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+.verdict-card.watch .verdict-value {
+  color: var(--text);
+}
+
+.verdict-card.buy {
+  background: var(--rise-dim);
+  border-color: #fbd4d8;
+}
+.verdict-card.buy .verdict-value {
+  color: var(--rise);
+}
+
+.verdict-card.sell {
+  background: var(--fall-dim);
+  border-color: #cfe0fb;
+}
+.verdict-card.sell .verdict-value {
+  color: var(--fall);
+}
+
+.verdict-card.risk {
+  background: var(--warn-dim);
+  border-color: #f7ddb0;
+}
+.verdict-card.risk .verdict-value {
+  color: var(--warn);
+}
+
+/* ── 결과 요약 3줄(오늘 신호/과거 성과/위험 해석) ───────────────────── */
+.summary-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.summary-line {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-dim);
+}
+
+.summary-line strong {
+  flex: 0 0 auto;
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* ── 용어 설명 한 줄(지표/전문용어 아래 붙는 쉬운 풀이) ─────────────── */
+.term-note {
+  font-size: 12px;
+  color: var(--text-faint);
+  line-height: 1.55;
+  margin-top: 4px;
+  word-break: keep-all;
+}
+
+/* ── 진행 상태 표시(로딩 중 여러 단계) ──────────────────────────────── */
+.progress-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.progress-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+
+.progress-step.done {
+  color: var(--text-dim);
+}
+
+.progress-step.active {
+  color: var(--accent);
+}
+
+.progress-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  flex: 0 0 auto;
+}
+
+.progress-step.done .progress-step-dot {
+  background: var(--text-faint);
+}
+
+.progress-step.active .progress-step-dot {
+  background: var(--accent);
+}
+
+.progress-step-sep {
+  color: var(--border);
+  font-size: 11px;
 }
 
 .hint {
@@ -738,6 +1099,7 @@ details[open] > summary::before {
   padding: 12px 14px;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.55;
 }
 
 .empty {
@@ -779,4 +1141,129 @@ code {
   background: var(--border-soft);
   margin: 20px 0;
   border: none;
+}
+
+@media (max-width: 760px) {
+  .topbar {
+    padding: 10px 12px;
+  }
+
+  .brand-text span {
+    display: none;
+  }
+
+  .topbar-context .status-pill:first-child {
+    display: none;
+  }
+
+  .main {
+    padding: 20px 14px 48px;
+  }
+
+  .page-header {
+    align-items: flex-start;
+    margin-bottom: 18px;
+  }
+
+  .page-header h1 {
+    font-size: 22px;
+  }
+
+  .card {
+    padding: 16px;
+  }
+
+  .card-title {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .field-grid,
+  .stat-grid,
+  .insight-grid,
+  .run-card,
+  .result-hero {
+    grid-template-columns: 1fr;
+  }
+
+  .result-value {
+    text-align: left;
+  }
+
+  .btn,
+  .btn-secondary,
+  .section-tab {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .section-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+
+  .symbol-picker-dropdown {
+    max-width: min(92vw, 320px);
+  }
+
+  .verdict-card {
+    padding: 16px;
+  }
+
+  .verdict-value {
+    font-size: 20px;
+  }
+
+  /* 표를 세로 카드 목록으로 바꾼다 — 표를 감싼 .table-wrap 에 mobile-cards 클래스를 추가하고,
+   * 각 <td>에 data-label="컬럼명" 을 넣어두면 이 규칙이 적용된다. */
+  .table-wrap.mobile-cards table,
+  .table-wrap.mobile-cards thead,
+  .table-wrap.mobile-cards tbody,
+  .table-wrap.mobile-cards tr,
+  .table-wrap.mobile-cards td {
+    display: block;
+    width: 100%;
+  }
+
+  .table-wrap.mobile-cards {
+    overflow-x: visible;
+  }
+
+  .table-wrap.mobile-cards table {
+    min-width: 0;
+  }
+
+  .table-wrap.mobile-cards thead {
+    display: none;
+  }
+
+  .table-wrap.mobile-cards tr {
+    border-bottom: 1px solid var(--border-soft);
+    padding: 10px 4px;
+  }
+
+  .table-wrap.mobile-cards tr:last-child {
+    border-bottom: none;
+  }
+
+  .table-wrap.mobile-cards td {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    border-bottom: none;
+    padding: 4px 6px;
+    white-space: normal;
+    text-align: right;
+  }
+
+  .table-wrap.mobile-cards td[data-label]::before {
+    content: attr(data-label);
+    color: var(--text-faint);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: left;
+  }
 }

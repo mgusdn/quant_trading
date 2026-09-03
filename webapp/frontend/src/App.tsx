@@ -34,12 +34,21 @@ function App() {
   const [tab, setTab] = useState<Tab>("easy")
   const [navOpen, setNavOpen] = useState(false)
   const [handoff, setHandoff] = useState<StudyHandoff | null>(null)
+  const [easySeed, setEasySeed] = useState<string | null>(null)
+  const activeTab = TABS.find((t) => t.id === tab)
 
   const openStudy = (target: StudyTarget, next: StudyHandoff) => {
     setHandoff(next)
     setTab(target)
   }
   const clearHandoff = () => setHandoff(null)
+
+  // 계좌 현황/관심 종목에서 특정 종목을 "쉬운 모드"로 바로 넘길 때 쓴다.
+  const openEasy = (symbol: string) => {
+    setEasySeed(symbol)
+    setTab("easy")
+  }
+  const clearEasySeed = () => setEasySeed(null)
 
   useEffect(() => {
     if (!navOpen) return
@@ -76,8 +85,13 @@ function App() {
           </div>
           <div className="brand-text">
             <strong>toss_bot</strong>
-            <span>STRATEGY CONSOLE</span>
+            <span>읽기 전용 분석 도구</span>
           </div>
+        </div>
+        <div className="topbar-spacer" />
+        <div className="topbar-context">
+          {activeTab && <span className="status-pill">{activeTab.label}</span>}
+          <span className="status-pill safe">읽기 전용</span>
         </div>
       </header>
 
@@ -110,14 +124,16 @@ function App() {
         </nav>
 
         <div className="sidebar-footer">
-          READ-ONLY 콘솔
+          웹 콘솔은 읽기 전용
           <br />
-          실주문은 CLI에서만
+          주문은 미리보기까지만
         </div>
       </aside>
 
       <main className="main">
-        {tab === "easy" && <EasyPage onStudy={openStudy} />}
+        {tab === "easy" && (
+          <EasyPage onStudy={openStudy} initialSymbol={easySeed ?? undefined} onSeedConsumed={clearEasySeed} />
+        )}
         {STRATEGY_ORDER.includes(tab as Strategy) && (
           <StrategyPage
             key={tab}
@@ -126,8 +142,8 @@ function App() {
             onConsumed={clearHandoff}
           />
         )}
-        {tab === "account" && <AccountPage />}
-        {tab === "watchlist" && <WatchlistPage />}
+        {tab === "account" && <AccountPage onOpenEasy={openEasy} onStudy={openStudy} />}
+        {tab === "watchlist" && <WatchlistPage onOpenEasy={openEasy} onStudy={openStudy} />}
         {tab === "guide" && <GuidePage />}
       </main>
     </div>

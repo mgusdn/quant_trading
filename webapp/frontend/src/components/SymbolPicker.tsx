@@ -18,16 +18,10 @@ export function SymbolPicker({
   onChange: (symbol: string) => void
   placeholder?: string
 }) {
-  const [query, setQuery] = useState(value)
   const [open, setOpen] = useState(false)
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([])
-  const { results, searching, searchError } = useStockSearch(query)
+  const { results, searching, searchError } = useStockSearch(value)
   const rootRef = useRef<HTMLDivElement>(null)
-
-  // 부모가 value를 바꾸면(초기값 등) 입력창 텍스트도 맞춘다.
-  useEffect(() => {
-    setQuery(value)
-  }, [value])
 
   useEffect(() => {
     api.watchlist().then((r) => setWatchlist(r.items)).catch(() => {
@@ -46,20 +40,18 @@ export function SymbolPicker({
   }, [])
 
   const handleSelect = (item: Candidate) => {
-    setQuery(item.symbol)
     onChange(item.symbol)
     setOpen(false)
   }
 
-  const showingSearch = query.trim().length > 0
+  const showingSearch = value.trim().length > 0
   const list: Candidate[] = showingSearch ? results : watchlist
 
   return (
     <div className="symbol-picker" ref={rootRef}>
       <input
-        value={query}
+        value={value}
         onChange={(e) => {
-          setQuery(e.target.value)
           onChange(e.target.value)
           setOpen(true)
         }}

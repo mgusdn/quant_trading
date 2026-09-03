@@ -14,39 +14,37 @@ export function errMsg(e: unknown): string {
  * AbortController로 취소한다 — WatchlistPage(직접 검색)와 SymbolPicker(입력창 자동완성)가
  * 공유한다. */
 export function useStockSearch(query: string) {
-  const [results, setResults] = useState<StockSearchItem[]>([])
-  const [searching, setSearching] = useState(false)
-  const [searchError, setSearchError] = useState<string | null>(null)
+  const [state, setState] = useState<{
+    query: string
+    results: StockSearchItem[]
+    searchError: string | null
+  }>({ query: "", results: [], searchError: null })
+  const q = query.trim()
 
   useEffect(() => {
-    const q = query.trim()
-    if (!q) {
-      setResults([])
-      setSearchError(null)
-      setSearching(false)
-      return
-    }
-    setSearching(true)
+    if (!q) return
     const controller = new AbortController()
     const timer = setTimeout(() => {
       api.searchStocks(q, controller.signal)
         .then((r) => {
-          setResults(r.results)
-          setSearchError(null)
+          setState({ query: q, results: r.results, searchError: null })
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return
-          setSearchError(errMsg(e))
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setSearching(false)
+          setState({ query: q, results: [], searchError: errMsg(e) })
         })
     }, 300)
     return () => {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [query])
+  }, [q])
 
-  return { results, searching, searchError }
+  if (!q) return { results: [], searching: false, searchError: null }
+  const isCurrentQuery = state.query === q
+  return {
+    results: isCurrentQuery ? state.results : [],
+    searching: !isCurrentQuery,
+    searchError: isCurrentQuery ? state.searchError : null,
+  }
 }

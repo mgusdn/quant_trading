@@ -97,6 +97,17 @@ export interface OptimizeRobustResponse {
   ranked: OptimizeRobustRanked[]
 }
 
+// 파라미터 민감도 히트맵용 — optimize-robust 와 달리 top 으로 잘리지 않은 전체 격자를
+// axes(파라미터 축 이름 1~2개)와 함께 내려준다.
+export interface OptimizeRobustGridResponse {
+  symbol: string
+  strategy: string
+  candle_count: number
+  metric: string
+  axes: string[]
+  ranked: OptimizeRobustRanked[]
+}
+
 export interface StressTestWindowResult {
   windows_evaluated?: number
   windows_skipped?: number
@@ -205,9 +216,67 @@ export interface AccountHistoryItem {
   timestamp: string
   market_value_krw: number | null
   market_value_usd: number | null
+  // market_value_usd 를 그날의 환율로 원화 환산한 값. 환율 조회 실패 시 null(과거
+  // 기록에는 이 필드 자체가 없을 수 있음 — 옵셔널로도 취급).
+  market_value_krw_converted?: number | null
   profit_loss_rate: number | null
 }
 
 export interface AccountHistoryResponse {
   items: AccountHistoryItem[]
+}
+
+/** /api/tax-summary — "미실현" 손익 기준 절세 참고 정보. 완전한 세금 계산이 아니라
+ * 참고용이라는 걸 note 로 항상 함께 내려준다. */
+export interface TaxHint {
+  recommendation: string
+  would_be_taxable: boolean
+  additional_taxable_krw: number
+  status_before: {
+    total_realized_krw: number
+    deduction_limit_krw: number
+    remaining_deduction_krw: number
+    taxable_gain_krw: number
+  }
+  status_after: {
+    total_realized_krw: number
+    deduction_limit_krw: number
+    remaining_deduction_krw: number
+    taxable_gain_krw: number
+  }
+}
+
+export interface TaxSummaryItem {
+  symbol: string
+  name: string | null
+  currency: string
+  unrealized_gain_native: number | null
+  unrealized_gain_krw: number | null
+  tax_hint: TaxHint | null
+}
+
+export interface TaxSummaryResponse {
+  items: TaxSummaryItem[]
+  exchange_rate_usd_krw: number | null
+  exchange_rate_error: string | null
+  note: string
+}
+
+// 실제 계좌 보유 비중 vs 목표 비중 리밸런싱 제안 — 참고용, 주문은 나가지 않는다.
+export interface RebalanceSuggestion {
+  symbol: string
+  current_pct: number
+  target_pct: number
+  diff_pct: number
+  action: "BUY" | "SELL"
+  amount: number
+}
+
+export interface RebalancePlanResponse {
+  total_value: number
+  current_weights: Record<string, number>
+  target_weights: Record<string, number>
+  suggestions: RebalanceSuggestion[]
+  excluded_symbols?: string[]
+  note?: string
 }

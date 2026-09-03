@@ -17,6 +17,30 @@ function badgeClassFor(action: string | undefined): string {
   return "accent"
 }
 
+// signal.detail은 백엔드가 만든 원시 지표 문자열("MA13=..., MA20=...")이라 그대로 보여주면
+// 해석이 필요하다. action/strategy만으로 만들 수 있는 자연어 한 줄을 앞에 덧붙여서 보완한다.
+function interpretAction(action: string | undefined): string {
+  switch (action) {
+    case "BUY":
+      return "오늘은 매수 신호가 떴어요. 다만 이미 오른 뒤라면 따라 사기 전에 한 번 더 확인하는 게 좋아요."
+    case "SELL":
+      return "오늘은 매도 신호가 떴어요. 보유 중이라면 청산을 검토해볼 시점이에요."
+    case "MIXED":
+      return "전략마다 신호가 갈렸어요. 아래 항목별 결과를 확인해보세요."
+    default:
+      return "오늘은 관망입니다. 지금 새로 매수 신호가 생긴 상태는 아니에요."
+  }
+}
+
+const HOLD_NEXT_CHECK: Partial<Record<Strategy, string>> = {
+  ma: "짧은 평균선이 다시 꺾이는지, 새로운 매수 신호가 뜨는지 다음에 다시 확인해보세요.",
+  ibs: "종가가 저가권으로 눌리며 IBS가 매수 임계값 아래로 내려가는지 다음에 다시 확인해보세요.",
+  vbo: "오늘 목표가를 종가가 돌파하는지 다음에 다시 확인해보세요.",
+  vote: "여러 지표가 동시에 매수 쪽으로 모이는지 다음에 다시 확인해보세요.",
+  combo: "매수 조건이 새로 충족되는지 다음에 다시 확인해보세요.",
+  portfolio: "배분된 전략 중 매수 신호가 뜨는 항목이 있는지 다음에 다시 확인해보세요.",
+}
+
 interface AutoResult {
   description: string
   signal: SignalResponse
@@ -36,6 +60,8 @@ export function SignalSection({
   const [count, setCount] = useState(300)
   const [short, setShort] = useState(5)
   const [long, setLong] = useState(20)
+  const [guardMaxLosses, setGuardMaxLosses] = useState("")
+  const [guardMaxDrawdown, setGuardMaxDrawdown] = useState("")
   const [ibsBuy, setIbsBuy] = useState(0.2)
   const [ibsSell, setIbsSell] = useState(0.8)
   const [k, setK] = useState(0.5)
@@ -71,6 +97,7 @@ export function SignalSection({
     setMode("manual")
     manualCall.run({
       symbol, strategy, count, short, long,
+      guard_max_losses: guardMaxLosses || undefined, guard_max_drawdown: guardMaxDrawdown || undefined,
       ibs_buy: ibsBuy, ibs_sell: ibsSell, k, min_votes: minVotes, allocations,
     })
   }
@@ -97,7 +124,7 @@ export function SignalSection({
   return (
     <>
       <div className="card">
-        <div className="btn-row" style={{ justifyContent: "space-between" }}>
+        <div className="toolbar-row">
           <button className="btn" onClick={runAuto} disabled={loading || !symbol}>
             {loading && mode === "auto" ? <span className="spinner" /> : "신호 확인"}
           </button>
@@ -122,6 +149,12 @@ export function SignalSection({
                   </Field>
                   <Field label="장기 MA" hint="긴 이동평균 기간(기본 20).">
                     <input type="number" value={long} onChange={(e) => setLong(Number(e.target.value))} />
+                  </Field>
+                  <Field label="가드: 최대 연속손절(선택)" hint="최근 청산 거래가 연속으로 이 횟수만큼 손실이면 BUY 신호를 HOLD로 강제해요. 비워두면 미사용.">
+                    <input value={guardMaxLosses} onChange={(e) => setGuardMaxLosses(e.target.value)} placeholder="예: 3" />
+                  </Field>
+                  <Field label="가드: 최대 낙폭 %(선택)" hint="현재 낙폭(MDD)이 이 비율 이상이면 BUY 신호를 HOLD로 강제해요. 비워두면 미사용.">
+                    <input value={guardMaxDrawdown} onChange={(e) => setGuardMaxDrawdown(e.target.value)} placeholder="예: 20" />
                   </Field>
                 </>
               )}
@@ -171,19 +204,24 @@ export function SignalSection({
           </div>
 
           {description && (
-            <div className="hint" style={{ marginBottom: 10 }}>
-              💡 자동으로 고른 파라미터: <b>{description}</b> — 최근 여러 구간에서 승률이 가장 높았던 조합이에요.
+            <div className="surface-note" style={{ marginBottom: 14 }}>
+              <span className="surface-note-dot" />
+              <span>자동 파라미터: <strong>{description}</strong>. 최근 여러 구간에서 승률이 높았던 조합입니다.</span>
             </div>
           )}
 
-          <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-            <span className={`badge ${badgeClassFor(action)}`} style={{ fontSize: 13, padding: "6px 14px" }}>
-              {ACTION_LABEL[action ?? "HOLD"]}
-            </span>
-            <span className="hint">{signal.detail}</span>
+          <div className="result-hero">
+            <div>
+              <div className="result-title" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                {ACTION_LABEL[action ?? "HOLD"]}
+                {canPreview && <span className={`badge ${badgeClassFor(action)}`}>{action}</span>}
+              </div>
+              <div className="hint">{interpretAction(action)}</div>
+              <div className="hint" style={{ marginTop: 4, opacity: 0.75 }}>근거: {signal.detail}</div>
+            </div>
             {canPreview && (
               <button
-                className="btn btn-secondary"
+                className="btn"
                 onClick={() => previewCall.run(symbol, action as "BUY" | "SELL")}
                 disabled={previewCall.loading}
               >
@@ -192,8 +230,15 @@ export function SignalSection({
             )}
           </div>
 
+          {action === "HOLD" && (
+            <div className="surface-note" style={{ marginTop: 12 }}>
+              <span className="surface-note-dot" />
+              <span>{HOLD_NEXT_CHECK[strategy] ?? "새로운 매수 신호가 뜨는지 다음에 다시 확인해보세요."}</span>
+            </div>
+          )}
+
           {signal.note && (
-            <div className="hint" style={{ marginTop: 8 }}>💡 {signal.note}</div>
+            <div className="hint" style={{ marginTop: 8 }}>{signal.note}</div>
           )}
 
           {portfolioSub && (
@@ -251,9 +296,12 @@ export function SignalSection({
           )}
 
           <hr className="divider" />
-          <div className="hint">
-            💡 이 화면은 미리보기까지만 지원해요. 실제로 주문을 넣으려면 터미널에서{" "}
-            <code>python main.py trade {symbol} {action === "SELL" ? "sell" : "buy"} --live</code> 를 실행하세요.
+          <div className="surface-note">
+            <span className="surface-note-dot" />
+            <span>
+              이 화면은 미리보기까지만 지원합니다. 실제 주문은 터미널에서{" "}
+              <code>python main.py trade {symbol} {action === "SELL" ? "sell" : "buy"} --live</code> 실행 후 확인해야 합니다.
+            </span>
           </div>
         </div>
       )}

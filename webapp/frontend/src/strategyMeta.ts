@@ -62,6 +62,19 @@ export function mapRobustParamsToApiParams(
   }
 }
 
+/** /api/optimize-robust-grid 의 axes(파라미터명)를 히트맵 축 레이블로 보여줄 때 쓰는
+ * 한국어 이름 — 없으면 파라미터명을 그대로 보여준다. */
+export const PARAM_LABEL: Record<string, string> = {
+  short_window: "단기 MA",
+  long_window: "장기 MA",
+  buy_threshold: "매수 임계값",
+  sell_threshold: "매도 임계값",
+  k: "돌파 계수 k",
+  rsi_buy: "RSI 매수",
+  rsi_sell: "RSI 매도",
+  min_votes: "필요 투표 수",
+}
+
 /** 자동으로 고른 파라미터를 사람이 읽을 한 줄 설명으로 바꾼다 — 숫자 입력 화면 대신
  * 결과 카드에 "왜 이 값인지"를 보여주는 용도. */
 export function describeRobustParams(strategy: Strategy, params: Record<string, unknown>): string {

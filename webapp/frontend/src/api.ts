@@ -4,12 +4,15 @@ import type {
   BacktestResponse,
   CompareAllResponse,
   HoldingsResponse,
+  OptimizeRobustGridResponse,
   OptimizeRobustResponse,
   PreviewOrder,
+  RebalancePlanResponse,
   SignalResponse,
   Strategy,
   StockSearchResponse,
   StressTestResponse,
+  TaxSummaryResponse,
   WatchlistResponse,
 } from "./types"
 
@@ -65,12 +68,20 @@ async function deleteJson<T>(path: string): Promise<T> {
 
 export const api = {
   health: () => getJson<{ ok: boolean }>("/api/health"),
+  telegramStatus: () => getJson<{ configured: boolean }>("/api/telegram-status"),
 
   accounts: () => getJson<{ accounts: AccountItem[] }>("/api/accounts"),
   holdings: (symbol?: string) => getJson<HoldingsResponse>("/api/holdings", { symbol }),
   buyingPower: () => getJson<{ KRW: number; USD: number }>("/api/buying-power"),
   accountHistory: () => getJson<AccountHistoryResponse>("/api/account-history"),
   recordAccountSnapshot: () => postJson<AccountHistoryResponse>("/api/account-history/snapshot", {}),
+  taxSummary: () => getJson<TaxSummaryResponse>("/api/tax-summary"),
+  // 실제 계좌 보유 비중 vs 목표 비중 리밸런싱 제안(참고용) — 서버가 직접 holdings 를 조회한다.
+  rebalancePlan: (targetWeights: Record<string, number>, thresholdPct?: number) =>
+    postJson<RebalancePlanResponse>("/api/rebalance-plan", {
+      target_weights: targetWeights,
+      ...(thresholdPct !== undefined ? { threshold_pct: thresholdPct } : {}),
+    }),
 
   signal: (params: Record<string, unknown>) =>
     getJson<SignalResponse>("/api/signal", params),
@@ -84,6 +95,11 @@ export const api = {
   // 이 결과를 그대로 backtest/signal 에 넘겨서 쓴다.
   optimizeRobust: (params: Record<string, unknown>) =>
     getJson<OptimizeRobustResponse>("/api/optimize-robust", params),
+  // optimize-robust 와 같은 롤링 구간 검증이지만 top 으로 자르지 않은 전체 격자를 axes 와
+  // 함께 반환한다 — "파라미터 민감도(히트맵)" 화면 전용. 무거운 계산이라 자동 실행에는
+  // 끼워넣지 않고 버튼을 눌렀을 때만 호출한다.
+  optimizeRobustGrid: (params: Record<string, unknown>) =>
+    getJson<OptimizeRobustGridResponse>("/api/optimize-robust-grid", params),
   stresstest: (params: Record<string, unknown>) =>
     getJson<StressTestResponse>("/api/stresstest", params),
 
