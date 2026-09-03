@@ -862,6 +862,34 @@ def test_brief_endpoint_survives_account_failure():
     print("✅ /api/brief: 계좌 조회 실패해도 관심 종목으로 표시 OK")
 
 
+def test_brief_fetch_endpoint_collects_missing_symbols():
+    """수집 요청은 cache.fetch_symbols 에 위임하고, 실패한 종목을 failed 로 알려준다."""
+    with tempfile.TemporaryDirectory() as td:
+        with mock.patch.object(appmod, "_client", _fake_toss_client()), \
+             mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
+             mock.patch.object(appmod.cache, "fetch_symbols",
+                               return_value={"AAA": 300}) as fetch:
+            client = TestClient(appmod.app)
+            r = client.post("/api/brief/fetch", json={"symbols": ["AAA", "BBB"]})
+
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["fetched"] == {"AAA": 300}, body
+        assert body["failed"] == ["BBB"], body
+        assert fetch.call_args.kwargs["cache_dir"] == Path(td), fetch.call_args
+        assert fetch.call_args.kwargs.get("refresh") is True, fetch.call_args
+    print("✅ /api/brief/fetch: 수집 위임 + failed 목록 + refresh=True OK")
+
+
+def test_brief_fetch_endpoint_rejects_empty_and_oversized():
+    """빈 목록과 100종목 초과는 400 — 실수로 전체 종목을 긁는 걸 막는다."""
+    client = TestClient(appmod.app)
+    assert client.post("/api/brief/fetch", json={"symbols": []}).status_code == 400
+    too_many = [f"S{i}" for i in range(101)]
+    assert client.post("/api/brief/fetch", json={"symbols": too_many}).status_code == 400
+    print("✅ /api/brief/fetch: 빈 목록/과다 요청 거부 OK")
+
+
 if __name__ == "__main__":
     test_health()
     test_telegram_status_reflects_env_configuration()
@@ -908,4 +936,6 @@ if __name__ == "__main__":
     test_brief_build_rows_survives_bad_profit_loss_rate()
     test_brief_endpoint_returns_rows_without_network()
     test_brief_endpoint_survives_account_failure()
+    test_brief_fetch_endpoint_collects_missing_symbols()
+    test_brief_fetch_endpoint_rejects_empty_and_oversized()
     print("\n모든 웹 백엔드 테스트 통과 🎉")

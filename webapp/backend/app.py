@@ -201,6 +201,31 @@ def api_brief() -> dict[str, Any]:
     }
 
 
+class BriefFetchRequest(BaseModel):
+    symbols: list[str]
+
+
+@app.post("/api/brief/fetch")
+def api_brief_fetch(req: BriefFetchRequest) -> dict[str, Any]:
+    """브리핑에서 "지금 받기"를 눌렀을 때만 호출되는 명시적 시세 수집.
+
+    홈을 여는 것만으로 수십 종목을 긁지 않기 위해, 수집은 항상 사용자 행동으로만 시작한다.
+    종목 사이 간격·429 재시도·404 스킵은 cache.fetch_symbols 가 이미 처리한다.
+    """
+    if not req.symbols:
+        raise HTTPException(status_code=400, detail="수집할 종목이 없어요.")
+    if len(req.symbols) > 100:
+        raise HTTPException(status_code=400, detail="한 번에 100종목까지만 수집할 수 있어요.")
+    try:
+        fetched = cache.fetch_symbols(get_client(), req.symbols, cache_dir=CACHE_DIR, refresh=True)
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+    return {
+        "fetched": fetched,
+        "failed": [s for s in req.symbols if s not in fetched],
+    }
+
+
 @app.get("/api/buying-power")
 def api_buying_power() -> dict[str, Any]:
     try:
