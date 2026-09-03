@@ -374,8 +374,12 @@ def test_brief_endpoint_returns_rows_without_network():
                               encoding="utf-8")
 
         appmod._client = _fake_toss_client()
+        # watchlist_store.load 는 기본인자로 DEFAULT_PATH 를 def 시점에 바인딩한다 —
+        # 모듈 속성만 패치하면 안 먹으므로 함수 자체를 목한다
+        # (기존 test_watchlist_crud_endpoints 와 같은 방식).
         with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
-             mock.patch.object(appmod.watchlist_store, "DEFAULT_PATH", watch_path), \
+             mock.patch.object(appmod.watchlist_store, "load",
+                               return_value=[{"symbol": "005930", "name": "삼성전자"}]), \
              mock.patch.object(appmod.account, "get_holdings", return_value={"items": []}):
             client = TestClient(appmod.app)
             r = client.get("/api/brief")
@@ -394,13 +398,11 @@ def test_brief_endpoint_survives_account_failure():
     """계좌 조회가 실패해도 관심 종목만으로 브리핑은 떠야 한다."""
     with tempfile.TemporaryDirectory() as td:
         cache.save_candles("AAPL", "1d", _bars(300), cache_dir=td)
-        watch_path = Path(td) / "watchlist.json"
-        watch_path.write_text(json.dumps([{"symbol": "AAPL", "name": "애플"}]),
-                              encoding="utf-8")
 
         appmod._client = _fake_toss_client()
         with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
-             mock.patch.object(appmod.watchlist_store, "DEFAULT_PATH", watch_path), \
+             mock.patch.object(appmod.watchlist_store, "load",
+                               return_value=[{"symbol": "AAPL", "name": "애플"}]), \
              mock.patch.object(appmod.account, "get_holdings",
                                side_effect=RuntimeError("계좌 조회 실패")):
             client = TestClient(appmod.app)
@@ -970,11 +972,18 @@ git commit -m "brief: 오늘 브리핑 홈 화면 추가"
 
 ---
 
-### Task 8: 탭 2개로 축소 + 리밸런싱 이동
+### Task 8: 탭 2개로 축소 + 리밸런싱 이동 + 고아 페이지 삭제
+
+> **Pre-flight 판정 반영:** tsc 는 도달 불가 파일도 검사한다. App.tsx 에서 `StudyTarget`
+> export 를 지우는 순간 잔존 `EasyPage.tsx` 가 컴파일 에러를 내므로, 고아가 되는 페이지 파일
+> 삭제와 `TERMS` 이동을 이 태스크 안에서 함께 끝낸다(원래 Task 9에 있던 작업을 당겨온 것).
 
 **Files:**
 - Modify: `webapp/frontend/src/App.tsx`
 - Modify: `webapp/frontend/src/pages/AccountPage.tsx`
+- Modify: `webapp/frontend/src/pages/BriefPage.tsx` (용어 사전 추가)
+- Modify: `webapp/frontend/src/components/NavIcons.tsx`
+- Delete: `pages/EasyPage.tsx`, `pages/StrategyPage.tsx`, `pages/WatchlistPage.tsx`, `pages/GuidePage.tsx`, `pages/strategy-sections/BacktestSection.tsx`, `pages/strategy-sections/SignalSection.tsx`
 
 **Interfaces:**
 - Consumes: `<BriefPage />`, `<AccountPage />`
@@ -1010,33 +1019,62 @@ const TABS: { id: Tab; label: string; Icon: (props: { className?: string }) => R
 
 `StrategyPage.tsx`의 `RebalanceCard` 컴포넌트와 `parseTargetWeights` 함수를 통째로 `AccountPage.tsx`로 옮기고, `절세 참고` 카드 바로 위에 `<RebalanceCard />`를 렌더링한다. 필요한 import(`Field`, `Num`, `PctTick`, `useAsync`, `api`)를 `AccountPage.tsx`에 추가한다.
 
-- [ ] **Step 4: 타입체크·린트 통과 확인**
+- [ ] **Step 4: 용어 사전을 BriefPage로 옮기기 (GuidePage 삭제 전에 먼저)**
 
-Run: `cd webapp/frontend && npx tsc --noEmit && npm run lint`
-Expected: 통과. 이 시점에서 삭제 대상 파일들은 아직 존재하지만 아무도 import 하지 않는 상태여야 한다.
+`GuidePage.tsx`의 `TERMS` 배열을 그대로 복사해 `BriefPage.tsx` 맨 아래(표 카드 뒤)에 접이식으로 넣는다:
 
-- [ ] **Step 5: 커밋**
-
-```bash
-git add webapp/frontend/src/App.tsx webapp/frontend/src/pages/AccountPage.tsx webapp/frontend/src/components/NavIcons.tsx
-git commit -m "brief: 탭 2개로 축소하고 리밸런싱을 내 계좌로 이동"
+```tsx
+      <details className="card">
+        <summary>용어 짧게 보기</summary>
+        <div className="stat-grid" style={{ marginTop: 12 }}>
+          {TERMS.map((t) => (
+            <div key={t.term}>
+              <strong>{t.term}</strong>
+              <div className="term-note">{t.plain}</div>
+            </div>
+          ))}
+        </div>
+      </details>
 ```
 
----
+`TERMS` 배열의 필드명(`term`/`plain` 등)은 `GuidePage.tsx`의 실제 정의를 그대로 따를 것 — 위 코드의 필드명이 다르면 실제 정의에 맞춘다.
 
-### Task 9: 삭제 — 안 쓰는 파일·라우트·죽은 코드
-
-**Files:**
-- Delete: `webapp/frontend/src/pages/EasyPage.tsx`, `StrategyPage.tsx`, `WatchlistPage.tsx`, `GuidePage.tsx`, `strategy-sections/BacktestSection.tsx`, `strategy-sections/SignalSection.tsx`, `components/TradesTable.tsx`, `components/SensitivityHeatmap.tsx`, `components/StrategyResultsTable.tsx`
-- Modify: `webapp/backend/app.py`, `webapp/backend/test_app.py`, `webapp/frontend/src/api.ts`, `webapp/frontend/src/strategyMeta.ts`, `webapp/frontend/src/index.css`
-
-- [ ] **Step 1: 프론트 파일 삭제**
+- [ ] **Step 5: 고아가 된 페이지 파일 삭제**
 
 ```bash
 cd webapp/frontend/src
 git rm pages/EasyPage.tsx pages/StrategyPage.tsx pages/WatchlistPage.tsx pages/GuidePage.tsx
 git rm pages/strategy-sections/BacktestSection.tsx pages/strategy-sections/SignalSection.tsx
-git rm components/TradesTable.tsx components/SensitivityHeatmap.tsx components/StrategyResultsTable.tsx
+```
+
+- [ ] **Step 6: 타입체크·린트 통과 확인**
+
+Run: `cd webapp/frontend && npx tsc --noEmit && npm run lint`
+Expected: 통과. 남은 참조가 있으면 여기서 에러로 잡히므로, 에러가 가리키는 import 를 제거하고 통과할 때까지 반복한다.
+
+- [ ] **Step 7: 커밋**
+
+```bash
+git add -A
+git commit -m "brief: 탭 2개로 축소, 리밸런싱 이동, 전략 페이지 삭제"
+```
+
+---
+
+### Task 9: 삭제 — 안 쓰는 컴포넌트·라우트·죽은 코드
+
+> **Pre-flight 판정 반영:** 페이지 파일 삭제와 `TERMS` 이동은 Task 8로 옮겨갔다.
+> `StrategyResultsTable.tsx`는 **삭제하지 않는다** — 스펙이 "전략별 세부 지표는 기존
+> 자세히 보기 접이식 유지"를 명시하고 `SymbolDetail`이 이를 렌더링한다.
+
+**Files:**
+- Delete: `webapp/frontend/src/components/TradesTable.tsx`, `components/SensitivityHeatmap.tsx`
+- Modify: `webapp/backend/app.py`, `webapp/backend/test_app.py`, `webapp/frontend/src/api.ts`, `webapp/frontend/src/strategyMeta.ts`, `webapp/frontend/src/types.ts`, `webapp/frontend/src/index.css`
+
+- [ ] **Step 1: 안 쓰는 컴포넌트 삭제**
+
+```bash
+cd webapp/frontend/src && git rm components/TradesTable.tsx components/SensitivityHeatmap.tsx
 ```
 
 - [ ] **Step 2: 남은 참조 확인**
@@ -1104,12 +1142,10 @@ git commit -m "brief: 전략 상세 관련 파일·라우트·죽은 코드 삭�
 | 캐시 없는 종목 배너 + `POST /api/brief/fetch` | Task 4, 7 |
 | 일관성 체크 유지 | Task 6 |
 | 내 계좌 + 리밸런싱 승격 | Task 8 |
-| 삭제 목록 | Task 9 |
-| 용어 사전 이동 | **누락** — 아래 참고 |
+| 삭제 목록 | Task 8(페이지) + Task 9(컴포넌트·라우트) |
+| 용어 사전 이동 | Task 8 Step 4 |
 
-**의도적으로 뺀 것:** 스펙의 "용어 사전을 브리핑 하단 접이식으로 이동"은 `GuidePage.tsx`에서 `TERMS` 배열을 복사해 `BriefPage` 하단 `<details>`로 넣는 단순 작업이다. Task 9 Step 1에서 `GuidePage.tsx`를 지우기 **전에** 배열을 옮겨야 하므로, Task 9 Step 1에 다음을 선행 작업으로 포함한다:
-
-> `GuidePage.tsx`의 `TERMS` 배열을 `BriefPage.tsx` 하단에 `<details><summary>용어 짧게 보기</summary>…</details>` 형태로 먼저 옮긴 뒤 파일을 삭제할 것.
+**용어 사전 이동:** Task 8 Step 4에서 `GuidePage.tsx`의 `TERMS` 배열을 `BriefPage` 하단 접이식으로 옮긴 뒤, Step 5에서 파일을 삭제한다.
 
 **타입 일관성 확인**
 - `analyze_symbol` 반환 키(`action`/`verdict`/`risk_label`/`max_drawdown_pct`/`error`)가 `_row`의 `**analysis` 전개, `BriefRow` 타입, `BriefPage`의 사용처에서 모두 일치한다.
