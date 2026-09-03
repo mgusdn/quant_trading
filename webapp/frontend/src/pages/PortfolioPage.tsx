@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { ApiError, api } from "../api"
 import type {
   AssetClass,
+  PortfolioMarketSignalRow,
   PortfolioPlanResponse,
   PortfolioProfile,
   PortfolioProfileResponse,
@@ -61,6 +62,8 @@ const EVIDENCE_INTEGRITY_LABEL = {
   fingerprint_mismatch: "데이터 지문 불일치",
   source_snapshot_missing: "원본 스냅샷 필요",
   source_snapshot_mismatch: "원본 값 불일치",
+  market_signal_missing: "VT 가격 신호 필요",
+  market_signal_mismatch: "VT 가격 신호 불일치",
   provenance_manifest_missing: "출처 묶음 지문 필요",
   provenance_manifest_mismatch: "출처 묶음 지문 불일치",
   documented_observed: "자산군별 출처 기록",
@@ -168,6 +171,26 @@ function parseAssetReturnCsv(text: string, asset: AssetClass): Array<{ month: st
       throw new Error(`${ASSET_LABEL[asset]} 원본 CSV ${index + 2}번째 줄의 수익률은 숫자여야 해요.`)
     }
     return { month: cells[0], total_return: totalReturn }
+  })
+}
+
+function parseMarketSignalCsv(text: string): PortfolioMarketSignalRow[] {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((line) => line.trim())
+  if (lines.length < 2) throw new Error("VT 월말 가격 CSV에 헤더와 월별 데이터가 필요해요.")
+  const headers = lines[0].split(",").map((value) => value.trim().toLowerCase())
+  if (headers.length !== 2 || headers[0] !== "month" || headers[1] !== "close") {
+    throw new Error("VT 월말 가격 CSV 첫 줄은 month,close 순서여야 해요.")
+  }
+  return lines.slice(1).map((line, index) => {
+    const cells = line.split(",").map((value) => value.trim())
+    if (cells.length !== 2) {
+      throw new Error(`VT 월말 가격 CSV ${index + 2}번째 줄의 열 개수를 확인하세요.`)
+    }
+    const close = Number(cells[1])
+    if (!Number.isFinite(close) || close <= 0) {
+      throw new Error(`VT 월말 가격 CSV ${index + 2}번째 줄의 종가는 0보다 큰 숫자여야 해요.`)
+    }
+    return { month: cells[0], close }
   })
 }
 
@@ -428,6 +451,9 @@ export function PortfolioPage() {
   )
   const [evidenceAssetFiles, setEvidenceAssetFiles] = useState<Partial<Record<AssetClass, File | null>>>({})
   const [evidenceAssetFileVersion, setEvidenceAssetFileVersion] = useState(0)
+  const [evidenceMarketSignalName, setEvidenceMarketSignalName] = useState("")
+  const [evidenceMarketSignalUrl, setEvidenceMarketSignalUrl] = useState("")
+  const [evidenceMarketSignalFile, setEvidenceMarketSignalFile] = useState<File | null>(null)
   const [evidenceCurrency, setEvidenceCurrency] = useState<"KRW" | "USD">("KRW")
   const [evidenceConfirmed, setEvidenceConfirmed] = useState(false)
   const evidenceFileInput = useRef<HTMLInputElement>(null)
@@ -441,6 +467,8 @@ export function PortfolioPage() {
     setEvidenceKind(next.historical_evidence.evidence_kind === "unverified"
       ? "" : next.historical_evidence.evidence_kind)
     setEvidenceAssetSources(evidenceAssetSourcesFromPlan(next))
+    setEvidenceMarketSignalName(next.historical_evidence.market_signal_source?.series_name ?? "")
+    setEvidenceMarketSignalUrl(next.historical_evidence.market_signal_source?.source_url ?? "")
     setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
   }
 
@@ -470,6 +498,8 @@ export function PortfolioPage() {
               setEvidenceKind(next.historical_evidence.evidence_kind === "unverified"
                 ? "" : next.historical_evidence.evidence_kind)
               setEvidenceAssetSources(evidenceAssetSourcesFromPlan(next))
+              setEvidenceMarketSignalName(next.historical_evidence.market_signal_source?.series_name ?? "")
+              setEvidenceMarketSignalUrl(next.historical_evidence.market_signal_source?.source_url ?? "")
               setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
             }
           } catch (e) {
@@ -555,6 +585,14 @@ export function PortfolioPage() {
       setError("실제 관측 자료는 주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처가 필요해요.")
       return
     }
+    if (evidenceKind === "observed" && (
+      !evidenceMarketSignalName.trim()
+      || !evidenceMarketSignalUrl.trim()
+      || !evidenceMarketSignalFile
+    )) {
+      setError("실제 관측 자료는 실제 운용과 같은 VT 월말 가격 신호의 이름·출처·CSV가 필요해요.")
+      return
+    }
     setWorking(true)
     setError(null)
     try {
@@ -575,17 +613,27 @@ export function PortfolioPage() {
           }
         }
       }
+      const marketSignalSource = evidenceKind === "observed" && evidenceMarketSignalFile
+        ? {
+            symbol: "VT" as const,
+            series_name: evidenceMarketSignalName.trim(),
+            source_url: evidenceMarketSignalUrl.trim(),
+            rows: parseMarketSignalCsv(await evidenceMarketSignalFile.text()),
+          }
+        : null
       await api.savePortfolioEvidence({
         source_name: evidenceSource.trim(),
         source_url: evidenceSourceUrl.trim(),
         evidence_kind: evidenceKind,
         asset_sources: assetSources,
+        market_signal_source: marketSignalSource,
         return_currency: evidenceCurrency,
         includes_distributions: true,
         rows,
       })
       setEvidenceFile(null)
       setEvidenceAssetFiles({})
+      setEvidenceMarketSignalFile(null)
       setEvidenceAssetFileVersion((current) => current + 1)
       setEvidenceConfirmed(false)
       if (evidenceFileInput.current) evidenceFileInput.current.value = ""
@@ -605,6 +653,7 @@ export function PortfolioPage() {
       await api.clearPortfolioEvidence()
       setEvidenceFile(null)
       setEvidenceAssetFiles({})
+      setEvidenceMarketSignalFile(null)
       setEvidenceAssetFileVersion((current) => current + 1)
       setEvidenceConfirmed(false)
       if (evidenceFileInput.current) evidenceFileInput.current.value = ""
@@ -644,7 +693,14 @@ export function PortfolioPage() {
     Boolean(evidenceAssetSources[asset].series_name.trim())
     && Boolean(evidenceAssetSources[asset].source_url.trim())
     && Boolean(evidenceAssetFiles[asset])
-  ))
+  )) && (
+    evidenceKind !== "observed"
+    || (
+      Boolean(evidenceMarketSignalName.trim())
+      && Boolean(evidenceMarketSignalUrl.trim())
+      && Boolean(evidenceMarketSignalFile)
+    )
+  )
 
   return (
     <div className="page-enter">
@@ -967,6 +1023,19 @@ export function PortfolioPage() {
                     })}
                   </div>
                 )}
+                {plan.historical_evidence.market_signal_source && (
+                  <div className="evidence-source" style={{ marginTop: 8 }}>
+                    <strong>시장 신호 · {plan.historical_evidence.market_signal_source.symbol}</strong>
+                    <span>{plan.historical_evidence.market_signal_source.series_name}
+                      {" · "}{plan.historical_evidence.market_signal_source.observation_months}개월
+                      {plan.historical_evidence.market_signal_source.matches_return_months
+                        ? " · 총수익 CSV 월 목록 일치" : " · 월 목록 불일치"}
+                      {plan.historical_evidence.market_signal_source.source_url.startsWith("https://") && (
+                        <> · <a href={plan.historical_evidence.market_signal_source.source_url}
+                          target="_blank" rel="noreferrer">VT 가격 출처</a></>
+                      )}</span>
+                  </div>
+                )}
                 {plan.historical_evidence.dataset_sha256 && (
                   <code title={plan.historical_evidence.dataset_sha256}>
                     현재 데이터 SHA-256 · {plan.historical_evidence.dataset_sha256}
@@ -997,6 +1066,7 @@ export function PortfolioPage() {
               : plan.historical_evidence.evidence_integrity.status === "hypothetical"
                 || plan.historical_evidence.evidence_integrity.status === "suspicious"
                 || plan.historical_evidence.evidence_integrity.status === "fingerprint_mismatch"
+                || plan.historical_evidence.evidence_integrity.status === "market_signal_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "provenance_manifest_mismatch"
                 ? "over_observed_limits" : "insufficient_evidence"}`}>
               <strong>{EVIDENCE_INTEGRITY_LABEL[plan.historical_evidence.evidence_integrity.status]}</strong>
@@ -1071,7 +1141,9 @@ export function PortfolioPage() {
                     <div className="allocation-comparison-section">
                       <div className="stability-title">
                         <strong>시장 ±5%p 정책 과거 순서 재생</strong>
-                        <span>다자산 총수익 · 미래참조 없음 · 분기 5%p 실행 · 추가 비용 비교</span>
+                        <span>{plan.historical_evidence.market_overlay_history.signal_basis === "vt_month_end_price"
+                          ? "VT 월말 가격 신호" : "주식 총수익 대체 신호 · 큰 비중 근거 불가"}
+                          {" · "}미래참조 없음 · 분기 5%p 실행 · 추가 비용 비교</span>
                       </div>
                       <div className="table-wrap allocation-comparison-table">
                         <table>
@@ -1351,8 +1423,29 @@ export function PortfolioPage() {
                     </label>
                   </div>
                 ))}
+                <div className="evidence-asset-source-row">
+                  <strong>시장 신호 · VT</strong>
+                  <label>
+                    <span>가격 시계열 이름</span>
+                    <input value={evidenceMarketSignalName}
+                      placeholder="VT 월말 종가 시계열"
+                      onChange={(event) => setEvidenceMarketSignalName(event.target.value)} />
+                  </label>
+                  <label>
+                    <span>공개 HTTPS 출처</span>
+                    <input type="url" value={evidenceMarketSignalUrl} placeholder="https://…"
+                      onChange={(event) => setEvidenceMarketSignalUrl(event.target.value)} />
+                  </label>
+                  <label>
+                    <span>월말 가격 CSV</span>
+                    <input key={`market-signal-${evidenceAssetFileVersion}`} type="file"
+                      accept=".csv,text/csv"
+                      onChange={(event) => setEvidenceMarketSignalFile(event.target.files?.[0] ?? null)} />
+                  </label>
+                </div>
                 <div className="hint">
                   원본 스냅샷 형식: month,total_return · 서버가 네 스냅샷의 월과 값을 결합 CSV의 각 열과 전부 대조합니다.
+                  시장 신호 형식: month,close · 실제 운용과 같은 VT 월말 가격을 사용하며 총수익 CSV와 월 목록이 같아야 합니다.
                   웹페이지에서 직접 내려받은 파일인지까지 인증하지는 않습니다.
                 </div>
               </div>
@@ -1366,7 +1459,7 @@ export function PortfolioPage() {
               CSV 형식: month,equity,bond,gold,cash · 월은 YYYY-MM, 수익률은 1.2 또는 -3.4처럼 % 단위
             </div>
             <div className="surface-note warning-note" style={{ marginTop: 8 }}>
-              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군의 공개 HTTPS 출처와 원본 스냅샷, 결합 CSV 전수 일치, 전체 출처 묶음 지문, 최소 변동 형태가 모두 필요합니다.</span>
+              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군의 공개 HTTPS 출처와 원본 스냅샷, 실제 운용과 같은 VT 월말 가격 신호, 결합 CSV 전수 일치, 전체 출처 묶음 지문, 최소 변동 형태가 모두 필요합니다.</span>
             </div>
             <div className="btn-row" style={{ marginTop: 12 }}>
               <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed || !evidenceAssetSourcesComplete}

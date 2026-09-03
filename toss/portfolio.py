@@ -36,7 +36,7 @@ PATH_RESAMPLE_BLOCK_MONTHS = 12
 PATH_RESAMPLE_SEED = 20260904
 PATH_RESAMPLE_MDD_PERCENTILE = 90
 PATH_DOMINANCE_BLOCK_PCT = 50.0
-EVIDENCE_PROVENANCE_SCHEMA_VERSION = 1
+EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -888,7 +888,7 @@ def build_large_allocation_readiness(
     integrity_ready = integrity_status == "source_matched_observed"
     integrity_blocked = integrity_status in {
         "hypothetical", "suspicious", "fingerprint_mismatch", "source_snapshot_mismatch",
-        "provenance_manifest_mismatch",
+        "market_signal_mismatch", "provenance_manifest_mismatch",
     }
     integrity_detail = str(
         evidence_integrity.get("message")
@@ -1016,7 +1016,7 @@ def build_large_allocation_readiness(
             "detail": quality_detail,
         },
         {
-            "id": "evidence_integrity", "label": "실측 출처·원본 대조·자료 형태",
+            "id": "evidence_integrity", "label": "실측 출처·원본·VT 신호 대조",
             "status": "passed" if integrity_ready else ("blocked" if integrity_blocked else "pending"),
             "detail": integrity_detail,
         },
@@ -1449,6 +1449,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "source_name": None,
         "source_url": None,
         "asset_sources": {},
+        "market_signal_source": None,
         "dataset_sha256": None,
         "stored_dataset_sha256": None,
         "provenance_manifest": None,
@@ -1481,6 +1482,10 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "source_values_match": False,
             "source_snapshot_issues": [
                 "주식·채권·금·현금 각각의 month,total_return 원본 스냅샷 CSV가 필요해요."
+            ],
+            "market_signal_complete": False,
+            "market_signal_issues": [
+                "실제 운용과 같은 VT 월말 가격 신호 CSV가 필요해요."
             ],
             "fingerprint_status": "missing",
             "stored_dataset_sha256": None,
@@ -1518,6 +1523,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "signal_observation_months": 0,
             "data_from": None,
             "data_to": None,
+            "signal_basis": "unavailable",
             "strategic": None,
             "dynamic_overlay": None,
             "difference": None,
@@ -1560,6 +1566,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "block_months": PATH_RESAMPLE_BLOCK_MONTHS,
             "horizon_months": 0,
             "seed": PATH_RESAMPLE_SEED,
+            "signal_basis": "unavailable",
             "dynamic_cost_stressed": None,
             "comparison": None,
             "policy_guard": {
@@ -1728,6 +1735,99 @@ def _source_snapshot_sha256(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _market_signal_snapshot_sha256(
+    parsed_rows: list[tuple[tuple[int, int], float]],
+) -> str:
+    canonical_rows = [
+        {
+            "month": f"{month_key[0]:04d}-{month_key[1]:02d}",
+            "close": value,
+        }
+        for month_key, value in parsed_rows
+    ]
+    encoded = json.dumps(
+        canonical_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _assess_market_signal_source(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    market_signal_source: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[str], bool, list[float] | None]:
+    """실제 운용과 같은 VT 월말 가격 신호의 출처·월·값을 검증한다."""
+    if not isinstance(market_signal_source, dict):
+        return None, ["VT 월말 가격 신호의 시계열 이름·출처·month,close CSV가 없어요."], False, None
+
+    symbol = str(market_signal_source.get("symbol") or "").strip().upper()
+    series_name = str(market_signal_source.get("series_name") or "").strip()
+    source_url = str(market_signal_source.get("source_url") or "").strip()
+    raw_rows = market_signal_source.get("rows")
+    issues: list[str] = []
+    if symbol != "VT":
+        issues.append("시장 신호 종목은 실제 운용 규칙과 같은 VT여야 해요.")
+    if not series_name:
+        issues.append("VT 월말 가격 시계열 이름이 없어요.")
+    if not _is_public_https_url(source_url):
+        issues.append("VT 월말 가격 출처는 예시·로컬·사설 주소가 아닌 공개 HTTPS URL이어야 해요.")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        issues.append("VT 월말 가격 month,close CSV가 없어요.")
+        return {
+            "symbol": symbol,
+            "series_name": series_name,
+            "source_url": source_url,
+            "observation_months": 0,
+            "period_from": None,
+            "period_to": None,
+            "snapshot_sha256": None,
+            "matches_return_months": False,
+        }, issues, False, None
+    if len(raw_rows) > 1200:
+        issues.append("VT 월말 가격 CSV는 최대 1200개월까지 저장할 수 있어요.")
+        return {
+            "symbol": symbol,
+            "series_name": series_name,
+            "source_url": source_url,
+            "observation_months": len(raw_rows),
+            "period_from": None,
+            "period_to": None,
+            "snapshot_sha256": None,
+            "matches_return_months": False,
+        }, issues, False, None
+
+    signal_rows: list[tuple[tuple[int, int], float]] = []
+    for row in raw_rows:
+        try:
+            month_key = _parse_month(row.get("month") if isinstance(row, dict) else None)
+            close = float(row["close"])
+        except (KeyError, TypeError, ValueError) as error:
+            issues.append(f"VT 월말 가격 CSV를 읽을 수 없어요: {error}")
+            return None, issues, False, None
+        if not math.isfinite(close) or close <= 0:
+            issues.append(f"{month_key[0]:04d}-{month_key[1]:02d} VT 월말 가격은 0보다 커야 해요.")
+            return None, issues, False, None
+        signal_rows.append((month_key, close))
+    signal_rows.sort(key=lambda item: item[0])
+    signal_months = [month_key for month_key, _ in signal_rows]
+    expected_months = [month_key for month_key, _ in parsed_rows]
+    duplicate_months = len(signal_months) != len(set(signal_months))
+    matches_return_months = signal_months == expected_months and not duplicate_months
+    if not matches_return_months:
+        issues.append("VT 월말 가격 CSV의 월 목록이 결합 총수익 CSV와 정확히 같아야 해요.")
+    summary = {
+        "symbol": symbol,
+        "series_name": series_name,
+        "source_url": source_url,
+        "observation_months": len(signal_rows),
+        "period_from": f"{signal_rows[0][0][0]:04d}-{signal_rows[0][0][1]:02d}",
+        "period_to": f"{signal_rows[-1][0][0]:04d}-{signal_rows[-1][0][1]:02d}",
+        "snapshot_sha256": _market_signal_snapshot_sha256(signal_rows),
+        "matches_return_months": matches_return_months,
+    }
+    values = [close for _, close in signal_rows] if matches_return_months else None
+    return summary, issues, not issues and matches_return_months, values
+
+
 def _assess_source_snapshots(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     asset_sources: dict[str, Any] | None,
@@ -1862,6 +1962,7 @@ def _build_total_return_provenance_manifest(
     return_currency: str,
     includes_distributions: bool,
     asset_sources: dict[str, Any] | None,
+    market_signal_source: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """결합 수익률뿐 아니라 출처 메타데이터와 원본 스냅샷까지 한 지문으로 묶는다."""
     raw_sources = asset_sources if isinstance(asset_sources, dict) else {}
@@ -1894,6 +1995,19 @@ def _build_total_return_provenance_manifest(
             ),
         }
 
+    signal_summary, _, _, _ = _assess_market_signal_source(
+        parsed_rows, market_signal_source,
+    )
+    signal_source = market_signal_source if isinstance(market_signal_source, dict) else {}
+    market_signal_manifest = {
+        "symbol": str(signal_source.get("symbol") or "").strip().upper(),
+        "series_name": str(signal_source.get("series_name") or "").strip(),
+        "source_url": str(signal_source.get("source_url") or "").strip(),
+        "snapshot_sha256": (
+            signal_summary.get("snapshot_sha256") if signal_summary else None
+        ),
+    }
+
     canonical = {
         "schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         "source_name": str(source_name or "").strip(),
@@ -1903,6 +2017,7 @@ def _build_total_return_provenance_manifest(
         "includes_distributions": includes_distributions is True,
         "dataset_sha256": _dataset_sha256(parsed_rows),
         "asset_sources": asset_manifest,
+        "market_signal_source": market_signal_manifest,
     }
     encoded = json.dumps(
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -1913,6 +2028,7 @@ def _build_total_return_provenance_manifest(
         "asset_snapshot_sha256": {
             asset: asset_manifest[asset]["snapshot_sha256"] for asset in ASSET_CLASSES
         },
+        "market_signal_snapshot_sha256": market_signal_manifest["snapshot_sha256"],
         "manifest_sha256": hashlib.sha256(encoded).hexdigest(),
     }
 
@@ -1948,6 +2064,7 @@ def build_total_return_provenance_manifest(evidence: dict[str, Any]) -> dict[str
         return_currency=str(evidence.get("return_currency") or ""),
         includes_distributions=evidence.get("includes_distributions") is True,
         asset_sources=evidence.get("asset_sources"),
+        market_signal_source=evidence.get("market_signal_source"),
     )
 
 
@@ -1960,10 +2077,12 @@ def _assess_evidence_integrity(
     return_currency: str,
     includes_distributions: bool,
     asset_sources: dict[str, Any] | None,
+    market_signal_source: dict[str, Any] | None,
     stored_dataset_sha256: str | None,
     stored_provenance_manifest: dict[str, Any] | None,
     require_stored_fingerprint: bool,
     require_source_snapshots: bool,
+    require_market_signal_source: bool,
     require_provenance_manifest: bool,
 ) -> dict[str, Any]:
     """수익률 자료가 큰 비중 판단에 쓸 최소한의 출처·형태 조건을 갖췄는지 본다.
@@ -1987,6 +2106,12 @@ def _assess_evidence_integrity(
     for asset, summary in snapshot_summaries.items():
         if asset in normalized_asset_sources:
             normalized_asset_sources[asset]["source_snapshot"] = summary
+    (
+        normalized_market_signal_source,
+        market_signal_issues,
+        market_signal_complete,
+        market_signal_values,
+    ) = _assess_market_signal_source(parsed_rows, market_signal_source)
     dataset_sha256 = _dataset_sha256(parsed_rows)
     normalized_stored_fingerprint = str(stored_dataset_sha256 or "").strip().lower()
     stored_fingerprint_valid = (
@@ -2007,6 +2132,7 @@ def _assess_evidence_integrity(
         return_currency=return_currency,
         includes_distributions=includes_distributions,
         asset_sources=asset_sources,
+        market_signal_source=market_signal_source,
     )
     raw_stored_manifest = (
         stored_provenance_manifest if isinstance(stored_provenance_manifest, dict) else {}
@@ -2028,6 +2154,8 @@ def _assess_evidence_integrity(
         or raw_stored_manifest.get("dataset_sha256") != provenance_manifest["dataset_sha256"]
         or raw_stored_manifest.get("asset_snapshot_sha256")
         != provenance_manifest["asset_snapshot_sha256"]
+        or raw_stored_manifest.get("market_signal_snapshot_sha256")
+        != provenance_manifest["market_signal_snapshot_sha256"]
     ):
         provenance_manifest_status = "mismatch"
     else:
@@ -2085,6 +2213,16 @@ def _assess_evidence_integrity(
             (source_snapshot_issues[0] + " " if source_snapshot_issues else "")
             + "원본 스냅샷과 결합 CSV가 일치하기 전에는 큰 비중 판단에 사용하지 않아요."
         )
+    elif require_market_signal_source and not market_signal_complete:
+        signal_was_supplied = isinstance(market_signal_source, dict) and bool(
+            market_signal_source
+        )
+        status = "market_signal_mismatch" if signal_was_supplied else "market_signal_missing"
+        message = (
+            (market_signal_issues[0] + " " if market_signal_issues else "")
+            + "실제 운용과 같은 VT 월말 가격으로 과거 시장 조정 신호를 재생하기 전에는 "
+            "큰 비중 판단에 사용하지 않아요."
+        )
     elif require_provenance_manifest and provenance_manifest_status == "missing":
         status = "provenance_manifest_missing"
         message = (
@@ -2115,7 +2253,11 @@ def _assess_evidence_integrity(
         message = (
             "네 자산군 원본 스냅샷의 모든 월·값이 결합 CSV와 일치하고 결합 데이터·전체 출처 묶음 "
             "지문을 기록했어요. "
-            "출처 웹사이트에서 직접 내려받았는지와 원자료의 진위·정확성을 인증한 것은 아니에요."
+            + (
+                "VT 월말 가격 신호도 실제 운용 입력과 같은 형식으로 분리해 기록했어요. "
+                if market_signal_complete else ""
+            )
+            + "출처 웹사이트에서 직접 내려받았는지와 원자료의 진위·정확성을 인증한 것은 아니에요."
             if source_values_match else
             "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처, 데이터 지문을 기록했어요. "
             "원본 스냅샷을 대조하지 않아 큰 비중 판단에는 아직 사용하지 않아요."
@@ -2131,6 +2273,10 @@ def _assess_evidence_integrity(
         "source_snapshots_complete": source_snapshots_complete,
         "source_values_match": source_values_match,
         "source_snapshot_issues": source_snapshot_issues,
+        "market_signal_complete": market_signal_complete,
+        "market_signal_source": normalized_market_signal_source,
+        "market_signal_issues": market_signal_issues,
+        "_market_signal_values": market_signal_values,
         "dataset_sha256": dataset_sha256,
         "fingerprint_status": fingerprint_status,
         "stored_dataset_sha256": (
@@ -2292,6 +2438,7 @@ def _evaluate_total_return_market_overlay(
     threshold_pct: float,
     additional_annual_cost_pct: float,
     rebalance_cost_bps: float,
+    signal_prices: list[float] | None = None,
 ) -> dict[str, Any]:
     """다자산 총수익 경로에서 시장 조정 정책을 월 순서대로 재생한다.
 
@@ -2309,11 +2456,20 @@ def _evaluate_total_return_market_overlay(
     ):
         raise ValueError("strategic_weights 는 주식·채권·금·현금 합이 100인 비음수 비중이어야 해요.")
 
-    equity_index: list[float] = []
-    equity_value = 100.0
-    for _, asset_returns in parsed_rows:
-        equity_value *= 1 + asset_returns["equity"] / 100
-        equity_index.append(equity_value)
+    if signal_prices is not None:
+        if len(signal_prices) != len(parsed_rows):
+            raise ValueError("VT 월말 가격 신호와 총수익 자료의 월 개수가 같아야 해요.")
+        if any(not math.isfinite(float(value)) or float(value) <= 0 for value in signal_prices):
+            raise ValueError("VT 월말 가격 신호는 모두 0보다 큰 유한한 값이어야 해요.")
+        equity_index = [float(value) for value in signal_prices]
+        signal_basis = "vt_month_end_price"
+    else:
+        equity_index = []
+        equity_value = 100.0
+        for _, asset_returns in parsed_rows:
+            equity_value *= 1 + asset_returns["equity"] / 100
+            equity_index.append(equity_value)
+        signal_basis = "equity_total_return_fallback"
 
     regimes: list[str] = []
     for index in range(len(parsed_rows)):
@@ -2506,12 +2662,18 @@ def _evaluate_total_return_market_overlay(
         regime: sum(1 for value in regimes[11:] if value == regime)
         for regime in ("risk_on", "neutral", "risk_off")
     }
+    signal_description = (
+        "별도 입력한 VT 월말 가격"
+        if signal_basis == "vt_month_end_price"
+        else "별도 VT 가격이 없어 대신 사용한 주식 총수익지수"
+    )
     return {
         "status": "evaluated" if evidence_status == "analyzed" else "limited",
         "observation_months": len(parsed_rows),
         "signal_observation_months": max(len(parsed_rows) - 11, 0),
         "data_from": f"{parsed_rows[0][0][0]:04d}-{parsed_rows[0][0][1]:02d}",
         "data_to": f"{parsed_rows[-1][0][0]:04d}-{parsed_rows[-1][0][1]:02d}",
+        "signal_basis": signal_basis,
         "strategic": baseline,
         "dynamic_overlay": overlay,
         "difference": {
@@ -2567,12 +2729,13 @@ def _evaluate_total_return_market_overlay(
             "message": relative_guard_message,
         },
         "methodology_note": (
-            "주식 총수익지수를 직전 두 완료 월의 각 10개월 평균과 비교해 다음 달 신호를 만들고, "
+            f"{signal_description}를 직전 두 완료 월의 각 10개월 평균과 비교해 다음 달 신호를 만들고, "
             "실제 비중 변경은 직전 월이 분기 말이면서 목표에서 5%p 이상 벗어났을 때만 적용했어요. "
             f"자료에 이미 반영된 비용 외에 연 {additional_annual_cost_pct:.2f}%와 거래금액의 "
             f"{rebalance_cost_bps:.1f}bp를 추가 차감한 경로도 같이 계산했고, 최초 매수 비용과 세금은 "
-            "포함하지 않았어요. 총수익지수는 "
-            "가격지수와 다를 수 있고, 이 비교로 조정 폭을 최적화하지 않으며 미래 성과를 보장하지 않아요."
+            "포함하지 않았어요. 별도 VT 가격이 없는 계산 연습의 총수익지수 대체 신호는 실제 운용 "
+            "신호와 다를 수 있어 큰 비중 근거로 쓰지 않아요. 이 비교로 조정 폭을 최적화하지 않으며 "
+            "미래 성과를 보장하지 않아요."
         ),
     }
 
@@ -2589,17 +2752,26 @@ def _analyze_resampled_path_uncertainty(
     threshold_pct: float,
     additional_annual_cost_pct: float,
     rebalance_cost_bps: float,
+    signal_prices: list[float] | None,
 ) -> dict[str, Any]:
     """12개월 동시 자산 블록을 복원 추출해 월 순서 민감도를 본다."""
     if strategic_weights is None:
         result = missing_total_return_evidence()["path_uncertainty"]
         result["horizon_months"] = len(parsed_rows)
+        result["signal_basis"] = (
+            "vt_month_end_price" if signal_prices is not None
+            else "equity_total_return_fallback"
+        )
         result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 경로 순서 민감도를 계산할 수 있어요."
         result["relative_policy_guard"]["message"] = "위험등급의 기본비중이 있어야 시장 조정의 상대 열위를 계산할 수 있어요."
         return result
     if evidence_status != "analyzed" or stress_coverage_status != "sufficient":
         result = missing_total_return_evidence()["path_uncertainty"]
         result.update({"status": "insufficient_evidence", "horizon_months": len(parsed_rows)})
+        result["signal_basis"] = (
+            "vt_month_end_price" if signal_prices is not None
+            else "equity_total_return_fallback"
+        )
         result["policy_guard"].update({
             "status": "insufficient_evidence",
             "message": (
@@ -2616,6 +2788,15 @@ def _analyze_resampled_path_uncertainty(
     rng = random.Random(PATH_RESAMPLE_SEED)
     block_months = min(PATH_RESAMPLE_BLOCK_MONTHS, len(parsed_rows))
     start_month = parsed_rows[0][0]
+    signal_returns: list[float] | None = None
+    if signal_prices is not None:
+        if len(signal_prices) != len(parsed_rows):
+            raise ValueError("VT 월말 가격 신호와 총수익 자료의 월 개수가 같아야 해요.")
+        signal_returns = [0.0]
+        signal_returns.extend(
+            float(signal_prices[index]) / float(signal_prices[index - 1]) - 1
+            for index in range(1, len(signal_prices))
+        )
     dynamic_cagrs: list[float] = []
     strategic_cagrs: list[float] = []
     dynamic_drawdowns: list[float] = []
@@ -2625,18 +2806,31 @@ def _analyze_resampled_path_uncertainty(
 
     for _ in range(PATH_RESAMPLE_COUNT):
         sampled_returns: list[dict[str, float]] = []
+        sampled_signal_returns: list[float] = []
         while len(sampled_returns) < len(parsed_rows):
             block_start = rng.randrange(0, len(parsed_rows) - block_months + 1)
             sampled_returns.extend(
                 dict(asset_returns)
                 for _, asset_returns in parsed_rows[block_start:block_start + block_months]
             )
+            if signal_returns is not None:
+                sampled_signal_returns.extend(
+                    signal_returns[block_start:block_start + block_months]
+                )
         sampled_returns = sampled_returns[:len(parsed_rows)]
+        sampled_signal_returns = sampled_signal_returns[:len(parsed_rows)]
         synthetic_rows: list[tuple[tuple[int, int], dict[str, float]]] = []
         month_key = start_month
         for asset_returns in sampled_returns:
             synthetic_rows.append((month_key, asset_returns))
             month_key = _next_month_key(month_key)
+        synthetic_signal_prices: list[float] | None = None
+        if signal_returns is not None:
+            synthetic_signal_prices = []
+            signal_value = 100.0
+            for signal_return in sampled_signal_returns:
+                signal_value *= 1 + signal_return
+                synthetic_signal_prices.append(signal_value)
 
         replay = _evaluate_total_return_market_overlay(
             synthetic_rows,
@@ -2648,6 +2842,7 @@ def _analyze_resampled_path_uncertainty(
             threshold_pct=threshold_pct,
             additional_annual_cost_pct=additional_annual_cost_pct,
             rebalance_cost_bps=rebalance_cost_bps,
+            signal_prices=synthetic_signal_prices,
         )
         dynamic = replay["cost_stressed"]["dynamic_overlay"]
         strategic = replay["cost_stressed"]["strategic"]
@@ -2737,6 +2932,10 @@ def _analyze_resampled_path_uncertainty(
         "block_months": block_months,
         "horizon_months": len(parsed_rows),
         "seed": PATH_RESAMPLE_SEED,
+        "signal_basis": (
+            "vt_month_end_price" if signal_prices is not None
+            else "equity_total_return_fallback"
+        ),
         "dynamic_cost_stressed": {
             "cagr_pct": {
                 "p10": round(_percentile(dynamic_cagrs, 10), 4),
@@ -3027,10 +3226,12 @@ def analyze_total_return_history(
     evidence_kind: str = "unverified",
     source_url: str = "",
     asset_sources: dict[str, Any] | None = None,
+    market_signal_source: dict[str, Any] | None = None,
     stored_dataset_sha256: str | None = None,
     stored_provenance_manifest: dict[str, Any] | None = None,
     require_stored_fingerprint: bool = False,
     require_source_snapshots: bool = False,
+    require_market_signal_source: bool = False,
     require_provenance_manifest: bool = False,
     strategic_weights: dict[str, float] | None = None,
     evaluation_basis: str = "provided_target",
@@ -3147,12 +3348,15 @@ def analyze_total_return_history(
         return_currency=currency,
         includes_distributions=includes_distributions,
         asset_sources=asset_sources,
+        market_signal_source=market_signal_source,
         stored_dataset_sha256=stored_dataset_sha256,
         stored_provenance_manifest=stored_provenance_manifest,
         require_stored_fingerprint=require_stored_fingerprint,
         require_source_snapshots=require_source_snapshots,
+        require_market_signal_source=require_market_signal_source,
         require_provenance_manifest=require_provenance_manifest,
     )
+    market_signal_values = evidence_integrity.pop("_market_signal_values", None)
 
     balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
     curve = [1.0]
@@ -3309,6 +3513,7 @@ def analyze_total_return_history(
         threshold_pct=threshold_pct,
         additional_annual_cost_pct=float(additional_annual_cost_pct),
         rebalance_cost_bps=float(rebalance_cost_bps),
+        signal_prices=market_signal_values,
     )
     path_uncertainty = _analyze_resampled_path_uncertainty(
         parsed_rows,
@@ -3321,6 +3526,7 @@ def analyze_total_return_history(
         threshold_pct=threshold_pct,
         additional_annual_cost_pct=float(additional_annual_cost_pct),
         rebalance_cost_bps=float(rebalance_cost_bps),
+        signal_prices=market_signal_values,
     )
 
     peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None
@@ -3346,6 +3552,7 @@ def analyze_total_return_history(
         "source_name": str(source_name).strip(),
         "source_url": str(source_url or "").strip() or None,
         "asset_sources": evidence_integrity["asset_sources"],
+        "market_signal_source": evidence_integrity["market_signal_source"],
         "dataset_sha256": evidence_integrity["dataset_sha256"],
         "stored_dataset_sha256": evidence_integrity["stored_dataset_sha256"],
         "provenance_manifest": evidence_integrity["provenance_manifest"],

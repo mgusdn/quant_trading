@@ -586,6 +586,11 @@ export interface PortfolioTotalReturnRow {
   cash: number
 }
 
+export interface PortfolioMarketSignalRow {
+  month: string
+  close: number
+}
+
 export interface PortfolioHistoricalGoalPaths {
   status: "unavailable" | "setup_needed" | "currency_mismatch" | "insufficient_horizon" | "few_windows" | "evaluated"
   goal_target_krw: number
@@ -636,12 +641,23 @@ export interface PortfolioHistoricalEvidence {
       mismatch_count: number | null
     }
   }>>
+  market_signal_source: {
+    symbol: string
+    series_name: string
+    source_url: string
+    observation_months: number
+    period_from: string | null
+    period_to: string | null
+    snapshot_sha256: string | null
+    matches_return_months: boolean
+  } | null
   dataset_sha256: string | null
   stored_dataset_sha256: string | null
   provenance_manifest: {
     schema_version: number
     dataset_sha256: string
     asset_snapshot_sha256: Record<AssetClass, string | null>
+    market_signal_snapshot_sha256: string | null
     manifest_sha256: string
   } | null
   evidence_kind: "unverified" | "observed" | "hypothetical"
@@ -660,7 +676,7 @@ export interface PortfolioHistoricalEvidence {
   minimum_months: number
   quality_issues: string[]
   evidence_integrity: {
-    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "provenance_manifest_missing" | "provenance_manifest_mismatch" | "documented_observed" | "source_matched_observed"
+    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "market_signal_missing" | "market_signal_mismatch" | "provenance_manifest_missing" | "provenance_manifest_mismatch" | "documented_observed" | "source_matched_observed"
     meets_large_allocation_standard: boolean
     source_url_valid: boolean
     asset_sources_complete: boolean
@@ -668,6 +684,8 @@ export interface PortfolioHistoricalEvidence {
     source_snapshots_complete: boolean
     source_values_match: boolean
     source_snapshot_issues: string[]
+    market_signal_complete: boolean
+    market_signal_issues: string[]
     fingerprint_status: "missing" | "not_required" | "match" | "mismatch"
     provenance_manifest_status: "missing" | "not_required" | "match" | "mismatch"
     provenance_manifest_sha256: string | null
@@ -736,6 +754,7 @@ export interface PortfolioHistoricalEvidence {
     signal_observation_months: number
     data_from: string | null
     data_to: string | null
+    signal_basis: "unavailable" | "vt_month_end_price" | "equity_total_return_fallback"
     strategic: {
       total_return_pct: number
       cagr_pct: number
@@ -817,6 +836,7 @@ export interface PortfolioHistoricalEvidence {
     block_months: number
     horizon_months: number
     seed: number
+    signal_basis: "unavailable" | "vt_month_end_price" | "equity_total_return_fallback"
     dynamic_cost_stressed: {
       cagr_pct: { p10: number; median: number; p90: number }
       max_drawdown_pct: { median: number; p90: number; worst: number }

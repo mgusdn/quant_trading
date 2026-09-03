@@ -745,11 +745,24 @@ class PortfolioAssetSource(BaseModel):
     rows: list[PortfolioAssetReturnRow] = Field(default_factory=list)
 
 
+class PortfolioMarketSignalRow(BaseModel):
+    month: str = Field(min_length=7, max_length=7)
+    close: float = Field(gt=0)
+
+
+class PortfolioMarketSignalSource(BaseModel):
+    symbol: Literal["VT"] = "VT"
+    series_name: str = Field(min_length=1, max_length=120)
+    source_url: str = Field(min_length=1, max_length=500)
+    rows: list[PortfolioMarketSignalRow] = Field(default_factory=list)
+
+
 class PortfolioEvidenceRequest(BaseModel):
     source_name: str = Field(min_length=1, max_length=120)
     source_url: str = Field(default="", max_length=500)
     evidence_kind: Literal["observed", "hypothetical"] = "hypothetical"
     asset_sources: dict[AssetClass, PortfolioAssetSource] = Field(default_factory=dict)
+    market_signal_source: PortfolioMarketSignalSource | None = None
     return_currency: Literal["KRW", "USD"]
     includes_distributions: Literal[True]
     rows: list[PortfolioTotalReturnRow]
@@ -805,10 +818,12 @@ def _portfolio_evidence_analysis(
             source_url=raw.get("source_url", ""),
             evidence_kind=raw.get("evidence_kind", "unverified"),
             asset_sources=raw.get("asset_sources", {}),
+            market_signal_source=raw.get("market_signal_source"),
             stored_dataset_sha256=raw.get("dataset_sha256"),
             stored_provenance_manifest=raw.get("provenance_manifest"),
             require_stored_fingerprint=True,
             require_source_snapshots=True,
+            require_market_signal_source=True,
             require_provenance_manifest=True,
             strategic_weights=portfolio.BASE_ALLOCATIONS[selected_risk_level],
             evaluation_basis="final_target",
@@ -925,7 +940,9 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             source_url=payload.get("source_url", ""),
             evidence_kind=payload["evidence_kind"],
             asset_sources=payload.get("asset_sources", {}),
+            market_signal_source=payload.get("market_signal_source"),
             require_source_snapshots=payload["evidence_kind"] == "observed",
+            require_market_signal_source=payload["evidence_kind"] == "observed",
             strategic_weights=portfolio.BASE_ALLOCATIONS[assessment["confirmed_risk_level"]],
             evaluation_basis="final_target",
             includes_distributions=payload["includes_distributions"],
@@ -958,6 +975,14 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             issues = analysis["evidence_integrity"]["source_snapshot_issues"]
             raise ValueError(
                 str(issues[0] if issues else "자산군별 원본 스냅샷을 확인하세요.")
+            )
+        if (
+            payload["evidence_kind"] == "observed"
+            and not analysis["evidence_integrity"]["market_signal_complete"]
+        ):
+            issues = analysis["evidence_integrity"]["market_signal_issues"]
+            raise ValueError(
+                str(issues[0] if issues else "VT 월말 가격 신호 CSV를 확인하세요.")
             )
         payload["dataset_sha256"] = analysis["dataset_sha256"]
         payload["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(payload)

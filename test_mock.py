@@ -818,6 +818,20 @@ def _portfolio_asset_sources(rows=None):
     return sources
 
 
+def _portfolio_market_signal_source(rows):
+    value = 100.0
+    signal_rows = []
+    for row in rows:
+        value *= 1 + float(row["equity"]) / 100
+        signal_rows.append({"month": row["month"], "close": round(value, 8)})
+    return {
+        "symbol": "VT",
+        "series_name": "VT 테스트 월말 종가",
+        "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
+        "rows": signal_rows,
+    }
+
+
 def test_portfolio_total_return_history_describes_observed_risk_and_guards_capital():
     rows = _portfolio_total_return_rows()
     for asset in portfolio.ASSET_CLASSES:
@@ -907,12 +921,16 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     rows = _portfolio_observed_like_rows(120, start_year=2016, start_month=9)
     strategic = portfolio.BASE_ALLOCATIONS["moderate"]
 
-    def analyze(source_rows, *, annual_cost=1.0, rebalance_cost=25.0, loss_budget=4_000_000):
+    def analyze(
+        source_rows, *, annual_cost=1.0, rebalance_cost=25.0,
+        loss_budget=4_000_000, market_signal_source=None,
+    ):
         return portfolio.analyze_total_return_history(
             source_rows, strategic,
             source_name="합성 시장조정 재생 경로",
             includes_distributions=True, return_currency="KRW",
             strategic_weights=strategic,
+            market_signal_source=market_signal_source,
             investable_assets_krw=10_000_000, max_loss_budget_krw=loss_budget,
             declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
             additional_annual_cost_pct=annual_cost,
@@ -939,7 +957,8 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert overlay["cost_stressed"]["strategic"]["cagr_pct"] < overlay["strategic"]["cagr_pct"]
     assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
     assert overlay["cost_impact"]["dynamic_ending_value_reduction_pct"] > 0
-    assert "총수익지수는 가격지수와 다를 수 있" in overlay["methodology_note"]
+    assert overlay["signal_basis"] == "equity_total_return_fallback"
+    assert "별도 VT 가격이 없는" in overlay["methodology_note"]
     uncertainty = result["path_uncertainty"]
     assert uncertainty["status"] == "evaluated"
     assert uncertainty["path_count"] == portfolio.PATH_RESAMPLE_COUNT == 300
@@ -951,6 +970,16 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert uncertainty["relative_policy_guard"]["status"] == "not_dominated_across_resamples"
     assert uncertainty["comparison"]["dynamic_dominated_paths"] <= uncertainty["comparison"]["dynamic_underperformed_strategic_paths"]
     assert analyze(rows)["path_uncertainty"] == uncertainty
+
+    signal_source = _portfolio_market_signal_source(rows)
+    signal_result = analyze(rows, market_signal_source=signal_source)
+    assert signal_result["evidence_integrity"]["market_signal_complete"] is True
+    assert signal_result["market_overlay_history"]["signal_basis"] == "vt_month_end_price"
+    assert signal_result["path_uncertainty"]["signal_basis"] == "vt_month_end_price"
+    changed_latest_signal = json.loads(json.dumps(signal_source))
+    changed_latest_signal["rows"][-1]["close"] *= 2
+    changed_latest_result = analyze(rows, market_signal_source=changed_latest_signal)
+    assert changed_latest_result["market_overlay_history"]["dynamic_overlay"] == signal_result["market_overlay_history"]["dynamic_overlay"]
 
     low_budget_uncertainty = analyze(rows, loss_budget=1_000_000)["path_uncertainty"]
     assert low_budget_uncertainty["policy_guard"]["status"] == "over_resampled_limits"
@@ -1170,6 +1199,37 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
         for asset in ("equity", "bond", "gold")
     )
     assert "인증한 것은 아니" in integrity["message"]
+
+    market_signal_source = _portfolio_market_signal_source(observed_rows)
+    live_signal_matched = portfolio.analyze_total_return_history(
+        observed_rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        evidence_kind="observed", source_url="https://www.portfoliovisualizer.com/",
+        asset_sources=_portfolio_asset_sources(observed_rows),
+        market_signal_source=market_signal_source,
+        require_source_snapshots=True, require_market_signal_source=True,
+        strategic_weights=portfolio.BASE_ALLOCATIONS["moderate"], **base_options,
+    )
+    assert live_signal_matched["evidence_integrity"]["status"] == "source_matched_observed"
+    assert live_signal_matched["evidence_integrity"]["market_signal_complete"] is True
+    assert live_signal_matched["market_overlay_history"]["signal_basis"] == "vt_month_end_price"
+
+    missing_market_signal = portfolio.analyze_total_return_history(
+        observed_rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        evidence_kind="observed", asset_sources=_portfolio_asset_sources(observed_rows),
+        require_source_snapshots=True, require_market_signal_source=True, **base_options,
+    )
+    assert missing_market_signal["evidence_integrity"]["status"] == "market_signal_missing"
+    assert missing_market_signal["evidence_integrity"]["meets_large_allocation_standard"] is False
+
+    mismatched_signal_source = json.loads(json.dumps(market_signal_source))
+    mismatched_signal_source["rows"].pop()
+    mismatched_market_signal = portfolio.analyze_total_return_history(
+        observed_rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        evidence_kind="observed", asset_sources=_portfolio_asset_sources(observed_rows),
+        market_signal_source=mismatched_signal_source,
+        require_source_snapshots=True, require_market_signal_source=True, **base_options,
+    )
+    assert mismatched_market_signal["evidence_integrity"]["status"] == "market_signal_mismatch"
 
     provenance_payload = {
         "source_name": base_options["source_name"],

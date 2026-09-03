@@ -12,6 +12,7 @@ import type {
   PreviewOrder,
   PortfolioPlanResponse,
   PortfolioHistoricalEvidence,
+  PortfolioMarketSignalRow,
   PortfolioProfile,
   PortfolioProfileResponse,
   PortfolioReviewChecks,
@@ -126,6 +127,12 @@ export const api = {
       source_url: string
       rows: Array<{ month: string; total_return: number }>
     }>>
+    market_signal_source: {
+      symbol: "VT"
+      series_name: string
+      source_url: string
+      rows: PortfolioMarketSignalRow[]
+    } | null
     return_currency: "KRW" | "USD"
     includes_distributions: true
     rows: PortfolioTotalReturnRow[]

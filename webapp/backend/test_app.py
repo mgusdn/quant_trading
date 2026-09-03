@@ -1004,6 +1004,20 @@ def _portfolio_asset_sources(rows=None):
     return sources
 
 
+def _portfolio_market_signal_source(rows):
+    value = 100.0
+    signal_rows = []
+    for row in rows:
+        value *= 1 + float(row["equity"]) / 100
+        signal_rows.append({"month": row["month"], "close": round(value, 8)})
+    return {
+        "symbol": "VT",
+        "series_name": "VT 테스트 월말 종가",
+        "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
+        "rows": signal_rows,
+    }
+
+
 def test_portfolio_store_round_trip_and_review_date():
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "profile.json"
@@ -1079,6 +1093,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         "rows": _portfolio_observed_like_evidence_rows(120),
     }
     payload["asset_sources"] = _portfolio_asset_sources(payload["rows"])
+    payload["market_signal_source"] = _portfolio_market_signal_source(payload["rows"])
     captured = {}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "save",
@@ -1092,6 +1107,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert evidence_body["evidence_integrity"]["status"] == "source_matched_observed"
     assert evidence_body["evidence_integrity"]["source_snapshots_complete"] is True
     assert evidence_body["evidence_integrity"]["source_values_match"] is True
+    assert evidence_body["evidence_integrity"]["market_signal_complete"] is True
     assert evidence_body["evidence_integrity"]["asset_sources_complete"] is True
     assert evidence_body["evidence_integrity"]["fingerprint_status"] == "match"
     assert evidence_body["evidence_integrity"]["provenance_manifest_status"] == "match"
@@ -1099,6 +1115,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert len(evidence_body["provenance_manifest"]["manifest_sha256"]) == 64
     overlay = evidence_body["market_overlay_history"]
     assert overlay["status"] == "evaluated"
+    assert overlay["signal_basis"] == "vt_month_end_price"
     assert overlay["signal_observation_months"] == 109
     assert sum(overlay["regime_months"].values()) == 109
     assert overlay["strategic"] is not None and overlay["dynamic_overlay"] is not None
@@ -1171,6 +1188,22 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert provenance_changed_body["evidence_integrity"]["provenance_manifest_status"] == "mismatch"
     assert provenance_changed_body["evidence_integrity"]["meets_large_allocation_standard"] is False
 
+    signal_changed = json.loads(json.dumps(captured))
+    signal_changed["market_signal_source"]["rows"][0]["close"] += 0.01
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=signal_changed), \
+         mock.patch.object(appmod, "_load_market_regime", return_value={
+             "regime": "neutral", "data_as_of": None, "is_stale": True,
+             "reason": "테스트", "policy_note": "테스트", "evidence": [],
+         }):
+        response = TestClient(appmod.app).get("/api/portfolio-evidence")
+    assert response.status_code == 200, response.text
+    signal_changed_body = response.json()["evidence"]
+    assert signal_changed_body["evidence_integrity"]["market_signal_complete"] is True
+    assert signal_changed_body["evidence_integrity"]["status"] == "provenance_manifest_mismatch"
+    assert signal_changed_body["evidence_integrity"]["provenance_manifest_status"] == "mismatch"
+    assert signal_changed_body["evidence_integrity"]["meets_large_allocation_standard"] is False
+
     manifest_missing = json.loads(json.dumps(captured))
     manifest_missing.pop("provenance_manifest")
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -1207,6 +1240,23 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         )
     assert response.status_code == 400
     assert "주식 시계열" in response.json()["detail"]
+
+    missing_market_signal = {**payload, "market_signal_source": None}
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=missing_market_signal,
+        )
+    assert response.status_code == 400
+    assert "VT 월말 가격" in response.json()["detail"]
+
+    mismatched_market_signal = json.loads(json.dumps(payload))
+    mismatched_market_signal["market_signal_source"]["rows"].pop()
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=mismatched_market_signal,
+        )
+    assert response.status_code == 400
+    assert "월 목록" in response.json()["detail"]
 
     placeholder_source = {
         **payload,
@@ -1261,6 +1311,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
         "rows": _portfolio_observed_like_evidence_rows(120, start_year=2010),
     }
     stale_payload["asset_sources"] = _portfolio_asset_sources(stale_payload["rows"])
+    stale_payload["market_signal_source"] = _portfolio_market_signal_source(stale_payload["rows"])
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -1377,6 +1428,7 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
+    evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
     regime = {
@@ -1404,6 +1456,7 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
         "source_name": evidence["source_name"],
         "source_url": evidence["source_url"],
         "asset_sources": evidence["asset_sources"],
+        "market_signal_source": evidence["market_signal_source"],
         "evidence_kind": "observed", "return_currency": "KRW",
         "includes_distributions": True, "rows": evidence["rows"],
     }
@@ -1751,6 +1804,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
+    evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
     regime = {
@@ -1849,6 +1903,7 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
+    evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
     regime = {
@@ -1901,6 +1956,7 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
         "rows": evidence_rows, "saved_at": "2026-09-04T10:00:00+09:00",
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
+    evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
     regime = {
@@ -1957,6 +2013,7 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
+    evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
     regime = {
