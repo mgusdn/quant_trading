@@ -1332,6 +1332,26 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     # 주식 50%로 목표와 같고 나머지도 목표와 같아 제안이 없다.
     assert exact["suggestions"] == []
     assert any("AAPL" in warning and "집중도" in warning for warning in exact["warnings"])
+    assert exact["concentration_guard"]["status"] == "over_limit"
+    assert exact["concentration_guard"]["positions"][0]["portfolio_pct"] == 50.0
+
+    diversified_fund = portfolio.analyze_account(
+        [{"symbol": "VT", "quantity": "9", "lastPrice": "10", "currency": "KRW"}],
+        10, 0, None,
+        {"equity": 90.0, "bond": 0.0, "gold": 0.0, "cash": 10.0},
+        security_types={"VT": "STOCK"},
+    )
+    assert diversified_fund["concentration_guard"]["status"] == "within_limit"
+    boundary = portfolio.analyze_account(
+        [
+            {"symbol": "AAPL", "quantity": "1", "lastPrice": "10", "currency": "KRW"},
+            {"symbol": "VT", "quantity": "8", "lastPrice": "10", "currency": "KRW"},
+        ],
+        10, 0, None,
+        {"equity": 90.0, "bond": 0.0, "gold": 0.0, "cash": 10.0},
+        security_types={"AAPL": "STOCK"},
+    )
+    assert boundary["concentration_guard"]["status"] == "within_limit"
 
     drift_holdings = [{"symbol": "AAPL", "quantity": "55", "lastPrice": "1", "currency": "KRW"}]
     drift = portfolio.analyze_account(
@@ -1348,6 +1368,7 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert unknown["actionable"] is False
     assert unknown["suggestions"] == [] and unknown["unclassified"][0]["symbol"] == "MYSTERY"
+    assert unknown["concentration_guard"]["status"] == "incomplete"
 
     fx_failed = portfolio.analyze_account(
         [{"symbol": "AAPL", "quantity": "1", "lastPrice": "100", "currency": "USD"}],
@@ -1355,10 +1376,12 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert fx_failed["actionable"] is False and fx_failed["excluded_symbols"] == ["AAPL"]
     assert any("환율" in warning for warning in fx_failed["warnings"])
+    assert fx_failed["concentration_guard"]["status"] == "incomplete"
 
     empty = portfolio.analyze_account([], 0, 0, None, target)
     assert empty["total_value_krw"] == 0 and empty["suggestions"] == []
     assert empty["actionable"] is False
+    assert empty["concentration_guard"]["status"] == "unavailable"
 
     paused = portfolio.analyze_account(
         holdings, 10, 0, None, target,
@@ -1368,6 +1391,62 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert paused["suggestions"] == [] and paused["actionable"] is False
     assert paused["note"] == "손실 가드 통과 전 금액 제안 중지"
     print("✅ portfolio.analyze_account: 일반주/ETF/현금/환율 실패/빈 계좌/제안 차단 OK")
+
+
+def test_portfolio_connected_account_gate_requires_classification_and_diversification():
+    readiness = {
+        "status": "eligible_for_review", "can_consider_large_allocation": True,
+        "headline": "사전 조건 충족", "checks_passed": 1, "checks_total": 1,
+        "criteria": [{"id": "base", "label": "기본", "status": "passed", "detail": "통과"}],
+        "next_action": "검토", "guarantee_boundary": "보장하지 않아요.",
+    }
+    scope = {"can_use_account_amounts": True, "message": "범위 일치"}
+    loss = {"status": "within_limits", "message": "손실예산 안"}
+    target = {"equity": 80.0, "bond": 10.0, "gold": 5.0, "cash": 5.0}
+    clean = portfolio.analyze_account(
+        [
+            {"symbol": "VT", "quantity": "8", "lastPrice": "10", "currency": "KRW"},
+            {"symbol": "BND", "quantity": "1", "lastPrice": "10", "currency": "KRW"},
+            {"symbol": "IAU", "quantity": "1", "lastPrice": "5", "currency": "KRW"},
+        ],
+        5, 0, None, target,
+    )
+    allowed = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, clean,
+    )
+    assert allowed["status"] == "eligible_for_review"
+    assert allowed["can_consider_large_allocation"] is True
+    assert allowed["checks_passed"] == allowed["checks_total"] == 5
+
+    concentrated = portfolio.analyze_account(
+        [
+            {"symbol": "AAPL", "quantity": "8", "lastPrice": "10", "currency": "KRW"},
+            {"symbol": "BND", "quantity": "1", "lastPrice": "10", "currency": "KRW"},
+        ],
+        10, 0, None, target, security_types={"AAPL": "STOCK"},
+    )
+    blocked = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, concentrated,
+    )
+    statuses = {row["id"]: row["status"] for row in blocked["criteria"]}
+    assert blocked["status"] == "blocked" and blocked["can_consider_large_allocation"] is False
+    assert statuses["account_classification"] == "passed"
+    assert statuses["account_concentration"] == "blocked"
+    assert "AAPL 80.0%" in blocked["next_action"]
+
+    unknown = portfolio.analyze_account(
+        [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None, target, security_types={"MYSTERY": "ETF"},
+    )
+    unclassified = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, unknown,
+    )
+    statuses = {row["id"]: row["status"] for row in unclassified["criteria"]}
+    assert unclassified["status"] == "blocked"
+    assert statuses["account_classification"] == "blocked"
+    assert statuses["account_concentration"] == "blocked"
+    assert "MYSTERY" in unclassified["next_action"]
+    print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·개별 종목 10% 이내 강제 OK")
 
 
 def test_portfolio_account_scope_guard_requires_same_analysis_principal():
@@ -3469,6 +3548,7 @@ if __name__ == "__main__":
     test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
     test_portfolio_account_classification_threshold_and_safety_blocks()
+    test_portfolio_connected_account_gate_requires_classification_and_diversification()
     test_portfolio_account_scope_guard_requires_same_analysis_principal()
     test_sma()
     test_ma_crossover_round_trip()

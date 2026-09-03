@@ -1062,6 +1062,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     large_allocation_readiness,
                     account_analysis["scope_guard"],
                     account_analysis["loss_guard"],
+                    account_analysis,
                 )
             )
         account_values = None

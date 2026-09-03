@@ -24,6 +24,7 @@ MIN_DISTINCT_RISKY_RETURNS = 6
 GOAL_TARGET_BASES = ("today", "future_nominal")
 ACCOUNT_SCOPE_TOLERANCE_PCT = 5.0
 MAX_EVIDENCE_LAG_MONTHS = 3
+SINGLE_SECURITY_LIMIT_PCT = 10.0
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -566,7 +567,7 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
             "rebalance_threshold_pct": 5.0,
             "review_cadence": "quarterly",
             "baseline_before_quarterly_reviews": True,
-            "single_security_warning_pct": 10.0,
+            "single_security_warning_pct": SINGLE_SECURITY_LIMIT_PCT,
         },
         "personal_rules": {
             "primary_goal": str(profile.get("primary_goal") or "").strip(),
@@ -992,10 +993,44 @@ def add_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     scope_guard: dict[str, Any],
     account_loss_guard: dict[str, Any],
+    account_analysis: dict[str, Any],
 ) -> dict[str, Any]:
-    """계좌를 조회한 경우 큰 비중 게이트에도 실제 분석 원금 검사를 붙인다."""
+    """계좌를 조회한 경우 큰 비중 게이트에 실제 보유구조 검사를 붙인다."""
     scope_ready = bool(scope_guard.get("can_use_account_amounts"))
     loss_ready = account_loss_guard.get("status") == "within_limits"
+    unclassified = account_analysis.get("unclassified") or []
+    excluded_symbols = account_analysis.get("excluded_symbols") or []
+    classification_ready = bool(
+        account_analysis.get("account_complete")
+        and not unclassified
+        and not excluded_symbols
+    )
+    if classification_ready:
+        classification_detail = (
+            "연결 계좌의 모든 보유자산을 자산군에 포함했고 환율 누락이 없어요."
+        )
+    elif unclassified:
+        symbols = ", ".join(str(row.get("symbol") or "알 수 없음") for row in unclassified)
+        classification_detail = (
+            f"미분류 보유자산({symbols})의 자산군을 먼저 확인하세요. 전체 계좌를 같은 기준으로 "
+            "집계하기 전에는 큰 비중 투입을 검토하지 않아요."
+        )
+    elif excluded_symbols:
+        classification_detail = (
+            f"환율 누락으로 {', '.join(str(symbol) for symbol in excluded_symbols)} 평가금액이 "
+            "제외됐어요. 전체 계좌를 집계하기 전에는 큰 비중 투입을 검토하지 않아요."
+        )
+    else:
+        classification_detail = (
+            "연결 계좌의 모든 보유자산과 현금을 같은 기준으로 분류할 수 있는지 확인하세요."
+        )
+
+    concentration_guard = account_analysis.get("concentration_guard") or {}
+    concentration_ready = concentration_guard.get("status") == "within_limit"
+    concentration_detail = str(
+        concentration_guard.get("message")
+        or "개별 종목이 전체 투자 가능 자산의 10%를 넘는지 확인해야 해요."
+    )
     account_criteria = [
         {
             "id": "account_scope",
@@ -1012,6 +1047,18 @@ def add_account_checks_to_large_allocation_readiness(
                 or "연결 계좌 실제 총액으로 손실예산을 다시 검사해야 해요."
             ),
         },
+        {
+            "id": "account_classification",
+            "label": "연결 계좌 전체 분류",
+            "status": "passed" if classification_ready else "blocked",
+            "detail": classification_detail,
+        },
+        {
+            "id": "account_concentration",
+            "label": "개별 종목 집중도",
+            "status": "passed" if concentration_ready else "blocked",
+            "detail": concentration_detail,
+        },
     ]
     criteria = [*readiness.get("criteria", []), *account_criteria]
     result = {
@@ -1020,11 +1067,11 @@ def add_account_checks_to_large_allocation_readiness(
         "checks_passed": sum(1 for criterion in criteria if criterion.get("status") == "passed"),
         "checks_total": len(criteria),
     }
-    if not scope_ready or not loss_ready:
+    if not scope_ready or not loss_ready or not classification_ready or not concentration_ready:
         result.update({
             "status": "blocked",
             "can_consider_large_allocation": False,
-            "headline": "연결 계좌의 분석 범위와 손실 기준을 먼저 맞추세요",
+            "headline": "연결 계좌의 분류·집중도·손실 기준을 먼저 맞추세요",
             "next_action": next(
                 criterion["detail"] for criterion in account_criteria
                 if criterion["status"] == "blocked"
@@ -2222,11 +2269,79 @@ def analyze_account(
     values["cash"] += cash_value
     total_value = total_known + cash_value
 
+    concentrated_positions: list[dict[str, Any]] = []
     for position in positions:
-        if (total_value > 0 and position["security_type"] == "STOCK"
-                and position["value_krw"] / total_value * 100 > 10.0):
-            pct = position["value_krw"] / total_value * 100
-            warnings.append(f"{position['symbol']} 한 종목이 전체의 {pct:.1f}%라 집중도가 높아요.")
+        security_type = str(position["security_type"] or "").upper()
+        is_known_fund = (
+            position["symbol"] in INSTRUMENT_ASSET_CLASS
+            or security_type in {"ETF", "ETN", "FUND", "MUTUAL_FUND"}
+        )
+        is_individual_stock = not is_known_fund and (
+            security_type == "STOCK"
+            or (
+                position["asset_class"] == "equity"
+                and position["symbol"] in overrides
+            )
+        )
+        if not is_individual_stock or total_value <= 0:
+            continue
+        pct = position["value_krw"] / total_value * 100
+        if pct > SINGLE_SECURITY_LIMIT_PCT + 1e-9:
+            concentrated_positions.append({
+                "symbol": position["symbol"],
+                "name": position["name"],
+                "value_krw": position["value_krw"],
+                "portfolio_pct": pct,
+                "limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+            })
+    concentrated_positions.sort(key=lambda row: row["portfolio_pct"], reverse=True)
+
+    if concentrated_positions:
+        summary = ", ".join(
+            f"{row['symbol']} {row['portfolio_pct']:.1f}%" for row in concentrated_positions
+        )
+        concentration_guard = {
+            "status": "over_limit",
+            "within_limit": False,
+            "limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+            "positions": concentrated_positions,
+            "message": (
+                f"개별 종목 집중도({summary})가 전체의 {SINGLE_SECURITY_LIMIT_PCT:g}% 한도를 넘어요. "
+                "새 돈은 분산 자산군에 우선 배분하고 집중도를 낮추기 전에는 큰 비중 투입을 "
+                "별도로 검토하지 않아요."
+            ),
+        }
+        warnings.append(concentration_guard["message"])
+    elif total_value <= 0:
+        concentration_guard = {
+            "status": "unavailable",
+            "within_limit": False,
+            "limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+            "positions": [],
+            "message": "연결 계좌에 분석할 자산이 없어 개별 종목 집중도를 확인할 수 없어요.",
+        }
+    elif unclassified or excluded_symbols or not account_complete:
+        concentration_guard = {
+            "status": "incomplete",
+            "within_limit": False,
+            "limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+            "positions": [],
+            "message": (
+                "미분류 자산이나 환율 누락이 있어 개별 종목 집중도를 완전하게 확인할 수 없어요. "
+                "전체 계좌 분류를 먼저 완료하세요."
+            ),
+        }
+    else:
+        concentration_guard = {
+            "status": "within_limit",
+            "within_limit": True,
+            "limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+            "positions": [],
+            "message": (
+                f"확인된 개별 종목 중 전체의 {SINGLE_SECURITY_LIMIT_PCT:g}%를 넘는 종목이 없어요. "
+                "ETF 자체의 분산 품질은 별도로 확인해야 해요."
+            ),
+        }
 
     current_weights = {
         asset: (values[asset] / total_value * 100 if total_value > 0 else 0.0)
@@ -2270,6 +2385,7 @@ def analyze_account(
         "suggestions": suggestions,
         "unclassified": unclassified,
         "excluded_symbols": excluded_symbols,
+        "concentration_guard": concentration_guard,
         "warnings": warnings,
         "note": (
             blocked_reason

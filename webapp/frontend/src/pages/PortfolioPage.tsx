@@ -1094,6 +1094,13 @@ export function PortfolioPage() {
                     <span><strong>연결 계좌 손실 재검사:</strong> {plan.account.loss_guard.message}</span>
                   </div>
                 )}
+                {plan.account.concentration_guard && (
+                  <div className={`surface-note ${plan.account.concentration_guard.within_limit ? "" : "warning-note"}`}
+                    style={{ marginBottom: 10 }}>
+                    <span className="surface-note-dot" />
+                    <span><strong>개별 종목 집중도:</strong> {plan.account.concentration_guard.message}</span>
+                  </div>
+                )}
                 <div className="table-wrap mobile-cards">
                   <table>
                     <thead><tr><th>자산군</th><th>현재</th><th>목표</th><th>차이</th><th>참고 행동</th></tr></thead>
@@ -1121,7 +1128,9 @@ export function PortfolioPage() {
                     </tbody>
                   </table>
                 </div>
-                {plan.account.warnings?.map((warning) => (
+                {plan.account.warnings
+                  ?.filter((warning) => warning !== plan.account?.concentration_guard?.message)
+                  .map((warning) => (
                   <div className="surface-note" key={warning} style={{ marginTop: 8 }}>
                     <span className="surface-note-dot" /><span>{warning}</span>
                   </div>

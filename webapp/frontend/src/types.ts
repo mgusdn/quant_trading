@@ -398,6 +398,14 @@ export interface UnclassifiedHolding {
   reason: string
 }
 
+export interface ConcentratedPosition {
+  symbol: string
+  name?: string | null
+  value_krw: number
+  portfolio_pct: number
+  limit_pct: number
+}
+
 export interface PortfolioAccountAnalysis {
   connected: boolean
   error?: string
@@ -410,6 +418,13 @@ export interface PortfolioAccountAnalysis {
   suggestions?: PortfolioSuggestion[]
   unclassified?: UnclassifiedHolding[]
   excluded_symbols?: string[]
+  concentration_guard?: {
+    status: "within_limit" | "over_limit" | "incomplete" | "unavailable"
+    within_limit: boolean
+    limit_pct: number
+    positions: ConcentratedPosition[]
+    message: string
+  }
   warnings?: string[]
   note?: string
   scope_guard?: {
