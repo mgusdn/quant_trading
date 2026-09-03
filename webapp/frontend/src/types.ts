@@ -304,6 +304,8 @@ export interface PortfolioProfile {
   monthly_contribution_day: number
   investable_assets_krw: number
   max_loss_budget_krw: number
+  additional_annual_cost_pct: number
+  rebalance_cost_bps: number
   confirmed_risk_level: RiskLevel | null
   classification_overrides: Record<string, AssetClass>
   last_reviewed_at?: string
@@ -731,6 +733,42 @@ export interface PortfolioHistoricalEvidence {
       annualized_volatility_pct: number
       turnover_pct: number
     } | null
+    cost_assumptions: {
+      additional_annual_cost_pct: number | null
+      rebalance_cost_bps: number | null
+      initial_allocation_cost_included: boolean
+    }
+    cost_stressed: {
+      strategic: {
+        total_return_pct: number
+        cagr_pct: number
+        annualized_volatility_pct: number
+        max_drawdown_pct: number
+        worst_12m_pct: number | null
+        turnover_pct: number
+        rebalance_events: number
+      } | null
+      dynamic_overlay: {
+        total_return_pct: number
+        cagr_pct: number
+        annualized_volatility_pct: number
+        max_drawdown_pct: number
+        worst_12m_pct: number | null
+        turnover_pct: number
+        rebalance_events: number
+      } | null
+      difference: {
+        cagr_pct: number
+        max_drawdown_pct: number
+        annualized_volatility_pct: number
+        turnover_pct: number
+      } | null
+    }
+    cost_impact: {
+      strategic_cagr_drag_pct: number | null
+      dynamic_cagr_drag_pct: number | null
+      dynamic_ending_value_reduction_pct: number | null
+    }
     regime_months: Record<"risk_on" | "neutral" | "risk_off", number>
     policy_guard: {
       status: "unavailable" | "insufficient_evidence" | "needs_inputs" | "within_observed_history" | "over_observed_limits"

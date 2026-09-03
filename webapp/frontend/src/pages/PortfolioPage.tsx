@@ -103,6 +103,8 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   monthly_contribution_day: 25,
   investable_assets_krw: 0,
   max_loss_budget_krw: 0,
+  additional_annual_cost_pct: 1,
+  rebalance_cost_bps: 25,
   confirmed_risk_level: null,
   classification_overrides: {},
 }
@@ -349,6 +351,20 @@ function ProfileForm({
           <small className="hint">비상금과 3년 내 사용할 돈을 제외한 금액</small>
         </div>
         <div className="field">
+          <label htmlFor="portfolio-additional-cost">연 추가 지속비용 가정</label>
+          <input id="portfolio-additional-cost" type="number" min={0} max={20} step={0.1}
+            value={value.additional_annual_cost_pct}
+            onChange={(e) => set("additional_annual_cost_pct", Number(e.target.value))} />
+          <small className="hint">업로드한 총수익률에 이미 반영된 보수 외의 추가 연간 차감률</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-rebalance-cost">리밸런싱 거래비용</label>
+          <input id="portfolio-rebalance-cost" type="number" min={0} max={500} step={1}
+            value={value.rebalance_cost_bps}
+            onChange={(e) => set("rebalance_cost_bps", Number(e.target.value))} />
+          <small className="hint">거래한 명목금액의 bp 단위 · 25bp = 0.25%</small>
+        </div>
+        <div className="field">
           <label htmlFor="portfolio-loss-budget">견딜 수 있는 원화 평가손실</label>
           <input id="portfolio-loss-budget" type="number" min={0} step={100000}
             value={value.max_loss_budget_krw}
@@ -438,6 +454,8 @@ export function PortfolioPage() {
             // 기준 필드가 없던 기존 프로필은 당시 의미였던 미래 명목금액으로 유지한다.
             target_amount_basis: response.profile.target_amount_basis ?? "future_nominal",
             inflation_assumption_pct: response.profile.inflation_assumption_pct ?? 0,
+            additional_annual_cost_pct: response.profile.additional_annual_cost_pct ?? 1,
+            rebalance_cost_bps: response.profile.rebalance_cost_bps ?? 25,
             classification_overrides: response.profile.classification_overrides ?? {},
           })
           setAssessment(response.assessment)
@@ -996,7 +1014,7 @@ export function PortfolioPage() {
                     <div className="allocation-comparison-section">
                       <div className="stability-title">
                         <strong>시장 ±5%p 정책 과거 순서 재생</strong>
-                        <span>다자산 총수익 · 미래참조 없음 · 분기 5%p 실행</span>
+                        <span>다자산 총수익 · 미래참조 없음 · 분기 5%p 실행 · 추가 비용 비교</span>
                       </div>
                       <div className="table-wrap allocation-comparison-table">
                         <table>
@@ -1020,6 +1038,27 @@ export function PortfolioPage() {
                               <td data-label="누적 회전율">{plan.historical_evidence.market_overlay_history.dynamic_overlay.turnover_pct.toFixed(1)}%</td>
                               <td data-label="재조정">{plan.historical_evidence.market_overlay_history.dynamic_overlay.rebalance_events}회</td>
                             </tr>
+                            {plan.historical_evidence.market_overlay_history.cost_stressed.strategic
+                              && plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay && (<>
+                                <tr>
+                                  <td data-label="경로"><strong>비용 차감 · 기본</strong></td>
+                                  <td data-label="CAGR">{formatReturnPct(plan.historical_evidence.market_overlay_history.cost_stressed.strategic.cagr_pct)}</td>
+                                  <td data-label="변동성">{plan.historical_evidence.market_overlay_history.cost_stressed.strategic.annualized_volatility_pct.toFixed(1)}%</td>
+                                  <td data-label="MDD" className="fall">{formatReturnPct(-plan.historical_evidence.market_overlay_history.cost_stressed.strategic.max_drawdown_pct)}</td>
+                                  <td data-label="최악 12개월">{formatReturnPct(plan.historical_evidence.market_overlay_history.cost_stressed.strategic.worst_12m_pct)}</td>
+                                  <td data-label="누적 회전율">{plan.historical_evidence.market_overlay_history.cost_stressed.strategic.turnover_pct.toFixed(1)}%</td>
+                                  <td data-label="재조정">{plan.historical_evidence.market_overlay_history.cost_stressed.strategic.rebalance_events}회</td>
+                                </tr>
+                                <tr className="selected-allocation">
+                                  <td data-label="경로"><strong>비용 차감 · 동적</strong></td>
+                                  <td data-label="CAGR">{formatReturnPct(plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay.cagr_pct)}</td>
+                                  <td data-label="변동성">{plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay.annualized_volatility_pct.toFixed(1)}%</td>
+                                  <td data-label="MDD" className="fall">{formatReturnPct(-plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay.max_drawdown_pct)}</td>
+                                  <td data-label="최악 12개월">{formatReturnPct(plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay.worst_12m_pct)}</td>
+                                  <td data-label="누적 회전율">{plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay.turnover_pct.toFixed(1)}%</td>
+                                  <td data-label="재조정">{plan.historical_evidence.market_overlay_history.cost_stressed.dynamic_overlay.rebalance_events}회</td>
+                                </tr>
+                              </>)}
                           </tbody>
                         </table>
                       </div>
@@ -1031,6 +1070,11 @@ export function PortfolioPage() {
                           <span>위험선호 {plan.historical_evidence.market_overlay_history.regime_months.risk_on}개월</span>
                           <span>중립 {plan.historical_evidence.market_overlay_history.regime_months.neutral}개월</span>
                           <span>위험회피 {plan.historical_evidence.market_overlay_history.regime_months.risk_off}개월</span>
+                          <span>추가 연 {plan.historical_evidence.market_overlay_history.cost_assumptions.additional_annual_cost_pct?.toFixed(2)}%</span>
+                          <span>거래 {plan.historical_evidence.market_overlay_history.cost_assumptions.rebalance_cost_bps?.toFixed(1)}bp</span>
+                          {plan.historical_evidence.market_overlay_history.cost_impact.dynamic_cagr_drag_pct !== null && (
+                            <span>비용 후 동적 CAGR {plan.historical_evidence.market_overlay_history.cost_impact.dynamic_cagr_drag_pct.toFixed(2)}%p 감소</span>
+                          )}
                         </div>
                       )}
                       <div className={`historical-guard ${plan.historical_evidence.market_overlay_history.policy_guard.status}`}>
@@ -1039,7 +1083,7 @@ export function PortfolioPage() {
                             ? "동적 정책 손실 기준 초과" : "동적 정책 근거 보완 필요"}</strong>
                         <span>{plan.historical_evidence.market_overlay_history.policy_guard.message}</span>
                         {plan.historical_evidence.market_overlay_history.policy_guard.observed_loss_amount_krw !== null && (
-                          <b>동적 경로 관측 평가손실 {formatWon(plan.historical_evidence.market_overlay_history.policy_guard.observed_loss_amount_krw)}</b>
+                          <b>비용 차감 동적 경로 관측 평가손실 {formatWon(plan.historical_evidence.market_overlay_history.policy_guard.observed_loss_amount_krw)}</b>
                         )}
                       </div>
                       <div className="hint allocation-comparison-note">

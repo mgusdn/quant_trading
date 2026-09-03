@@ -18,9 +18,11 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 3
+OPERATING_POLICY_VERSION = 4
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
+DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
+DEFAULT_REBALANCE_COST_BPS = 25.0
 MIN_DISTINCT_RISKY_RETURNS = 6
 PLACEHOLDER_SOURCE_HOSTS = {"example.com", "example.org", "example.net", "invalid", "test"}
 GOAL_TARGET_BASES = ("today", "future_nominal")
@@ -165,6 +167,30 @@ def resolve_goal_target(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def resolve_cost_assumptions(profile: dict[str, Any]) -> dict[str, float]:
+    """총수익률 자료에 아직 반영되지 않은 추가 비용 가정을 검증한다.
+
+    연간 비용은 매월 복리로, 리밸런싱 비용은 실제 거래한 명목금액에만 적용한다.
+    둘 다 사용자의 계획 가정이지 미래 비용 예측이 아니다.
+    """
+    annual_raw = profile.get("additional_annual_cost_pct")
+    rebalance_raw = profile.get("rebalance_cost_bps")
+    annual = float(
+        DEFAULT_ADDITIONAL_ANNUAL_COST_PCT if annual_raw is None else annual_raw
+    )
+    rebalance = float(
+        DEFAULT_REBALANCE_COST_BPS if rebalance_raw is None else rebalance_raw
+    )
+    if not math.isfinite(annual) or not 0 <= annual <= 20:
+        raise ValueError("additional_annual_cost_pct 는 0~20 사이여야 해요.")
+    if not math.isfinite(rebalance) or not 0 <= rebalance <= 500:
+        raise ValueError("rebalance_cost_bps 는 0~500 사이여야 해요.")
+    return {
+        "additional_annual_cost_pct": round(annual, 4),
+        "rebalance_cost_bps": round(rebalance, 4),
+    }
+
+
 def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
     """설문을 재무 감내능력과 심리·경험으로 나눠 보수적으로 합친다."""
     age = int(profile["age"])
@@ -177,6 +203,7 @@ def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
     if emergency < 0:
         raise ValueError("emergency_fund_months 는 0 이상이어야 해요.")
     resolve_goal_target(profile)
+    resolve_cost_assumptions(profile)
 
     income = str(profile["income_stability"])
     debt = str(profile["debt_status"])
@@ -601,6 +628,7 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
             "max_loss_budget_krw": int(round(
                 float(profile.get("max_loss_budget_krw") or 0),
             )),
+            "cost_assumptions": resolve_cost_assumptions(profile),
             "classification_overrides": {
                 str(symbol).upper(): str(asset)
                 for symbol, asset in sorted(overrides.items(), key=lambda row: str(row[0]).upper())
@@ -951,7 +979,7 @@ def build_large_allocation_readiness(
             "detail": history_detail,
         },
         {
-            "id": "market_overlay_history", "label": "시장 조정 정책 재생",
+            "id": "market_overlay_history", "label": "시장 조정·비용 정책 재생",
             "status": "passed" if overlay_ready else ("blocked" if overlay_blocked else "pending"),
             "detail": overlay_detail,
         },
@@ -1130,6 +1158,7 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     loss_budget = int(round(float(profile.get("max_loss_budget_krw", 0))))
     if loss_budget > 0:
         loss_label = f"{loss_label} · 원화 손실예산 {loss_budget:,}원"
+    cost_assumptions = resolve_cost_assumptions(profile)
     return {
         "policy_version": OPERATING_POLICY_VERSION,
         "policy_fingerprint": operating_policy_fingerprint(profile, risk_level),
@@ -1172,7 +1201,11 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
             {
                 "id": "market", "title": "시장 의견은 ±5%p로 제한",
                 "when": "완료된 두 달의 VT 추세가 같은 방향일 때",
-                "action": "주식 비중만 ±5%p 범위에서 조정하고 진행 중인 달에는 반응하지 않아요.",
+                "action": (
+                    "주식 비중만 ±5%p 범위에서 조정하고 진행 중인 달에는 반응하지 않아요. "
+                    f"과거 재생에는 추가 연 {cost_assumptions['additional_annual_cost_pct']:.2f}%와 "
+                    f"거래 {cost_assumptions['rebalance_cost_bps']:.1f}bp를 차감해요."
+                ),
             },
             {
                 "id": "concentration", "title": "한 번의 실패가 계획을 깨지 않게",
@@ -1412,6 +1445,21 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "strategic": None,
             "dynamic_overlay": None,
             "difference": None,
+            "cost_assumptions": {
+                "additional_annual_cost_pct": None,
+                "rebalance_cost_bps": None,
+                "initial_allocation_cost_included": False,
+            },
+            "cost_stressed": {
+                "strategic": None,
+                "dynamic_overlay": None,
+                "difference": None,
+            },
+            "cost_impact": {
+                "strategic_cagr_drag_pct": None,
+                "dynamic_cagr_drag_pct": None,
+                "dynamic_ending_value_reduction_pct": None,
+            },
             "regime_months": {"risk_on": 0, "neutral": 0, "risk_off": 0},
             "policy_guard": {
                 "status": "unavailable",
@@ -1891,6 +1939,8 @@ def _evaluate_total_return_market_overlay(
     max_loss_budget_krw: int,
     tolerance_ceiling_pct: float | None,
     threshold_pct: float,
+    additional_annual_cost_pct: float,
+    rebalance_cost_bps: float,
 ) -> dict[str, Any]:
     """다자산 총수익 경로에서 시장 조정 정책을 월 순서대로 재생한다.
 
@@ -1932,14 +1982,22 @@ def _evaluate_total_return_market_overlay(
     strategic = {asset: float(strategic_weights[asset]) for asset in ASSET_CLASSES}
     baseline_balances = {asset: strategic[asset] / 100 for asset in ASSET_CLASSES}
     overlay_balances = dict(baseline_balances)
+    cost_baseline_balances = dict(baseline_balances)
+    cost_overlay_balances = dict(overlay_balances)
     baseline_curve = [1.0]
     overlay_curve = [1.0]
+    cost_baseline_curve = [1.0]
+    cost_overlay_curve = [1.0]
     baseline_returns: list[float] = []
     overlay_returns: list[float] = []
+    cost_baseline_returns: list[float] = []
+    cost_overlay_returns: list[float] = []
     baseline_turnover = 0.0
     overlay_turnover = 0.0
     baseline_events = 0
     overlay_events = 0
+    monthly_cost_multiplier = (1 - additional_annual_cost_pct / 100) ** (1 / 12)
+    rebalance_cost_rate = rebalance_cost_bps / 10_000
 
     def rebalance_if_due(
         balances: dict[str, float], target: dict[str, float], due: bool,
@@ -1958,7 +2016,7 @@ def _evaluate_total_return_market_overlay(
             True,
         )
 
-    for index, (month_key, asset_returns) in enumerate(parsed_rows):
+    for index, (_, asset_returns) in enumerate(parsed_rows):
         previous_month_is_quarter_end = index > 0 and parsed_rows[index - 1][0][1] in {3, 6, 9, 12}
         overlay_target = {
             asset: strategic[asset] + REGIME_TILTS[regimes[index]][asset]
@@ -1975,20 +2033,45 @@ def _evaluate_total_return_market_overlay(
         overlay_turnover += turnover
         overlay_events += int(rebalanced)
 
+        cost_baseline_before = sum(cost_baseline_balances.values())
+        cost_overlay_before = sum(cost_overlay_balances.values())
+        cost_baseline_balances, cost_baseline_turnover, _ = rebalance_if_due(
+            cost_baseline_balances, strategic, previous_month_is_quarter_end,
+        )
+        cost_overlay_balances, cost_overlay_turnover, _ = rebalance_if_due(
+            cost_overlay_balances, overlay_target, previous_month_is_quarter_end,
+        )
+        for asset in ASSET_CLASSES:
+            cost_baseline_balances[asset] *= (
+                1 - cost_baseline_turnover / 100 * rebalance_cost_rate
+            )
+            cost_overlay_balances[asset] *= (
+                1 - cost_overlay_turnover / 100 * rebalance_cost_rate
+            )
+
         baseline_before = sum(baseline_balances.values())
         overlay_before = sum(overlay_balances.values())
         for asset in ASSET_CLASSES:
             growth = 1 + asset_returns[asset] / 100
             baseline_balances[asset] *= growth
             overlay_balances[asset] *= growth
+            cost_growth = growth * monthly_cost_multiplier
+            cost_baseline_balances[asset] *= cost_growth
+            cost_overlay_balances[asset] *= cost_growth
         baseline_after = sum(baseline_balances.values())
         overlay_after = sum(overlay_balances.values())
-        if baseline_after <= 0 or overlay_after <= 0:
+        cost_baseline_after = sum(cost_baseline_balances.values())
+        cost_overlay_after = sum(cost_overlay_balances.values())
+        if min(baseline_after, overlay_after, cost_baseline_after, cost_overlay_after) <= 0:
             raise ValueError("시장 조정 정책 재생 중 포트폴리오 가치가 0 이하가 됐어요.")
         baseline_returns.append(baseline_after / baseline_before - 1)
         overlay_returns.append(overlay_after / overlay_before - 1)
+        cost_baseline_returns.append(cost_baseline_after / cost_baseline_before - 1)
+        cost_overlay_returns.append(cost_overlay_after / cost_overlay_before - 1)
         baseline_curve.append(baseline_after)
         overlay_curve.append(overlay_after)
+        cost_baseline_curve.append(cost_baseline_after)
+        cost_overlay_curve.append(cost_overlay_after)
 
     baseline = _historical_curve_summary(
         baseline_curve, baseline_returns, baseline_turnover, baseline_events,
@@ -1996,13 +2079,19 @@ def _evaluate_total_return_market_overlay(
     overlay = _historical_curve_summary(
         overlay_curve, overlay_returns, overlay_turnover, overlay_events,
     )
+    cost_baseline = _historical_curve_summary(
+        cost_baseline_curve, cost_baseline_returns, baseline_turnover, baseline_events,
+    )
+    cost_overlay = _historical_curve_summary(
+        cost_overlay_curve, cost_overlay_returns, overlay_turnover, overlay_events,
+    )
     observed_loss_amount = (
-        int(round(investable_assets_krw * overlay["max_drawdown_pct"] / 100))
+        int(round(investable_assets_krw * cost_overlay["max_drawdown_pct"] / 100))
         if investable_assets_krw > 0 else None
     )
     tolerance_exceeded = (
         tolerance_ceiling_pct is not None
-        and overlay["max_drawdown_pct"] > tolerance_ceiling_pct
+        and cost_overlay["max_drawdown_pct"] > tolerance_ceiling_pct
     )
     budget_exceeded = (
         observed_loss_amount is not None
@@ -2019,12 +2108,12 @@ def _evaluate_total_return_market_overlay(
         reasons = []
         if tolerance_exceeded:
             reasons.append(
-                f"동적 시장 조정 최대낙폭 {overlay['max_drawdown_pct']:.1f}%가 설문 범위 "
+                f"비용 차감 동적 경로 최대낙폭 {cost_overlay['max_drawdown_pct']:.1f}%가 설문 범위 "
                 f"{tolerance_ceiling_pct:.0f}%를 초과"
             )
         if budget_exceeded:
             reasons.append(
-                f"동적 시장 조정 평가손실 {observed_loss_amount:,}원이 손실예산 "
+                f"비용 차감 동적 경로 평가손실 {observed_loss_amount:,}원이 손실예산 "
                 f"{max_loss_budget_krw:,}원을 초과"
             )
         guard_status = "over_observed_limits"
@@ -2032,7 +2121,8 @@ def _evaluate_total_return_market_overlay(
     else:
         guard_status = "within_observed_history"
         guard_message = (
-            "과거 순서대로 재생한 시장 조정 경로는 입력한 손실 기준 안이었어요. "
+            "입력한 추가 비용을 차감해 과거 순서대로 재생한 시장 조정 경로는 "
+            "손실 기준 안이었어요. "
             "미래에도 같은 결과가 난다는 뜻은 아니에요."
         )
 
@@ -2056,6 +2146,35 @@ def _evaluate_total_return_market_overlay(
             ),
             "turnover_pct": round(overlay["turnover_pct"] - baseline["turnover_pct"], 4),
         },
+        "cost_assumptions": {
+            "additional_annual_cost_pct": round(additional_annual_cost_pct, 4),
+            "rebalance_cost_bps": round(rebalance_cost_bps, 4),
+            "initial_allocation_cost_included": False,
+        },
+        "cost_stressed": {
+            "strategic": cost_baseline,
+            "dynamic_overlay": cost_overlay,
+            "difference": {
+                "cagr_pct": round(cost_overlay["cagr_pct"] - cost_baseline["cagr_pct"], 4),
+                "max_drawdown_pct": round(
+                    cost_overlay["max_drawdown_pct"] - cost_baseline["max_drawdown_pct"], 4,
+                ),
+                "annualized_volatility_pct": round(
+                    cost_overlay["annualized_volatility_pct"]
+                    - cost_baseline["annualized_volatility_pct"], 4,
+                ),
+                "turnover_pct": round(
+                    cost_overlay["turnover_pct"] - cost_baseline["turnover_pct"], 4,
+                ),
+            },
+        },
+        "cost_impact": {
+            "strategic_cagr_drag_pct": round(baseline["cagr_pct"] - cost_baseline["cagr_pct"], 4),
+            "dynamic_cagr_drag_pct": round(overlay["cagr_pct"] - cost_overlay["cagr_pct"], 4),
+            "dynamic_ending_value_reduction_pct": round(
+                (overlay_curve[-1] - cost_overlay_curve[-1]) / overlay_curve[-1] * 100, 4,
+            ),
+        },
         "regime_months": regime_months,
         "policy_guard": {
             "status": guard_status,
@@ -2065,7 +2184,9 @@ def _evaluate_total_return_market_overlay(
         "methodology_note": (
             "주식 총수익지수를 직전 두 완료 월의 각 10개월 평균과 비교해 다음 달 신호를 만들고, "
             "실제 비중 변경은 직전 월이 분기 말이면서 목표에서 5%p 이상 벗어났을 때만 적용했어요. "
-            "모든 자산군 월수익률을 사용한 정책 재생이며 세금·거래비용은 제외했어요. 총수익지수는 "
+            f"자료에 이미 반영된 비용 외에 연 {additional_annual_cost_pct:.2f}%와 거래금액의 "
+            f"{rebalance_cost_bps:.1f}bp를 추가 차감한 경로도 같이 계산했고, 최초 매수 비용과 세금은 "
+            "포함하지 않았어요. 총수익지수는 "
             "가격지수와 다를 수 있고, 이 비교로 조정 폭을 최적화하지 않으며 미래 성과를 보장하지 않아요."
         ),
     }
@@ -2311,6 +2432,8 @@ def analyze_total_return_history(
     minimum_months: int = 120,
     maximum_data_lag_months: int = MAX_EVIDENCE_LAG_MONTHS,
     threshold_pct: float = 5.0,
+    additional_annual_cost_pct: float = DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
+    rebalance_cost_bps: float = DEFAULT_REBALANCE_COST_BPS,
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """사용자 제공 월별 총수익률로 입력된 목표비중의 과거 위험만 기술한다.
@@ -2337,6 +2460,10 @@ def analyze_total_return_history(
         raise ValueError("minimum_goal_windows 는 1 이상이어야 해요.")
     if threshold_pct < 0:
         raise ValueError("threshold_pct 는 0 이상이어야 해요.")
+    if not math.isfinite(float(additional_annual_cost_pct)) or not 0 <= float(additional_annual_cost_pct) <= 20:
+        raise ValueError("additional_annual_cost_pct 는 0~20 사이여야 해요.")
+    if not math.isfinite(float(rebalance_cost_bps)) or not 0 <= float(rebalance_cost_bps) <= 500:
+        raise ValueError("rebalance_cost_bps 는 0~500 사이여야 해요.")
     if evaluation_basis not in {"provided_target", "strategic", "final_target"}:
         raise ValueError("evaluation_basis 값이 올바르지 않아요.")
     if len(rows) < 12:
@@ -2560,6 +2687,8 @@ def analyze_total_return_history(
         max_loss_budget_krw=loss_budget,
         tolerance_ceiling_pct=tolerance_ceiling,
         threshold_pct=threshold_pct,
+        additional_annual_cost_pct=float(additional_annual_cost_pct),
+        rebalance_cost_bps=float(rebalance_cost_bps),
     )
 
     peak_month = months[drawdown_peak_index - 1] if drawdown_peak_index > 0 else None
@@ -2634,7 +2763,8 @@ def analyze_total_return_history(
             evaluation_intro
             + "적용해 분기 말 5%p 이탈 때만 "
             "리밸런싱한 고정비중 과거 경로예요. 별도 시장 조정 재생 항목은 과거 순서대로 신호를 "
-            "계산한 동적 경로와 전략 기본비중 경로를 비교해요. 세금·거래비용은 제외해요. "
+            "계산한 동적 경로와 전략 기본비중 경로를 비교해요. 고정비중 기술 통계는 비용 전이고, "
+            "동적 정책 재생은 비용 전·사용자 가정 차감 경로를 모두 보여줘요. "
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             f"큰 비중 근거에는 최신 완료월보다 최대 {maximum_data_lag_months}개월 늦은 자료까지만 "
             "사용하며 이 최신성 문턱은 수익 보장 기준이 아닌 갱신 누락 방지 규칙이에요. "

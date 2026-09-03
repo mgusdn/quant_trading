@@ -912,6 +912,8 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10000000,
         "max_loss_budget_krw": 2000000,
+        "additional_annual_cost_pct": 1,
+        "rebalance_cost_bps": 25,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -1096,6 +1098,10 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert overlay["signal_observation_months"] == 109
     assert sum(overlay["regime_months"].values()) == 109
     assert overlay["strategic"] is not None and overlay["dynamic_overlay"] is not None
+    assert overlay["cost_assumptions"]["additional_annual_cost_pct"] == 1
+    assert overlay["cost_assumptions"]["rebalance_cost_bps"] == 25
+    assert overlay["cost_stressed"]["strategic"]["cagr_pct"] < overlay["strategic"]["cagr_pct"]
+    assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
     assert overlay["policy_guard"]["status"] == "within_observed_history"
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",
@@ -1290,7 +1296,15 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_inflation)
     assert rejected.status_code == 422
-    print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·금액 기준·물가 범위 검증 OK")
+    invalid_annual_cost = _portfolio_profile(additional_annual_cost_pct=20.1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_annual_cost)
+    assert rejected.status_code == 422
+    invalid_rebalance_cost = _portfolio_profile(rebalance_cost_bps=500.1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_rebalance_cost)
+    assert rejected.status_code == 422
+    print("✅ /api/portfolio-profile: 저장+판정, 상향 등급·금액·물가·비용 범위 검증 OK")
 
 
 def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
@@ -1407,6 +1421,8 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     profile.pop("target_amount_krw")
     profile.pop("target_amount_basis")
     profile.pop("inflation_assumption_pct")
+    profile.pop("additional_annual_cost_pct")
+    profile.pop("rebalance_cost_bps")
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],

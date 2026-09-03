@@ -338,6 +338,8 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10_000_000,
         "max_loss_budget_krw": 2_000_000,
+        "additional_annual_cost_pct": 1,
+        "rebalance_cost_bps": 25,
         "confirmed_risk_level": None,
         "classification_overrides": {},
     }
@@ -490,7 +492,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
 
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
-    assert policy_fingerprint.startswith("v3-")
+    assert policy_fingerprint.startswith("v4-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -514,6 +516,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(
         {**profile, "inflation_assumption_pct": 2}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "additional_annual_cost_pct": 1.5}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "rebalance_cost_bps": 30}, "moderate",
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
 
@@ -854,7 +862,9 @@ def test_portfolio_total_return_history_describes_observed_risk_and_guards_capit
     assert overlay["signal_observation_months"] == 109
     assert sum(overlay["regime_months"].values()) == 109
     assert overlay["policy_guard"]["status"] == "over_observed_limits"
-    assert overlay["policy_guard"]["observed_loss_amount_krw"] == 2_000_000
+    assert overlay["policy_guard"]["observed_loss_amount_krw"] > 2_000_000
+    assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
+    assert overlay["cost_impact"]["dynamic_cagr_drag_pct"] > 1
     assert "미래 수익이나 최대손실을 보장하지 않" in result["methodology_note"]
 
     low_tolerance = portfolio.analyze_total_return_history(
@@ -887,7 +897,7 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     rows = _portfolio_observed_like_rows(120, start_year=2016, start_month=9)
     strategic = portfolio.BASE_ALLOCATIONS["moderate"]
 
-    def analyze(source_rows):
+    def analyze(source_rows, *, annual_cost=1.0, rebalance_cost=25.0):
         return portfolio.analyze_total_return_history(
             source_rows, strategic,
             source_name="합성 시장조정 재생 경로",
@@ -895,6 +905,8 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
             strategic_weights=strategic,
             investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
             declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
+            additional_annual_cost_pct=annual_cost,
+            rebalance_cost_bps=rebalance_cost,
         )
 
     result = analyze(rows)
@@ -907,7 +919,33 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     assert overlay["strategic"]["max_drawdown_pct"] == result["metrics"]["max_drawdown_pct"]
     assert overlay["dynamic_overlay"]["rebalance_events"] >= 1
     assert overlay["policy_guard"]["status"] == "within_observed_history"
+    assert overlay["cost_assumptions"] == {
+        "additional_annual_cost_pct": 1.0,
+        "rebalance_cost_bps": 25.0,
+        "initial_allocation_cost_included": False,
+    }
+    assert overlay["cost_stressed"]["strategic"]["cagr_pct"] < overlay["strategic"]["cagr_pct"]
+    assert overlay["cost_stressed"]["dynamic_overlay"]["cagr_pct"] < overlay["dynamic_overlay"]["cagr_pct"]
+    assert overlay["cost_impact"]["dynamic_ending_value_reduction_pct"] > 0
     assert "총수익지수는 가격지수와 다를 수 있" in overlay["methodology_note"]
+
+    no_cost = analyze(rows, annual_cost=0, rebalance_cost=0)["market_overlay_history"]
+    assert no_cost["cost_stressed"]["strategic"] == no_cost["strategic"]
+    assert no_cost["cost_stressed"]["dynamic_overlay"] == no_cost["dynamic_overlay"]
+    assert no_cost["cost_impact"]["dynamic_cagr_drag_pct"] == 0
+
+    flat = portfolio.analyze_total_return_history(
+        _portfolio_total_return_rows(value=0.0), strategic,
+        source_name="비용만 발생하는 경로",
+        includes_distributions=True, return_currency="KRW", strategic_weights=strategic,
+        investable_assets_krw=10_000_000, max_loss_budget_krw=500_000,
+        declared_loss_tolerance="over_25", additional_annual_cost_pct=1,
+        rebalance_cost_bps=0, as_of=date(2026, 9, 4),
+    )["market_overlay_history"]
+    assert flat["dynamic_overlay"]["max_drawdown_pct"] == 0
+    assert flat["cost_stressed"]["dynamic_overlay"]["max_drawdown_pct"] > 9
+    assert flat["policy_guard"]["status"] == "over_observed_limits"
+    assert "비용 차감 동적 경로" in flat["policy_guard"]["message"]
 
     changed_last_month = json.loads(json.dumps(rows))
     changed_last_month[-1]["equity"] = -40.0
@@ -915,6 +953,21 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     # 마지막 달 수익률은 그 달의 목표 신호가 아니라 다음 달 신호에만 쓸 수 있다.
     assert changed["regime_months"] == overlay["regime_months"]
     assert changed["signal_observation_months"] == overlay["signal_observation_months"]
+
+    for invalid_kwargs, field in (
+        ({"additional_annual_cost_pct": -0.1}, "additional_annual_cost_pct"),
+        ({"additional_annual_cost_pct": 20.1}, "additional_annual_cost_pct"),
+        ({"rebalance_cost_bps": -1}, "rebalance_cost_bps"),
+        ({"rebalance_cost_bps": 501}, "rebalance_cost_bps"),
+    ):
+        try:
+            portfolio.analyze_total_return_history(
+                rows, strategic, source_name="비용 범위 검증",
+                includes_distributions=True, return_currency="KRW", **invalid_kwargs,
+            )
+            raise AssertionError("비용 가정 범위를 벗어난 값은 거부해야 해요")
+        except ValueError as error:
+            assert field in str(error)
     print("✅ portfolio.market_overlay_history: 직전 2개월 신호·미래참조 차단·다자산 재생 OK")
 
 

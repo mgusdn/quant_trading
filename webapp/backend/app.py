@@ -712,6 +712,8 @@ class PortfolioProfileRequest(BaseModel):
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     investable_assets_krw: float = Field(default=0, ge=0)
     max_loss_budget_krw: float = Field(default=0, ge=0)
+    additional_annual_cost_pct: float = Field(default=1, ge=0, le=20)
+    rebalance_cost_bps: float = Field(default=25, ge=0, le=500)
     confirmed_risk_level: RiskLevel | None = None
     classification_overrides: dict[str, AssetClass] = Field(default_factory=dict)
 
@@ -814,6 +816,12 @@ def _portfolio_evidence_analysis(
             goal_target_krw=goal_target["effective_target_amount_krw"],
             goal_monthly_contribution_krw=saved_profile.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved_profile.get("horizon_years") or 0) * 12,
+            additional_annual_cost_pct=saved_profile.get(
+                "additional_annual_cost_pct", portfolio.DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
+            ),
+            rebalance_cost_bps=saved_profile.get(
+                "rebalance_cost_bps", portfolio.DEFAULT_REBALANCE_COST_BPS,
+            ),
         )
         result["allocation_comparison"] = portfolio.compare_base_allocation_history(
             raw.get("rows", []),
@@ -924,6 +932,12 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             goal_target_krw=goal_target["effective_target_amount_krw"],
             goal_monthly_contribution_krw=saved.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved.get("horizon_years") or 0) * 12,
+            additional_annual_cost_pct=saved.get(
+                "additional_annual_cost_pct", portfolio.DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
+            ),
+            rebalance_cost_bps=saved.get(
+                "rebalance_cost_bps", portfolio.DEFAULT_REBALANCE_COST_BPS,
+            ),
         )
         if (
             payload["evidence_kind"] == "observed"
