@@ -11,12 +11,13 @@ import math
 import os
 import random
 import tempfile
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from toss import TossClient, market, account, backtest, cache, order, screen
+from toss import TossClient, market, account, backtest, cache, notify_telegram, order, rebalance, screen, tax
 from toss.client import LIVE_TRADING_CONFIRMATION, LIVE_TRADING_ENV, TossApiError
 from toss.config import Credentials
 from toss.ws import TossStream
@@ -147,6 +148,174 @@ def test_accounts_and_holdings():
         ov = account.get_holdings(c)
     assert ov["items"][0]["symbol"] == "005930"
     print("✅ 계좌 목록(헤더 없음) + 보유종목(헤더 있음) 조회 OK")
+
+
+def test_get_exchange_rate_single_dict_result_tries_field_candidates():
+    """result 가 단일 객체로 오고, 우리 첫 번째 후보(rate)가 아니라 두 번째 후보
+    (exchangeRate)로 필드명이 오는 경우도 파싱돼야 한다."""
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/exchange-rate"):
+            assert kw["params"] == {"currencyPair": "USD/KRW"}
+            return FakeResp(200, {"result": {"pair": "USD/KRW", "exchangeRate": "1350.5"}})
+        raise AssertionError(f"예상치 못한 URL: {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request):
+        rate = market.get_exchange_rate(c)
+    assert rate == 1350.5
+    print("✅ get_exchange_rate: 단일 객체 + exchangeRate 필드 후보 파싱 OK")
+
+
+def test_get_exchange_rate_list_result_matches_by_symbol_key():
+    """result 가 리스트로 오고, 통화쌍 필드명이 첫 후보(currencyPair)가 아니라
+    symbol 로 오는 경우 올바른 항목을 골라야 한다."""
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/exchange-rate"):
+            return FakeResp(200, {"result": [
+                {"symbol": "JPY/KRW", "price": 9.1},
+                {"symbol": "USD/KRW", "price": 1400.0},
+            ]})
+        raise AssertionError(f"예상치 못한 URL: {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request):
+        rate = market.get_exchange_rate(c, "USD/KRW")
+    assert rate == 1400.0
+    print("✅ get_exchange_rate: 리스트 result + symbol 키로 통화쌍 매칭 후 price 파싱 OK")
+
+
+def test_get_exchange_rate_raises_runtime_error_when_no_field_matches():
+    """후보 필드명을 전부 시도해도 못 찾으면 0/1 같은 값을 조용히 반환하지 않고
+    RuntimeError 로 명확히 실패해야 한다."""
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/exchange-rate"):
+            return FakeResp(200, {"result": {"unexpectedField": 123}})
+        raise AssertionError(f"예상치 못한 URL: {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request):
+        try:
+            market.get_exchange_rate(c)
+            raise AssertionError("RuntimeError 가 발생해야 해요")
+        except RuntimeError as e:
+            assert "USD/KRW" in str(e)
+    print("✅ get_exchange_rate: 알 수 없는 응답 형식이면 RuntimeError OK")
+
+
+def test_tax_overseas_stock_deduction_status_within_over_and_loss_cases():
+    within = tax.overseas_stock_deduction_status([1_000_000])
+    assert within["total_realized_krw"] == 1_000_000
+    assert within["deduction_limit_krw"] == tax.OVERSEAS_STOCK_ANNUAL_DEDUCTION_KRW
+    assert within["remaining_deduction_krw"] == 1_500_000
+    assert within["taxable_gain_krw"] == 0
+
+    over = tax.overseas_stock_deduction_status([2_000_000, 1_500_000])
+    assert over["total_realized_krw"] == 3_500_000
+    assert over["remaining_deduction_krw"] == 0
+    assert over["taxable_gain_krw"] == 1_000_000
+
+    loss = tax.overseas_stock_deduction_status([-500_000, 200_000])
+    assert loss["total_realized_krw"] == -300_000
+    assert loss["remaining_deduction_krw"] == tax.OVERSEAS_STOCK_ANNUAL_DEDUCTION_KRW
+    assert loss["taxable_gain_krw"] == 0
+    print("✅ tax.overseas_stock_deduction_status: 한도 이내/초과/순손실 케이스 OK")
+
+
+def test_tax_suggest_sell_for_tax_within_limit_says_no_extra_tax():
+    result = tax.suggest_sell_for_tax([], 1_000_000)
+    assert result["would_be_taxable"] is False
+    assert result["additional_taxable_krw"] == 0
+    assert "세금이 없을 것" in result["recommendation"]
+    print("✅ tax.suggest_sell_for_tax: 공제 한도 이내 → 세금 없음 안내 OK")
+
+
+def test_tax_suggest_sell_for_tax_over_limit_warns_additional_tax():
+    result = tax.suggest_sell_for_tax([2_000_000], 1_000_000)
+    assert result["would_be_taxable"] is True
+    assert result["additional_taxable_krw"] == 500_000
+    assert "과세 대상 이익" in result["recommendation"]
+    print("✅ tax.suggest_sell_for_tax: 공제 한도 초과 → 추가 과세 경고 OK")
+
+
+def test_tax_suggest_sell_for_tax_loss_position_suggests_offset():
+    result = tax.suggest_sell_for_tax([2_000_000], -300_000)
+    assert result["would_be_taxable"] is False
+    assert "손실" in result["recommendation"]
+    print("✅ tax.suggest_sell_for_tax: 미실현 손실 포지션 → 상쇄 안내 OK")
+
+
+def test_tax_isa_loss_offset_summary_mixes_gains_and_losses():
+    summary = tax.isa_loss_offset_summary([1_000_000, -400_000, 250_000, -100_000])
+    assert summary["total_gains_krw"] == 1_250_000
+    assert summary["total_losses_krw"] == -500_000
+    assert summary["net_gain_krw"] == 750_000
+    print("✅ tax.isa_loss_offset_summary: 이익/손실 섞인 리스트 순손익 계산 OK")
+
+
+def test_rebalance_compute_plan_flags_over_and_underweight_symbols():
+    # 총 100만원: 005930 90만원(90%) vs 목표 40% → 과다보유(SELL), 069500 10만원(10%) vs 목표 60% → 과소보유(BUY)
+    plan = rebalance.compute_rebalance_plan(
+        {"005930": 900_000, "069500": 100_000},
+        {"005930": 0.4, "069500": 0.6},
+        threshold_pct=5.0,
+    )
+    assert plan["total_value"] == 1_000_000
+    assert plan["current_weights"]["005930"] == 90.0
+    assert plan["current_weights"]["069500"] == 10.0
+    assert plan["target_weights"]["005930"] == 40.0
+    assert plan["target_weights"]["069500"] == 60.0
+
+    by_symbol = {s["symbol"]: s for s in plan["suggestions"]}
+    assert by_symbol["005930"]["action"] == "SELL"
+    assert by_symbol["005930"]["diff_pct"] == 50.0
+    assert by_symbol["005930"]["amount"] == 500_000
+    assert by_symbol["069500"]["action"] == "BUY"
+    assert by_symbol["069500"]["diff_pct"] == -50.0
+    assert by_symbol["069500"]["amount"] == 500_000
+    print("✅ rebalance.compute_rebalance_plan: 과다/과소 보유 종목 각각 SELL/BUY 방향 OK")
+
+
+def test_rebalance_compute_plan_rejects_target_weights_not_summing_to_one():
+    try:
+        rebalance.compute_rebalance_plan({"005930": 100.0}, {"005930": 0.4, "069500": 0.5})
+        raise AssertionError("ValueError 가 발생해야 해요")
+    except ValueError as e:
+        assert "1.0" in str(e)
+    print("✅ rebalance.compute_rebalance_plan: target_weights 합이 1.0이 아니면 ValueError OK")
+
+
+def test_rebalance_compute_plan_excludes_diffs_within_threshold():
+    # 002:48%, 목표 50% → 차이 2%p, threshold 5%p 이내라 제안에서 제외돼야 함
+    plan = rebalance.compute_rebalance_plan(
+        {"005930": 480_000, "069500": 520_000},
+        {"005930": 0.5, "069500": 0.5},
+        threshold_pct=5.0,
+    )
+    assert plan["suggestions"] == []
+    print("✅ rebalance.compute_rebalance_plan: threshold_pct 이내 차이는 제안 제외 OK")
+
+
+def test_rebalance_compute_plan_treats_new_symbol_as_zero_current_weight():
+    # 069500 은 아직 안 산 종목 — holdings 에 없음 → 현재 비중 0%로 취급, 목표 30%라 BUY 제안
+    plan = rebalance.compute_rebalance_plan(
+        {"005930": 1_000_000},
+        {"005930": 0.7, "069500": 0.3},
+        threshold_pct=5.0,
+    )
+    assert plan["current_weights"]["069500"] == 0.0
+    by_symbol = {s["symbol"]: s for s in plan["suggestions"]}
+    assert by_symbol["069500"]["action"] == "BUY"
+    assert by_symbol["069500"]["current_pct"] == 0.0
+    print("✅ rebalance.compute_rebalance_plan: holdings에 없는 신규 종목 현재비중 0% 취급 OK")
 
 
 def test_sma():
@@ -333,6 +502,250 @@ def test_ma_crossover_trailing_stop_validation():
     except ValueError:
         pass
     print("✅ trailing_stop_pct<=0 검증 OK")
+
+
+def _closes_to_candles(closes: list[float]) -> list[dict]:
+    """종가만 있는 캔들 목록 생성 (openPrice 없으면 run_ma_crossover 가 closePrice 로 대체함 —
+    시가=종가로 취급해 진입가/청산가를 손으로 검산하기 쉽게 만든 헬퍼)."""
+    start = date(2026, 1, 1)
+    return [
+        {"timestamp": f"{(start + timedelta(days=i)).isoformat()}T00:00:00+09:00",
+         "closePrice": p}
+        for i, p in enumerate(closes)
+    ]
+
+
+def test_ma_crossover_trailing_take_profit_requires_activation_then_triggers():
+    closes = [10, 10, 10, 10, 12, 16, 20, 24, 26, 25, 22, 18, 14, 10]
+    candles = _closes_to_candles(closes)
+
+    base = backtest.run_ma_crossover("TEST", candles, short_window=2, long_window=3)
+    protected = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3,
+        trailing_take_profit_pct=3, trailing_take_profit_activate_pct=25,
+    )
+    # 활성화 임계값(+25%)에 절대 못 미치는 경우엔 발동하지 않고 base 와 완전히 같아야 함
+    unactivated = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3,
+        trailing_take_profit_pct=3, trailing_take_profit_activate_pct=90,
+    )
+    assert unactivated.closed_trades[0].exit_reason == base.closed_trades[0].exit_reason == "cross"
+    assert unactivated.closed_trades[0].exit_price == base.closed_trades[0].exit_price
+
+    first = protected.closed_trades[0]
+    assert first.exit_reason == "trailing_take_profit", \
+        f"활성화 후 고점 대비 하락에 트레일링 테이크프로핏으로 청산돼야 하는데 {first.exit_reason}"
+    assert first.exit_time < base.closed_trades[0].exit_time, \
+        "활성화된 트레일링 테이크프로핏은 데드크로스보다 먼저 청산돼야 해요"
+    print(f"✅ trailing_take_profit_pct 활성화 전 미발동 + 활성화 후 고점대비 하락 발동 OK "
+          f"(청산가 {first.exit_price} vs 무보호 {base.closed_trades[0].exit_price})")
+
+
+def test_ma_crossover_trailing_take_profit_validation():
+    candles = _closes_to_candles([10, 10, 10, 10, 12, 16, 20, 24, 26, 25, 22, 18, 14, 10])
+    try:
+        backtest.run_ma_crossover("TEST", candles, trailing_take_profit_pct=3)
+        raise AssertionError("activate 없이 trailing_take_profit_pct 만 주면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, trailing_take_profit_activate_pct=5)
+        raise AssertionError("trailing_take_profit_pct 없이 activate 만 주면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, trailing_take_profit_pct=0,
+                                   trailing_take_profit_activate_pct=5)
+        raise AssertionError("trailing_take_profit_pct=0 은 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ 트레일링 테이크프로핏 파라미터 짝 검증 OK")
+
+
+def test_ma_crossover_scale_out_blends_exit_price():
+    closes = [10, 10, 10, 10, 12, 16, 20, 24, 26, 25, 22, 18, 14, 10]
+    candles = _closes_to_candles(closes)
+    fraction = 0.4
+    result = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3,
+        scale_out_pct=25, scale_out_fraction=fraction,
+    )
+    trade = result.closed_trades[0]
+    assert "scale-out" in trade.exit_reason and "cross" in trade.exit_reason
+    # 부분청산가(24, +25% 도달 시 시가 체결)·최종청산가(18, 데드크로스 체결)의 수량가중평균
+    partial_price, final_price = 24.0, 18.0
+    expected_exit_price = fraction * partial_price + (1 - fraction) * final_price
+    assert abs(trade.exit_price - expected_exit_price) < 1e-9, \
+        f"수량가중평균 청산가와 안 맞아요: {trade.exit_price} vs {expected_exit_price}"
+    print(f"✅ scale_out 부분청산 후 Trade.exit_price 가 수량가중평균({expected_exit_price}) OK")
+
+
+def test_ma_crossover_scale_out_validation():
+    candles = _closes_to_candles([10, 10, 10, 10, 12, 16, 20, 24, 26, 25, 22, 18, 14, 10])
+    try:
+        backtest.run_ma_crossover("TEST", candles, scale_out_pct=5)
+        raise AssertionError("scale_out_fraction 없이 scale_out_pct 만 주면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, scale_out_fraction=0.5)
+        raise AssertionError("scale_out_pct 없이 scale_out_fraction 만 주면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, scale_out_pct=5, scale_out_fraction=1.5)
+        raise AssertionError("scale_out_fraction>1 은 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, scale_out_pct=5, scale_out_fraction=1.0)
+        raise AssertionError(
+            "scale_out_fraction=1.0(전량청산)은 에러여야 해요 — 포지션이 열린 채로 남아 "
+            "DCA가 guard를 우회해 재진입할 수 있음"
+        )
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, scale_out_pct=5, scale_out_fraction=0)
+        raise AssertionError("scale_out_fraction=0 은 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ scale_out_pct/scale_out_fraction 검증 OK")
+
+
+def test_ma_crossover_dca_cannot_bypass_guard_after_full_scale_out():
+    """scale_out_fraction 은 1.0 미만으로 제한되므로, 전량청산 후 DCA가 포지션을 몰래
+    되살려 거래정지 가드(guard)를 우회하는 상황 자체가 애초에 만들어질 수 없어야 한다."""
+    closes = [10, 10, 10, 10, 12, 16, 20, 24, 26, 25, 22, 18, 14, 10, 11, 13, 16, 20]
+    candles = _closes_to_candles(closes)
+    try:
+        backtest.run_ma_crossover(
+            "TEST", candles, short_window=2, long_window=3, position_pct=0.5,
+            scale_out_pct=25, scale_out_fraction=1.0,
+            dca_trigger_pct=10, dca_add_fraction=0.5, dca_max_adds=2,
+            guard_max_consecutive_losses=1,
+        )
+        raise AssertionError("scale_out_fraction=1.0 은 dca/guard 조합에서도 에러여야 해요")
+    except ValueError:
+        pass
+    print("✅ scale_out_fraction=1.0 차단으로 DCA의 guard 우회 재진입 시나리오 봉쇄 OK")
+
+
+def _declining_oscillation_candles(n: int = 60) -> list[dict]:
+    """연속 손실 + 누적 낙폭을 만들어내는 하락추세+진동 합성 데이터 — 거래정지 가드 테스트용.
+    수수료 없이도 매 왕복이 실손실이 나도록 하락 기울기가 진동폭보다 크게 설계했다."""
+    closes = [100.0] * 3
+    for i in range(n):
+        closes.append(100 - 0.7 * i + 3 * math.sin(i * 2 * math.pi / 6))
+    return _closes_to_candles(closes)
+
+
+def test_ma_crossover_guard_max_consecutive_losses_blocks_new_entries_only():
+    candles = _declining_oscillation_candles()
+    base = backtest.run_ma_crossover("TEST", candles, short_window=2, long_window=3)
+    assert len(base.closed_trades) >= 4, "가드 없이는 여러 번 매매가 반복돼야 해요"
+    assert all(t.return_pct is not None and t.return_pct < 0 for t in base.closed_trades[:3]), \
+        "테스트 전제: 처음 3거래가 전부 손실이어야 해요"
+
+    guarded = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3, guard_max_consecutive_losses=3,
+    )
+    assert len(guarded.closed_trades) == 3, \
+        f"3연속 손절 이후엔 신규 진입이 막혀 거래가 3건에서 멈춰야 하는데 {len(guarded.closed_trades)}건"
+    assert all(t.exit_price is not None for t in guarded.closed_trades), \
+        "가드가 걸리기 전 이미 보유했던 포지션들은 정상적으로 전부 청산돼야 해요(청산은 항상 허용)"
+    assert guarded.guard_triggered_count > 0, "가드 발동 횟수가 기록돼야 해요"
+    print(f"✅ guard_max_consecutive_losses 3연속 손절 후 신규 진입 차단(청산은 정상) OK "
+          f"(가드 없음 {len(base.closed_trades)}건 vs 가드 {len(guarded.closed_trades)}건, "
+          f"차단 {guarded.guard_triggered_count}회)")
+
+
+def test_ma_crossover_guard_max_drawdown_blocks_new_entries():
+    candles = _declining_oscillation_candles()
+    base = backtest.run_ma_crossover("TEST", candles, short_window=2, long_window=3)
+    guarded = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3, guard_max_drawdown_pct=15,
+    )
+    assert len(guarded.closed_trades) < len(base.closed_trades), \
+        "낙폭 가드가 걸리면 가드 없을 때보다 거래 수가 줄어야 해요"
+    assert all(t.exit_price is not None for t in guarded.closed_trades), \
+        "가드가 걸리기 전 이미 보유했던 포지션들은 정상적으로 전부 청산돼야 해요(청산은 항상 허용)"
+    assert guarded.guard_triggered_count > 0
+    print(f"✅ guard_max_drawdown_pct 낙폭 초과 후 신규 진입 차단(청산은 정상) OK "
+          f"(가드 없음 {len(base.closed_trades)}건 vs 가드 {len(guarded.closed_trades)}건, "
+          f"차단 {guarded.guard_triggered_count}회)")
+
+
+def test_latest_signal_and_latest_signal_for_force_hold_when_guard_active():
+    candles = _declining_oscillation_candles()
+    # 4번째 진입(골든크로스 확정) 바로 직전까지만 잘라서 "지금 시점 신호"가 BUY 가 되게 만든다.
+    base = backtest.run_ma_crossover("TEST", candles, short_window=2, long_window=3)
+    fourth_entry_time = base.closed_trades[3].entry_time
+    cutoff = next(i for i, c in enumerate(candles) if c["timestamp"] == fourth_entry_time)
+    truncated = candles[:cutoff]
+
+    raw = backtest.latest_signal(truncated, 2, 3)
+    assert raw == "BUY", "테스트 전제: 가드 없이는 지금 시점 신호가 BUY 여야 해요"
+
+    guarded_sig = backtest.latest_signal(truncated, 2, 3, guard_max_consecutive_losses=3)
+    assert guarded_sig == "HOLD", "3연속 손절 뒤라 가드가 BUY 를 HOLD 로 강제해야 해요"
+
+    unguarded_sig = backtest.latest_signal(truncated, 2, 3, guard_max_consecutive_losses=10)
+    assert unguarded_sig == "BUY", "가드 기준을 못 넘으면 원래 신호(BUY)가 그대로 나와야 해요"
+
+    info = backtest.latest_signal_for(
+        "ma", truncated, short_window=2, long_window=3, guard_max_consecutive_losses=3,
+    )
+    assert info["action"] == "HOLD"
+    assert "가드" in info["detail"] and "신규 진입 보류" in info["detail"], \
+        f"detail 에 가드 안내 문구가 있어야 해요: {info['detail']}"
+    print(f"✅ latest_signal/latest_signal_for 가드 발동 시 BUY→HOLD 강제 + 안내 문구 OK "
+          f"(detail={info['detail']})")
+
+
+def test_ma_crossover_dca_blends_entry_price_and_respects_max_adds():
+    closes = [10, 10, 10, 10, 12, 16, 14, 12, 10, 9, 8, 14, 18, 22, 18, 14, 10]
+    candles = _closes_to_candles(closes)
+    result = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3, position_pct=0.5,
+        dca_trigger_pct=10, dca_add_fraction=0.5, dca_max_adds=2,
+    )
+    without_dca = backtest.run_ma_crossover(
+        "TEST", candles, short_window=2, long_window=3, position_pct=0.5,
+    )
+    first = result.closed_trades[0]
+    # 손으로 검산: 진입 16(투입 0.5) → 1차 추가매수 12(투입 0.25, 평단 14.4) →
+    # 2차 추가매수 10(투입 0.125, 평단 13.548387...) — dca_max_adds=2 라 더 안 늘어남.
+    assert "DCA 2회 추가매수" in first.exit_reason, first.exit_reason
+    assert abs(first.entry_price - 13.548387096774196) < 1e-9
+    assert first.entry_price < without_dca.closed_trades[0].entry_price, \
+        "추가매수로 평단가가 원래 진입가(16)보다 낮아져야 해요"
+    print(f"✅ run_ma_crossover DCA 추가매수 평단가 수량가중평균 계산 + dca_max_adds 제한 OK "
+          f"(평단가 {first.entry_price:.4f}, DCA 없으면 {without_dca.closed_trades[0].entry_price})")
+
+
+def test_ma_crossover_dca_validation():
+    candles = _closes_to_candles([10, 10, 10, 10, 12, 16, 14, 12, 10, 9, 8, 14, 18, 22, 18, 14, 10])
+    try:
+        backtest.run_ma_crossover("TEST", candles, position_pct=0.5, dca_trigger_pct=5)
+        raise AssertionError("dca_add_fraction/dca_max_adds 없이 dca_trigger_pct 만 주면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        backtest.run_ma_crossover("TEST", candles, position_pct=0.5,
+                                   dca_trigger_pct=5, dca_add_fraction=1.5, dca_max_adds=1)
+        raise AssertionError("dca_add_fraction 이 1을 넘으면 에러여야 해요")
+    except ValueError:
+        pass
+    try:
+        # position_pct=1.0(기본값, 전액매수)이면 추가매수용 현금이 안 남아 조용히 무시될
+        # 위험이 있어 명시적으로 막아야 한다 — 자기점검 과정에서 발견한 버그의 회귀 테스트.
+        backtest.run_ma_crossover("TEST", candles,
+                                   dca_trigger_pct=5, dca_add_fraction=0.5, dca_max_adds=1)
+        raise AssertionError("position_pct=1.0(기본값)에서 DCA 를 쓰면 에러여야 해요(추가매수 현금 없음)")
+    except ValueError:
+        pass
+    print("✅ DCA 파라미터 짝 검증 + position_pct=1.0 조합 차단 OK")
 
 
 def test_periods_per_year_by_interval_affects_annualization():
@@ -1106,6 +1519,10 @@ def _backtest_args(**overrides) -> SimpleNamespace:
         symbol="TEST", strategy="ma", count=300, interval="1d", fee_bps=0.0, slippage_bps=0.0,
         position_pct=1.0, no_benchmark=False, json=False, csv=None,
         short=5, long=20, stop_loss=None, take_profit=None, trailing_stop=None,
+        trailing_take_profit=None, trailing_take_profit_activate=None,
+        scale_out_pct=None, scale_out_fraction=None,
+        guard_max_losses=None, guard_max_drawdown=None,
+        dca_trigger=None, dca_fraction=None, dca_max_adds=None,
         ibs_buy=0.2, ibs_sell=0.8,
         ma_filter=200, rsi_period=2, rsi_buy=10.0, rsi_sell=70.0,
         combo_ibs_buy=0.2, max_hold_days=5, combo_stop_loss=-4.0,
@@ -1383,6 +1800,57 @@ def test_cmd_screen_json_output_is_valid_json():
     print("✅ cmd_screen --json 표 대신 순수 JSON 출력 OK")
 
 
+def test_notify_telegram_is_configured():
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok123", "TOSS_TELEGRAM_CHAT_ID": "999"}):
+        assert notify_telegram.is_configured() is True
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "", "TOSS_TELEGRAM_CHAT_ID": ""}):
+        assert notify_telegram.is_configured() is False
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok123", "TOSS_TELEGRAM_CHAT_ID": ""}):
+        assert notify_telegram.is_configured() is False  # 하나만 있어도 미설정 취급
+    print("✅ notify_telegram.is_configured: 둘 다 있어야 True OK")
+
+
+def test_notify_telegram_send_message_skips_network_when_not_configured():
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "", "TOSS_TELEGRAM_CHAT_ID": ""}), \
+         mock.patch("toss.notify_telegram.urllib.request.urlopen") as fake_urlopen:
+        assert notify_telegram.send_message("hello") is False
+    fake_urlopen.assert_not_called()
+    print("✅ notify_telegram.send_message: 미설정 시 네트워크 호출 없이 False OK")
+
+
+class _FakeUrlopenResp:
+    def __init__(self, status: int = 200):
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_notify_telegram_send_message_success():
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok123", "TOSS_TELEGRAM_CHAT_ID": "999"}), \
+         mock.patch("toss.notify_telegram.urllib.request.urlopen",
+                     return_value=_FakeUrlopenResp(200)) as fake_urlopen:
+        assert notify_telegram.send_message("✅ 테스트 메시지") is True
+    fake_urlopen.assert_called_once()
+    print("✅ notify_telegram.send_message: 전송 성공 시 True OK")
+
+
+def test_notify_telegram_send_message_swallows_exceptions():
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok123", "TOSS_TELEGRAM_CHAT_ID": "999"}), \
+         mock.patch("toss.notify_telegram.urllib.request.urlopen",
+                     side_effect=urllib.error.URLError("network down")):
+        assert notify_telegram.send_message("hello") is False  # 예외가 전파되지 않아야 함
+
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok123", "TOSS_TELEGRAM_CHAT_ID": "999"}), \
+         mock.patch("toss.notify_telegram.urllib.request.urlopen",
+                     side_effect=RuntimeError("boom")):
+        assert notify_telegram.send_message("hello") is False  # 예상치 못한 예외도 전파 안 됨
+    print("✅ notify_telegram.send_message: 전송 실패/예외 시 예외 전파 없이 False OK")
+
+
 def test_cmd_signal_output():
     c = make_client()
     bars = _cyclic_bars(n=120)
@@ -1391,6 +1859,30 @@ def test_cmd_signal_output():
     assert "MA(5,20)" in out
     assert any(k in out for k in ("BUY", "SELL", "HOLD"))
     print("✅ cmd_signal 출력 OK")
+
+
+def test_cmd_signal_telegram_flag_sends_only_on_buy_or_sell():
+    c = make_client()
+    bars = _cyclic_bars(n=120)
+
+    with mock.patch("main.market.get_all_candles", return_value=bars), \
+         mock.patch("main.backtest.latest_signal", return_value="BUY"), \
+         mock.patch("main.notify_telegram.send_message") as send:
+        _capture_stdout(cmd_signal, c, SimpleNamespace(symbol="TEST", short=5, long=20, telegram=True))
+    send.assert_called_once()
+
+    with mock.patch("main.market.get_all_candles", return_value=bars), \
+         mock.patch("main.backtest.latest_signal", return_value="HOLD"), \
+         mock.patch("main.notify_telegram.send_message") as send:
+        _capture_stdout(cmd_signal, c, SimpleNamespace(symbol="TEST", short=5, long=20, telegram=True))
+    send.assert_not_called()  # HOLD면 --telegram 이어도 전송 안 함
+
+    with mock.patch("main.market.get_all_candles", return_value=bars), \
+         mock.patch("main.backtest.latest_signal", return_value="SELL"), \
+         mock.patch("main.notify_telegram.send_message") as send:
+        _capture_stdout(cmd_signal, c, SimpleNamespace(symbol="TEST", short=5, long=20))  # --telegram 없음
+    send.assert_not_called()  # 플래그 없으면 BUY/SELL이어도 전송 안 함
+    print("✅ cmd_signal --telegram: BUY/SELL만 전송, HOLD·플래그 미지정 시 미전송 OK")
 
 
 def test_cmd_trade_dry_run_does_not_order():
@@ -1408,11 +1900,72 @@ def test_cmd_trade_dry_run_does_not_order():
     with mock.patch.object(c.session, "request", side_effect=fake_request), \
          mock.patch.object(c.session, "post",
                            side_effect=lambda url, **kw: fake_request("POST", url, **kw)), \
-         mock.patch("main.order.create_market_order") as create_order:
+         mock.patch("main.order.create_market_order") as create_order, \
+         mock.patch("main.notify_telegram.send_message") as send:
         out = _capture_stdout(cmd_trade, c, SimpleNamespace(symbol="005930", side="buy", live=False))
     create_order.assert_not_called()
+    send.assert_not_called()  # dry-run은 실주문이 안 나가므로 알림도 보내면 안 됨
     assert "미리보기" in out and "dry-run" in out
-    print("✅ cmd_trade dry-run 시 실제 주문 미호출 확인 OK")
+    print("✅ cmd_trade dry-run 시 실제 주문·텔레그램 알림 모두 미호출 확인 OK")
+
+
+def test_cmd_trade_live_success_sends_telegram_notification():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/buying-power"):
+            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+        if url.endswith("/api/v1/prices"):
+            return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)), \
+         mock.patch("main.order.create_market_order",
+                     return_value={"orderId": "ord-1"}) as create_order, \
+         mock.patch("builtins.input", return_value="y"), \
+         mock.patch("main.notify_telegram.send_message") as send:
+        out = _capture_stdout(
+            cmd_trade, c,
+            SimpleNamespace(symbol="005930", side="buy", live=True, telegram_confirm=False),
+        )
+    create_order.assert_called_once()
+    send.assert_called_once()
+    assert "orderId=ord-1" in send.call_args.args[0]
+    assert "주문 접수 완료" in out
+    print("✅ cmd_trade --live 성공 시 텔레그램 알림 전송 OK")
+
+
+def test_cmd_trade_telegram_confirm_sends_pre_confirmation_notice():
+    c = make_client()
+
+    def fake_request(method, url, **kw):
+        if url.endswith("/oauth2/token"):
+            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
+        if url.endswith("/api/v1/buying-power"):
+            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+        if url.endswith("/api/v1/prices"):
+            return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
+        raise AssertionError(f"예상치 못한 요청: {method} {url}")
+
+    with mock.patch.object(c.session, "request", side_effect=fake_request), \
+         mock.patch.object(c.session, "post",
+                           side_effect=lambda url, **kw: fake_request("POST", url, **kw)), \
+         mock.patch("main.order.create_market_order",
+                     return_value={"orderId": "ord-2"}), \
+         mock.patch("builtins.input", return_value="n"), \
+         mock.patch("main.notify_telegram.send_message") as send:
+        _capture_stdout(
+            cmd_trade, c,
+            SimpleNamespace(symbol="005930", side="buy", live=True, telegram_confirm=True),
+        )
+    # n으로 취소했으니 주문 완료 알림은 없고, 확인 요청 알림만 1번 나가야 함
+    send.assert_called_once()
+    assert "확인 요청" in send.call_args.args[0]
+    print("✅ cmd_trade --telegram-confirm: 확인 대기 중 안내 메시지만 전송 OK")
 
 
 def test_preview_market_order():
@@ -1803,6 +2356,18 @@ if __name__ == "__main__":
     test_429_retry_and_candles()
     test_401_reauth()
     test_accounts_and_holdings()
+    test_get_exchange_rate_single_dict_result_tries_field_candidates()
+    test_get_exchange_rate_list_result_matches_by_symbol_key()
+    test_get_exchange_rate_raises_runtime_error_when_no_field_matches()
+    test_tax_overseas_stock_deduction_status_within_over_and_loss_cases()
+    test_tax_suggest_sell_for_tax_within_limit_says_no_extra_tax()
+    test_tax_suggest_sell_for_tax_over_limit_warns_additional_tax()
+    test_tax_suggest_sell_for_tax_loss_position_suggests_offset()
+    test_tax_isa_loss_offset_summary_mixes_gains_and_losses()
+    test_rebalance_compute_plan_flags_over_and_underweight_symbols()
+    test_rebalance_compute_plan_rejects_target_weights_not_summing_to_one()
+    test_rebalance_compute_plan_excludes_diffs_within_threshold()
+    test_rebalance_compute_plan_treats_new_symbol_as_zero_current_weight()
     test_sma()
     test_ma_crossover_round_trip()
     test_ma_crossover_fees_and_slippage_reduce_return()
@@ -1812,6 +2377,16 @@ if __name__ == "__main__":
     test_ma_crossover_take_profit_locks_in_gains()
     test_ma_crossover_trailing_stop_triggers_before_fixed_stop_loss()
     test_ma_crossover_trailing_stop_validation()
+    test_ma_crossover_trailing_take_profit_requires_activation_then_triggers()
+    test_ma_crossover_trailing_take_profit_validation()
+    test_ma_crossover_scale_out_blends_exit_price()
+    test_ma_crossover_scale_out_validation()
+    test_ma_crossover_dca_cannot_bypass_guard_after_full_scale_out()
+    test_ma_crossover_guard_max_consecutive_losses_blocks_new_entries_only()
+    test_ma_crossover_guard_max_drawdown_blocks_new_entries()
+    test_latest_signal_and_latest_signal_for_force_hold_when_guard_active()
+    test_ma_crossover_dca_blends_entry_price_and_respects_max_adds()
+    test_ma_crossover_dca_validation()
     test_periods_per_year_by_interval_affects_annualization()
     test_result_to_dict_and_trade_to_dict_are_json_serializable()
     test_buy_and_hold_benchmark()
@@ -1863,8 +2438,15 @@ if __name__ == "__main__":
     test_cmd_screen_watchlist_empty_prints_guidance_without_error()
     test_cmd_screen_watchlist_uses_watchlist_candidates()
     test_cmd_screen_json_output_is_valid_json()
+    test_notify_telegram_is_configured()
+    test_notify_telegram_send_message_skips_network_when_not_configured()
+    test_notify_telegram_send_message_success()
+    test_notify_telegram_send_message_swallows_exceptions()
     test_cmd_signal_output()
+    test_cmd_signal_telegram_flag_sends_only_on_buy_or_sell()
     test_cmd_trade_dry_run_does_not_order()
+    test_cmd_trade_live_success_sends_telegram_notification()
+    test_cmd_trade_telegram_confirm_sends_pre_confirmation_notice()
     test_preview_market_order()
     test_preview_market_order_limit_buy_uses_given_price()
     test_preview_market_order_sell_partial_quantity()

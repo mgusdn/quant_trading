@@ -30,6 +30,7 @@
 
     ── 4단계: 수동 확인 매매 (계좌 지정 필요) ──
     python main.py signal 005930               # 지금 MA 크로스 신호가 있는지만 확인 (주문 없음)
+    python main.py signal 005930 --telegram    # BUY/SELL 신호일 때 텔레그램으로도 알림
     python main.py buying-power                # 매수가능금액 (KRW/USD) 조회
     python main.py sellable 005930             # 매도가능수량 조회
     python main.py trade 005930 buy            # 매수 미리보기만 (기본은 dry-run, 주문 안 나감)
@@ -37,6 +38,7 @@
     python main.py trade 005930 sell --live    # 보유 전량 시장가 매도 (y/n 확인)
     python main.py trade 005930 buy --limit 79000       # 79,000원 지정가 매수 미리보기
     python main.py trade 005930 sell --quantity 3 --live  # 보유 중 3주만 부분 매도
+    python main.py trade 005930 buy --live --telegram-confirm  # y/n 대기 중 텔레그램에도 안내
     python main.py orders                      # 최근 주문 내역
     python main.py orders <orderId>             # 주문 상세
     python main.py cancel <orderId>              # 주문 취소
@@ -54,7 +56,7 @@ import json
 import logging
 import sys
 
-from toss import TossClient, market, account, backtest, order, screen
+from toss import TossClient, market, account, backtest, order, screen, tax, rebalance, notify_telegram
 from toss.ws import TossStream
 
 
@@ -141,6 +143,143 @@ def _pct(v) -> str:
         return f"{float(v) * 100:+.2f}%"
     except (TypeError, ValueError):
         return "-"
+
+
+def _tofloat(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def cmd_tax(client: TossClient, _args) -> None:
+    """보유 종목별 "미실현" 손익 기준 절세 참고 정보를 표로 출력한다.
+
+    ⚠️ 완전한 세금 계산이 아니다 — 이 프로젝트는 체결 내역 전체를 저장하지 않아 올해
+    이미 실현한 손익 합계를 추적할 방법이 없다. 그래서 올해 실현손익을 0으로 두고
+    "지금 이 보유 종목을 팔면 대략 이런 상황"만 toss.tax.suggest_sell_for_tax() 로
+    계산한다 — 참고용, 실제 세무 판단은 세무사·국세청(홈택스) 안내를 따를 것.
+    종목별 미실현 손익은 quantity/lastPrice/averagePurchasePrice 로 직접 계산한다
+    ((현재가 - 평단가) * 수량) — profitLoss.amount 필드 형태가 문서에 불명확해서다.
+    """
+    ov = account.get_holdings(client)
+    items = ov.get("items", [])
+    if not items:
+        print("보유 종목이 없어요.")
+        return
+
+    exchange_rate: float | None = None
+    try:
+        exchange_rate = market.get_exchange_rate(client)
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ 환율 조회 실패({e}) — 해외 종목은 원화 환산 없이 건너뜁니다.")
+
+    print("-" * 100)
+    print(f"{'종목':<8} {'종목명':<14} {'통화':<5} {'미실현손익(원화)':>18}  안내")
+    print("-" * 100)
+    for it in items:
+        currency = str(it.get("currency") or "KRW").upper()
+        qty = _tofloat(it.get("quantity"))
+        last = _tofloat(it.get("lastPrice"))
+        avg = _tofloat(it.get("averagePurchasePrice"))
+        gain_native = (last - avg) * qty if None not in (qty, last, avg) else None
+
+        if gain_native is None:
+            gain_krw = None
+        elif currency == "KRW":
+            gain_krw = gain_native
+        elif exchange_rate is not None:
+            gain_krw = gain_native * exchange_rate
+        else:
+            gain_krw = None
+
+        gain_str = f"{gain_krw:,.0f}원" if gain_krw is not None else "-"
+        if gain_krw is not None:
+            hint = tax.suggest_sell_for_tax([], gain_krw)["recommendation"]
+        else:
+            hint = "환율 조회 실패로 계산할 수 없어요."
+        print(f"{it.get('symbol', '-'):<8} {str(it.get('name', '-'))[:14]:<14} "
+              f"{currency:<5} {gain_str:>18}  {hint}")
+
+    print("\n⚠️ 참고용 계산이에요 — 올해 이미 실현한 손익 합계는 반영하지 못했어요. "
+          "실제 세금 판단·신고는 세무사 또는 국세청(홈택스) 안내를 따르세요.")
+
+
+def _holdings_value_by_symbol(
+    items: list[dict], exchange_rate: float | None,
+) -> dict[str, float]:
+    """보유 종목 리스트를 종목별 평가금액(원화 환산) dict 로 변환한다.
+
+    평가금액은 quantity × lastPrice 로 직접 계산한다 — 항목별 marketValue 필드가 통화별로
+    어떻게 나뉘는지 문서에 불명확해서, 확실히 문서화된 quantity/lastPrice 로 직접 계산하는
+    tax 계산(cmd_tax/api_tax_summary)과 같은 방식을 쓴다. 해외 종목은 환율로 원화 환산하고,
+    환율을 모르면(조회 실패) 원화 단일 통화 가정이 깨지므로 그 종목은 계산에서 제외한다.
+    """
+    result: dict[str, float] = {}
+    for it in items:
+        symbol = it.get("symbol")
+        qty = _tofloat(it.get("quantity"))
+        last = _tofloat(it.get("lastPrice"))
+        if not symbol or qty is None or last is None:
+            continue
+        value_native = qty * last
+        currency = str(it.get("currency") or "KRW").upper()
+        if currency == "KRW":
+            value_krw = value_native
+        elif exchange_rate is not None:
+            value_krw = value_native * exchange_rate
+        else:
+            continue
+        result[symbol] = result.get(symbol, 0.0) + value_krw
+    return result
+
+
+def cmd_rebalance(client: TossClient, args) -> None:
+    """실제 계좌 보유 비중이 목표 비중에서 얼마나 벗어났는지 계산해 표로 보여준다.
+
+    Hummingbot의 Inventory Skew 아이디어를 참고했지만, 여기서는 마켓메이킹이 아니라
+    "실제 계좌"의 보유 종목 시가총액 비중을 목표 비중과 비교해 안내만 한다.
+
+    ⚠️ 제안만 한다 — 이 명령은 어떤 주문도 내지 않는다. 리밸런싱하려면 사람이 직접
+    확인해서 `trade` 명령으로 실행해야 한다(이 프로젝트의 실주문 안전 원칙과 동일).
+    """
+    target_weights = backtest.parse_allocations(args.target)
+    holdings = account.get_holdings(client)
+    items = holdings.get("items", [])
+
+    exchange_rate: float | None = None
+    try:
+        exchange_rate = market.get_exchange_rate(client)
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ 환율 조회 실패({e}) — 해외 종목은 계산에서 제외됩니다.")
+
+    values = _holdings_value_by_symbol(items, exchange_rate)
+    try:
+        plan = rebalance.compute_rebalance_plan(
+            values, target_weights, threshold_pct=args.threshold,
+        )
+    except ValueError as e:
+        print(f"❌ 오류: {e}", file=sys.stderr)
+        return
+
+    print(f"전체 평가금액(원화 환산): {plan['total_value']:,.0f}원")
+    print("-" * 70)
+    print(f"{'종목':<10} {'현재비중':>10} {'목표비중':>10} {'차이':>10}")
+    print("-" * 70)
+    for symbol in sorted(plan["current_weights"]):
+        cur = plan["current_weights"][symbol]
+        tgt = plan["target_weights"][symbol]
+        print(f"{symbol:<10} {cur:>9.2f}% {tgt:>9.2f}% {cur - tgt:>+9.2f}%p")
+
+    if not plan["suggestions"]:
+        print(f"\n✅ 모든 종목이 목표 비중과 {args.threshold:.1f}%p 이내로 맞춰져 있어요 "
+              "— 리밸런싱 제안 없음.")
+        return
+
+    print("\n⚠️ 리밸런싱 제안 (참고용 — 실제 매매는 직접 판단 후 trade 명령으로 실행하세요):")
+    for s in plan["suggestions"]:
+        print(f"  {s['symbol']}: {s['action']} 약 {s['amount']:,.0f}원 "
+              f"(현재 {s['current_pct']:.2f}% → 목표 {s['target_pct']:.2f}%)")
 
 
 def cmd_backtest(client: TossClient, args) -> None:
@@ -543,12 +682,22 @@ def _print_screen_table(label: str, rows: list[dict]) -> None:
 def cmd_signal(client: TossClient, args) -> None:
     candles = market.get_all_candles(client, args.symbol, interval="1d",
                                      limit=max(args.long * 3, 100))
-    sig = backtest.latest_signal(candles, args.short, args.long)
+    sig = backtest.latest_signal(
+        candles, args.short, args.long,
+        guard_max_consecutive_losses=getattr(args, "guard_max_losses", None),
+        guard_max_drawdown_pct=getattr(args, "guard_max_drawdown", None),
+    )
     icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "⚪"}[sig]
     print(f"{icon} {args.symbol} MA({args.short},{args.long}) 현재 신호: {sig}")
     if sig != "HOLD":
         print(f"→ 실제로 매매하려면: python main.py trade {args.symbol} "
               f"{'buy' if sig == 'BUY' else 'sell'} --live")
+        if getattr(args, "telegram", False):
+            notify_telegram.send_message(
+                f"{icon} {args.symbol} MA({args.short},{args.long}) 신호: {sig}\n"
+                f"실제로 매매하려면 터미널에서: python main.py trade {args.symbol} "
+                f"{'buy' if sig == 'BUY' else 'sell'} --live"
+            )
 
 
 def cmd_buying_power(client: TossClient, _args) -> None:
@@ -601,6 +750,11 @@ def cmd_trade(client: TossClient, args) -> None:
         return
 
     print("\n⚠️  이 주문은 실제 계좌에서 실제 돈으로 체결돼요.")
+    if getattr(args, "telegram_confirm", False):
+        notify_telegram.send_message(
+            f"⏳ 주문 확인 요청 — {symbol} {side} {preview['note']}\n"
+            "30초 안에 CLI 터미널에서 y/n으로 답해주세요."
+        )
     answer = input("정말 주문할까요? (y/n): ").strip().lower()
     if answer != "y":
         print("취소했어요.")
@@ -611,6 +765,9 @@ def cmd_trade(client: TossClient, args) -> None:
     )
     print(f"✅ 주문 접수 완료: orderId={result.get('orderId')}")
     print("체결 여부는 `python main.py orders <orderId>` 로 확인하세요.")
+    notify_telegram.send_message(
+        f"✅ {symbol} {side} 주문 접수 완료: orderId={result.get('orderId')}"
+    )
 
 
 def cmd_orders(client: TossClient, args) -> None:
@@ -699,6 +856,21 @@ def main() -> int:
     p_holdings = sub.add_parser("holdings", help="보유 종목 + 손익 조회")
     p_holdings.add_argument("symbol", nargs="?", default=None, help="특정 종목만 필터 (선택)")
 
+    # ⚠️ 아직 main() 아래 명령어 dispatch 딕셔너리에는 등록하지 않음(한 번에 등록 예정) —
+    # 함수/파서만 준비해둔다. cmd_tax(client, args) 시그니처는 다른 cmd_* 와 동일하게 맞춰뒀다.
+    sub.add_parser("tax", help="보유 종목별 절세 참고 정보 (미실현 손익 기준, 참고용)")
+
+    # ⚠️ cmd_tax 와 마찬가지로 dispatch 딕셔너리에는 아직 등록하지 않음(한 번에 등록 예정) —
+    # 함수/파서만 준비해둔다. cmd_rebalance(client, args) 시그니처는 다른 cmd_* 와 동일하게 맞춰뒀다.
+    p_rebalance = sub.add_parser(
+        "rebalance", help="실제 계좌 보유 비중 vs 목표 비중 리밸런싱 제안 (참고용, 매매 실행 없음)")
+    p_rebalance.add_argument(
+        "--target", required=True,
+        help="목표 비중 'symbol:weight,...' 형식 (예: 005930:0.4,069500:0.6, 합 1.0)")
+    p_rebalance.add_argument(
+        "--threshold", type=float, default=5.0,
+        help="현재 비중과 목표 비중 차이가 이 %%p 이내면 제안에서 제외 (기본 5.0)")
+
     p_bt = sub.add_parser("backtest", help="전략 백테스트 (ma/ibs/combo/vbo)")
     p_bt.add_argument("symbol", help="종목 코드")
     p_bt.add_argument("--strategy", default="ma",
@@ -726,6 +898,38 @@ def main() -> int:
                        help="[ma] 진입가 대비 이 %% 상승 시 즉시 익절 (예: 10). 기본 미사용")
     p_bt.add_argument("--trailing-stop", type=float, default=None, metavar="PCT", dest="trailing_stop",
                        help="[ma] 고점 대비 이 %% 하락 시 즉시 청산(트레일링 스탑). 기본 미사용")
+    p_bt.add_argument("--trailing-take-profit", type=float, default=None, metavar="PCT",
+                       dest="trailing_take_profit",
+                       help="[ma] 활성화 후 고점 대비 이 %% 하락 시 청산(트레일링 테이크프로핏). "
+                            "--trailing-take-profit-activate 와 함께 지정. 기본 미사용")
+    p_bt.add_argument("--trailing-take-profit-activate", type=float, default=None, metavar="PCT",
+                       dest="trailing_take_profit_activate",
+                       help="[ma] 진입가 대비 이 %% 이상 이익나야 트레일링 테이크프로핏이 활성화됨")
+    p_bt.add_argument("--scale-out-pct", type=float, default=None, metavar="PCT",
+                       dest="scale_out_pct",
+                       help="[ma] 진입가 대비 이 %% 이익 도달 시 일부 물량 부분청산(1회). "
+                            "--scale-out-fraction 과 함께 지정. 기본 미사용")
+    p_bt.add_argument("--scale-out-fraction", type=float, default=None, metavar="FRACTION",
+                       dest="scale_out_fraction",
+                       help="[ma] 부분청산 시 청산할 보유 수량 비율, 0~1 (예: 0.5=절반)")
+    p_bt.add_argument("--guard-max-losses", type=int, default=None, metavar="N",
+                       dest="guard_max_losses",
+                       help="[ma] 최근 연속 손절 N회 이상이면 신규 진입 차단(보유분 청산은 허용). "
+                            "기본 미사용")
+    p_bt.add_argument("--guard-max-drawdown", type=float, default=None, metavar="PCT",
+                       dest="guard_max_drawdown",
+                       help="[ma] 현재 낙폭이 이 %% 이상이면 신규 진입 차단(보유분 청산은 허용). "
+                            "기본 미사용")
+    p_bt.add_argument("--dca-trigger", type=float, default=None, metavar="PCT",
+                       dest="dca_trigger",
+                       help="[ma] 평단가 대비 이 %% 하락 시 추가매수(물타기). "
+                            "--dca-fraction/--dca-max-adds 와 함께 지정. 기본 미사용")
+    p_bt.add_argument("--dca-fraction", type=float, default=None, metavar="FRACTION",
+                       dest="dca_fraction",
+                       help="[ma] 추가매수 시 가용 현금 중 투입할 비율, 0~1 (예: 0.5)")
+    p_bt.add_argument("--dca-max-adds", type=int, default=None, metavar="N",
+                       dest="dca_max_adds",
+                       help="[ma] 한 포지션당 최대 추가매수 횟수")
     # ibs 전용
     p_bt.add_argument("--ibs-buy", type=float, default=0.2, help="[ibs] 매수 임계값 (기본 0.2)")
     p_bt.add_argument("--ibs-sell", type=float, default=0.8, help="[ibs] 매도 임계값 (기본 0.8)")
@@ -849,6 +1053,13 @@ def main() -> int:
     p_sig.add_argument("symbol", help="종목 코드")
     p_sig.add_argument("-s", "--short", type=int, default=5)
     p_sig.add_argument("-l", "--long", type=int, default=20)
+    p_sig.add_argument("--guard-max-losses", type=int, default=None, dest="guard_max_losses",
+                        help="최근 연속 손절 N회 이상이면 BUY 신호를 HOLD로 강제")
+    p_sig.add_argument("--guard-max-drawdown", type=float, default=None, dest="guard_max_drawdown",
+                        help="현재 낙폭이 이 %% 이상이면 BUY 신호를 HOLD로 강제")
+    p_sig.add_argument("--telegram", action="store_true",
+                        help="신호가 BUY/SELL이면 텔레그램으로도 알림 전송 (기본 꺼짐, "
+                             "TOSS_TELEGRAM_BOT_TOKEN/CHAT_ID 필요)")
 
     sub.add_parser("buying-power", help="매수가능금액(KRW/USD) 조회")
 
@@ -864,6 +1075,9 @@ def main() -> int:
                          help="지정가 매수/매도 가격 (미지정 시 시장가)")
     p_trade.add_argument("--quantity", type=float, default=None,
                          help="매도 시 부분 매도할 수량 (매수에는 사용 불가)")
+    p_trade.add_argument("--telegram-confirm", action="store_true", dest="telegram_confirm",
+                         help="--live 확인 대기 중 텔레그램으로도 안내 메시지 전송 (y/n 입력은 "
+                              "여전히 터미널에서만 받음, TOSS_TELEGRAM_BOT_TOKEN/CHAT_ID 필요)")
 
     p_orders = sub.add_parser("orders", help="주문 내역 조회")
     p_orders.add_argument("order_id", nargs="?", default=None, help="특정 주문 상세 (선택)")
@@ -890,7 +1104,7 @@ def main() -> int:
             "accounts": cmd_accounts, "holdings": cmd_holdings,
             "backtest": cmd_backtest, "optimize": cmd_optimize, "validate": cmd_validate,
             "compare": cmd_compare, "stresstest": cmd_stresstest, "signal": cmd_signal,
-            "screen": cmd_screen,
+            "screen": cmd_screen, "tax": cmd_tax, "rebalance": cmd_rebalance,
             "buying-power": cmd_buying_power, "sellable": cmd_sellable,
             "trade": cmd_trade, "orders": cmd_orders, "cancel": cmd_cancel,
             "watch": cmd_watch,

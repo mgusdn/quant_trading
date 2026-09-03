@@ -330,7 +330,9 @@ class Trade:
     entry_price: float
     exit_time: str | None = None
     exit_price: float | None = None
-    exit_reason: str | None = None  # "cross" | "stop_loss" | "take_profit" | "end_of_data"
+    exit_reason: str | None = None  # "cross" | "stop_loss" | "take_profit" | "trailing_stop"
+                                     # | "trailing_take_profit" | "end_of_data" 등
+                                     # (scale-out 이 있었으면 "(scale-out N% 선청산)" 접미 표시)
 
     @property
     def return_pct(self) -> float | None:
@@ -353,6 +355,7 @@ class BacktestResult:
     position_pct: float = 1.0
     periods_per_year: int = 252
     correlations: dict[str, float] | None = None  # "portfolio" 전략에서만 채워짐
+    guard_triggered_count: int = 0  # 거래정지 가드(연속손절/낙폭)로 신규 진입이 스킵된 횟수
 
     @property
     def final_equity(self) -> float:
@@ -439,6 +442,38 @@ class BacktestResult:
         return mean / stdev * (self.periods_per_year ** 0.5)
 
 
+def _guard_blocks_entry(
+    trades: list[Trade],
+    equity_curve: list[float],
+    start_capital: float,
+    guard_max_consecutive_losses: int | None,
+    guard_max_drawdown_pct: float | None,
+) -> bool:
+    """거래정지 가드(freqtrade 의 StoplossGuard/MaxDrawdown Protection 참고).
+
+    최근 청산 거래의 연속 손실 횟수나 현재까지의 낙폭이 기준을 넘으면 True(신규 진입 차단).
+    둘 중 하나만 걸려도 차단(OR 조건). 보유 중 포지션의 청산에는 절대 적용하지 않는다
+    (_regime_allows 와 같은 원칙 — 신규 매수만 막고 청산은 항상 허용).
+    """
+    if guard_max_consecutive_losses is not None:
+        streak = 0
+        for t in reversed(trades):
+            if t.exit_price is None:
+                continue
+            if t.return_pct is not None and t.return_pct <= 0:
+                streak += 1
+            else:
+                break
+        if streak >= guard_max_consecutive_losses:
+            return True
+    if guard_max_drawdown_pct is not None and equity_curve:
+        peak = max([start_capital, *equity_curve])
+        current = equity_curve[-1]
+        if peak > 0 and (peak - current) / peak * 100 >= guard_max_drawdown_pct:
+            return True
+    return False
+
+
 def run_ma_crossover(
     symbol: str,
     candles: list[dict[str, Any]],
@@ -451,6 +486,15 @@ def run_ma_crossover(
     stop_loss_pct: float | None = None,
     take_profit_pct: float | None = None,
     trailing_stop_pct: float | None = None,
+    trailing_take_profit_pct: float | None = None,
+    trailing_take_profit_activate_pct: float | None = None,
+    scale_out_pct: float | None = None,
+    scale_out_fraction: float | None = None,
+    guard_max_consecutive_losses: int | None = None,
+    guard_max_drawdown_pct: float | None = None,
+    dca_trigger_pct: float | None = None,
+    dca_add_fraction: float | None = None,
+    dca_max_adds: int | None = None,
     index_filter: dict[str, bool] | None = None,
 ) -> BacktestResult:
     """골든/데드크로스 전략을 캔들 목록에 대해 시뮬레이션한다.
@@ -469,7 +513,35 @@ def run_ma_crossover(
     take_profit_pct: 진입가 대비 이 비율(%)만큼 종가가 상승하면 즉시 익절. None 이면 미사용.
                    주의: 종가 기준 판정이라 일중 고가/저가에서의 실제 체결과는 다를 수 있어요.
     trailing_stop_pct: 진입 이후 고점(종가 기준) 대비 이 비율(%)만큼 하락하면 즉시 청산
-                   (트레일링 스탑). None 이면 미사용.
+                   (트레일링 스탑). 진입 즉시부터 추적한다(손실 방어용). None 이면 미사용.
+    trailing_take_profit_pct: trailing_take_profit_activate_pct 로 활성화된 뒤, 활성화 이후
+                   고점(종가 기준) 대비 이 비율(%)만큼 하락하면 즉시 청산(트레일링
+                   테이크프로핏 — 이익을 살리며 트레일링). 두 값을 항상 함께 지정해야 하고,
+                   둘 다 None 이면 미사용.
+    trailing_take_profit_activate_pct: 진입가 대비 이 비율(%) 이상 이익이 나야 트레일링
+                   테이크프로핏이 활성화된다(활성화 전에는 고점을 추적하지 않음 — 트레일링
+                   스탑과 달리 손실 구간에서는 절대 발동하지 않음).
+    scale_out_pct: 진입가 대비 이 비율(%)만큼 이익이 나면 보유 수량 중 scale_out_fraction
+                   만큼을 부분청산한다(한 포지션당 최대 1회). scale_out_fraction 과 항상
+                   함께 지정해야 하고, 둘 다 None 이면 미사용. Trade 는 진입 1건=청산 1건
+                   구조를 그대로 유지하며, 부분청산가와 최종청산가는 수량가중평균으로
+                   Trade.exit_price 하나에 합쳐진다(승률·손익비 등 기존 지표 그대로 정확).
+    scale_out_fraction: 부분청산 시 청산할 보유 수량 비율 (0 초과 1 미만 — 전량청산은
+                   포지션을 연 채로 남겨 DCA의 guard 우회 재진입을 유발하므로 금지).
+    guard_max_consecutive_losses: 청산된 거래를 최근 것부터 훑어 연속 손실(수익률<=0) 건수가
+                   이 값 이상이면 신규 진입을 차단한다(freqtrade StoplossGuard 참고). 보유 중
+                   포지션의 청산은 그대로 허용. None 이면 미사용.
+    guard_max_drawdown_pct: 현재까지의 equity_curve 고점 대비 낙폭이 이 비율(%) 이상이면
+                   신규 진입을 차단한다(MaxDrawdown Protection 참고). 보유 중 청산은 그대로
+                   허용. None 이면 미사용. guard_max_consecutive_losses 와 동시 사용 시 OR 조건.
+    dca_trigger_pct: 보유 중 평단가 대비 이 비율(%)만큼 종가가 하락하면 추가매수한다
+                   (3Commas DCA봇의 "물타기" 방식). dca_add_fraction, dca_max_adds 와
+                   항상 함께 지정해야 하고, 셋 다 None 이면 미사용. 추가매수 후
+                   Trade.entry_price 는 수량가중평균 평단가로 갱신되므로, 이후의
+                   stop_loss_pct/take_profit_pct/trailing_stop_pct 등은 자동으로 갱신된
+                   평단가를 기준으로 계산된다.
+    dca_add_fraction: 추가매수 시 그 시점의 가용 현금(cash) 중 투입할 비율 (0 초과 1 이하).
+    dca_max_adds: 한 포지션당 최대 추가매수 횟수 (1 이상).
     index_filter: build_regime_filter() 로 만든 날짜→매수허용여부 맵. 지수가 약세인 날의
                    신규 매수만 차단하고 보유 중 청산은 그대로 허용한다. None 이면 미사용.
     """
@@ -485,6 +557,46 @@ def run_ma_crossover(
         raise ValueError("take_profit_pct 는 0보다 커야 해요.")
     if trailing_stop_pct is not None and trailing_stop_pct <= 0:
         raise ValueError("trailing_stop_pct 는 0보다 커야 해요.")
+    if (trailing_take_profit_pct is None) != (trailing_take_profit_activate_pct is None):
+        raise ValueError(
+            "트레일링 테이크프로핏은 두 값을 함께 지정해야 해요 "
+            "(trailing_take_profit_pct, trailing_take_profit_activate_pct)."
+        )
+    if trailing_take_profit_pct is not None and trailing_take_profit_pct <= 0:
+        raise ValueError("trailing_take_profit_pct 는 0보다 커야 해요.")
+    if trailing_take_profit_activate_pct is not None and trailing_take_profit_activate_pct <= 0:
+        raise ValueError("trailing_take_profit_activate_pct 는 0보다 커야 해요.")
+    if (scale_out_pct is None) != (scale_out_fraction is None):
+        raise ValueError("scale_out_pct 와 scale_out_fraction 은 함께 지정해야 해요.")
+    if scale_out_pct is not None and scale_out_pct <= 0:
+        raise ValueError("scale_out_pct 는 0보다 커야 해요.")
+    if scale_out_fraction is not None and not 0 < scale_out_fraction < 1:
+        raise ValueError(
+            "scale_out_fraction 은 0보다 크고 1 미만이어야 해요 "
+            "(1.0을 넣으면 전량청산이 되어 포지션이 열린 채로 남고, 이후 DCA가 guard를 "
+            "우회해 재진입할 수 있어요 — 전량청산은 take_profit_pct 를 쓰세요)."
+        )
+    if guard_max_consecutive_losses is not None and guard_max_consecutive_losses < 1:
+        raise ValueError("guard_max_consecutive_losses 는 1 이상이어야 해요.")
+    if guard_max_drawdown_pct is not None and guard_max_drawdown_pct <= 0:
+        raise ValueError("guard_max_drawdown_pct 는 0보다 커야 해요.")
+    _dca_given = (dca_trigger_pct is not None, dca_add_fraction is not None, dca_max_adds is not None)
+    if len(set(_dca_given)) > 1:
+        raise ValueError(
+            "DCA(추가매수)는 dca_trigger_pct, dca_add_fraction, dca_max_adds 를 "
+            "모두 함께 지정해야 해요."
+        )
+    if dca_trigger_pct is not None and dca_trigger_pct <= 0:
+        raise ValueError("dca_trigger_pct 는 0보다 커야 해요.")
+    if dca_add_fraction is not None and not 0 < dca_add_fraction <= 1:
+        raise ValueError("dca_add_fraction 은 0보다 크고 1 이하여야 해요.")
+    if dca_max_adds is not None and dca_max_adds < 1:
+        raise ValueError("dca_max_adds 는 1 이상이어야 해요.")
+    if dca_trigger_pct is not None and position_pct >= 1.0:
+        raise ValueError(
+            "DCA(추가매수)를 쓰려면 position_pct 를 1.0 미만으로 낮춰서 진입 시 추가매수용 "
+            "현금을 남겨둬야 해요(지금은 진입에 현금을 전부 써서 추가매수할 돈이 없어요)."
+        )
     _require_candles(candles, long_window)
 
     bars = _dedupe_bars(candles)
@@ -505,6 +617,13 @@ def run_ma_crossover(
     shares = 0.0  # 보유 수량 비율
     position: Trade | None = None
     peak_price = 0.0  # 진입 이후 종가 기준 고점 (트레일링 스탑 계산용)
+    ttp_active = False  # 트레일링 테이크프로핏 활성화 여부 (포지션마다 리셋)
+    ttp_peak = 0.0  # 활성화 이후 종가 기준 고점
+    scaled_out = False  # 이번 포지션에서 이미 부분청산했는지 (한 포지션당 최대 1회)
+    realized_proceeds = 0.0  # 부분청산으로 이미 확보한 매도대금 누적
+    realized_shares = 0.0  # 부분청산으로 이미 판 수량 누적
+    guard_skipped = 0  # 가드로 인해 신규 진입을 건너뛴 횟수
+    dca_adds_used = 0  # 이번 포지션에서 이미 추가매수한 횟수
 
     for i in range(1, len(closes)):
         price = closes[i]
@@ -528,14 +647,64 @@ def run_ma_crossover(
 
         if position is None:
             if golden_cross and _regime_allows(index_filter, times[i - 1]):
-                buy_price = execution_price * (1 + cost_rate)
-                invest = cash * position_pct
-                shares = invest / buy_price
-                cash -= invest
-                position = Trade(entry_time=times[i], entry_price=buy_price)
-                peak_price = position.entry_price
+                if (guard_max_consecutive_losses is not None or guard_max_drawdown_pct is not None) \
+                        and _guard_blocks_entry(result.trades, result.equity_curve, result.start_capital,
+                                                 guard_max_consecutive_losses, guard_max_drawdown_pct):
+                    guard_skipped += 1
+                else:
+                    buy_price = execution_price * (1 + cost_rate)
+                    invest = cash * position_pct
+                    shares = invest / buy_price
+                    cash -= invest
+                    position = Trade(entry_time=times[i], entry_price=buy_price)
+                    peak_price = position.entry_price
+                    ttp_active = False
+                    ttp_peak = 0.0
+                    scaled_out = False
+                    realized_proceeds = 0.0
+                    realized_shares = 0.0
+                    dca_adds_used = 0
         else:
             peak_price = max(peak_price, signal_price)
+
+            # DCA(추가매수): 평단가 대비 하락 시 가용 현금 일부를 추가 투입하고, 평단가를
+            # 수량가중평균으로 갱신한다 — 이후의 손절/익절/트레일링은 자동으로 새 평단가 기준.
+            if (dca_trigger_pct is not None and dca_adds_used < dca_max_adds
+                    and signal_price <= position.entry_price * (1 - dca_trigger_pct / 100)):
+                add_invest = cash * dca_add_fraction
+                if add_invest > 0:
+                    add_buy_price = execution_price * (1 + cost_rate)
+                    add_shares = add_invest / add_buy_price
+                    new_shares = shares + add_shares
+                    if new_shares > 0:
+                        position.entry_price = (
+                            (shares * position.entry_price + add_shares * add_buy_price) / new_shares
+                        )
+                    shares = new_shares
+                    cash -= add_invest
+                    dca_adds_used += 1
+
+            # 트레일링 테이크프로핏: 활성화 전에는 고점을 추적하지 않다가, 이익이
+            # activate_pct 이상 나는 순간부터 활성화되어 계속 유지된다.
+            if trailing_take_profit_pct is not None:
+                if not ttp_active and signal_price >= position.entry_price * (
+                        1 + trailing_take_profit_activate_pct / 100):
+                    ttp_active = True
+                    ttp_peak = signal_price
+                elif ttp_active:
+                    ttp_peak = max(ttp_peak, signal_price)
+
+            # 부분청산(scale-out): 목표 이익에 처음 도달했을 때 한 번만 발동, 포지션은 유지.
+            if (scale_out_pct is not None and not scaled_out
+                    and signal_price >= position.entry_price * (1 + scale_out_pct / 100)):
+                sell_qty = shares * scale_out_fraction
+                partial_sell_price = execution_price * (1 - cost_rate)
+                cash += sell_qty * partial_sell_price
+                realized_proceeds += sell_qty * partial_sell_price
+                realized_shares += sell_qty
+                shares -= sell_qty
+                scaled_out = True
+
             loss_trigger = (
                 stop_loss_pct is not None
                 and signal_price <= position.entry_price * (1 - stop_loss_pct / 100)
@@ -548,17 +717,35 @@ def run_ma_crossover(
                 trailing_stop_pct is not None
                 and signal_price <= peak_price * (1 - trailing_stop_pct / 100)
             )
-            if loss_trigger or profit_trigger or trailing_trigger or dead_cross:
-                sell_price = execution_price * (1 - cost_rate)
-                cash += shares * sell_price
+            ttp_trigger = (
+                ttp_active
+                and signal_price <= ttp_peak * (1 - trailing_take_profit_pct / 100)
+            )
+            if loss_trigger or profit_trigger or trailing_trigger or ttp_trigger or dead_cross:
+                final_sell_qty = shares  # 부분청산 후 남은 수량 (부분청산 없었으면 전량)
+                final_sell_price = execution_price * (1 - cost_rate)
+                cash += final_sell_qty * final_sell_price
+                total_qty = realized_shares + final_sell_qty
+                total_proceeds = realized_proceeds + final_sell_qty * final_sell_price
                 shares = 0.0
                 position.exit_time = times[i]
-                position.exit_price = sell_price
-                position.exit_reason = (
+                # 부분청산이 있었으면 부분청산가·최종청산가를 수량가중평균으로 합친다 —
+                # Trade 구조(진입 1건=청산 1건)를 바꾸지 않고도 실질 평균 청산가를 정확히 반영.
+                position.exit_price = total_proceeds / total_qty if total_qty > 0 else final_sell_price
+                final_reason = (
                     "stop_loss" if loss_trigger
                     else "take_profit" if profit_trigger
                     else "trailing_stop" if trailing_trigger
+                    else "trailing_take_profit" if ttp_trigger
                     else "cross"
+                )
+                notes = []
+                if dca_adds_used > 0:
+                    notes.append(f"DCA {dca_adds_used}회 추가매수")
+                if scaled_out:
+                    notes.append(f"scale-out {scale_out_fraction:.0%} 선청산")
+                position.exit_reason = (
+                    f"{final_reason}({', '.join(notes)})" if notes else final_reason
                 )
                 result.trades.append(position)
                 position = None
@@ -570,6 +757,7 @@ def run_ma_crossover(
     if position is not None:
         result.trades.append(position)  # exit_price=None → 미청산 표시
 
+    result.guard_triggered_count = guard_skipped
     return result
 
 
@@ -1275,21 +1463,10 @@ def run_portfolio(
     return result
 
 
-def latest_signal(
-    candles: list[dict[str, Any]],
-    short_window: int = 5,
-    long_window: int = 20,
-) -> str:
-    """가장 최근 캔들 시점의 MA 크로스 신호. "BUY" / "SELL" / "HOLD" 중 하나.
-
-    4단계(수동 확인 매매)에서 "지금 신호가 있는지"만 빠르게 확인할 때 쓴다.
-    실제 매매 여부는 사람이 y/n 으로 최종 확인해야 한다.
-    """
-    _require_candles(candles, long_window)
-    closes, _times = _ordered_closes_times(candles)
+def _ma_raw_action(closes: list[float], short_window: int, long_window: int) -> str:
+    """가드를 고려하지 않은 순수 MA 크로스 신호. latest_signal/latest_signal_for 공용."""
     short_ma = sma(closes, short_window)
     long_ma = sma(closes, long_window)
-
     s_prev, l_prev = short_ma[-2], long_ma[-2]
     s_cur, l_cur = short_ma[-1], long_ma[-1]
     if s_prev is None or l_prev is None or s_cur is None or l_cur is None:
@@ -1299,6 +1476,39 @@ def latest_signal(
     if s_prev >= l_prev and s_cur < l_cur:
         return "SELL"
     return "HOLD"
+
+
+def latest_signal(
+    candles: list[dict[str, Any]],
+    short_window: int = 5,
+    long_window: int = 20,
+    guard_max_consecutive_losses: int | None = None,
+    guard_max_drawdown_pct: float | None = None,
+) -> str:
+    """가장 최근 캔들 시점의 MA 크로스 신호. "BUY" / "SELL" / "HOLD" 중 하나.
+
+    4단계(수동 확인 매매)에서 "지금 신호가 있는지"만 빠르게 확인할 때 쓴다.
+    실제 매매 여부는 사람이 y/n 으로 최종 확인해야 한다.
+
+    guard_max_consecutive_losses / guard_max_drawdown_pct: run_ma_crossover 와 같은 의미의
+    거래정지 가드. 지정하면 같은 candles/파라미터로 run_ma_crossover 를 실행해 "지금
+    시점"에 신규 진입 가드가 걸려 있는지 판단하고, 걸려 있으면 BUY 신호를 HOLD 로 강제한다
+    (SELL 청산 신호는 그대로 통과 — 청산은 항상 허용).
+    """
+    _require_candles(candles, long_window)
+    closes, _times = _ordered_closes_times(candles)
+    action = _ma_raw_action(closes, short_window, long_window)
+
+    if action == "BUY" and (guard_max_consecutive_losses is not None or guard_max_drawdown_pct is not None):
+        sim = run_ma_crossover(
+            "__GUARD_CHECK__", candles, short_window, long_window,
+            guard_max_consecutive_losses=guard_max_consecutive_losses,
+            guard_max_drawdown_pct=guard_max_drawdown_pct,
+        )
+        if _guard_blocks_entry(sim.trades, sim.equity_curve, sim.start_capital,
+                                guard_max_consecutive_losses, guard_max_drawdown_pct):
+            return "HOLD"
+    return action
 
 
 STRATEGY_RUNNERS: dict[str, Callable[..., BacktestResult]] = {
@@ -1361,7 +1571,14 @@ def strategy_kwargs(strategy: str, p: dict[str, Any]) -> dict[str, Any]:
     if strategy == "ma":
         return {**common, "short_window": p["short"], "long_window": p["long"],
                 "stop_loss_pct": p["stop_loss"], "take_profit_pct": p["take_profit"],
-                "trailing_stop_pct": p["trailing_stop"]}
+                "trailing_stop_pct": p["trailing_stop"],
+                "trailing_take_profit_pct": p["trailing_take_profit"],
+                "trailing_take_profit_activate_pct": p["trailing_take_profit_activate"],
+                "scale_out_pct": p["scale_out_pct"], "scale_out_fraction": p["scale_out_fraction"],
+                "guard_max_consecutive_losses": p["guard_max_losses"],
+                "guard_max_drawdown_pct": p["guard_max_drawdown"],
+                "dca_trigger_pct": p["dca_trigger"], "dca_add_fraction": p["dca_fraction"],
+                "dca_max_adds": p["dca_max_adds"]}
     if strategy == "ibs":
         return {**common, "buy_threshold": p["ibs_buy"], "sell_threshold": p["ibs_sell"]}
     if strategy == "combo":
@@ -1699,7 +1916,11 @@ def latest_signal_for(
     if strategy == "ma":
         short_window = kwargs.get("short_window", 5)
         long_window = kwargs.get("long_window", 20)
-        action = latest_signal(candles, short_window, long_window)
+        guard_losses = kwargs.get("guard_max_consecutive_losses")
+        guard_dd = kwargs.get("guard_max_drawdown_pct")
+        action = latest_signal(candles, short_window, long_window,
+                                guard_max_consecutive_losses=guard_losses,
+                                guard_max_drawdown_pct=guard_dd)
         closes, _times = _ordered_closes_times(candles)
         short_val = sma(closes, short_window)[-1]
         long_val = sma(closes, long_window)[-1]
@@ -1707,6 +1928,13 @@ def latest_signal_for(
             f"MA{short_window}={short_val:.2f}, MA{long_window}={long_val:.2f}"
             if short_val is not None and long_val is not None else "데이터 부족"
         )
+        # latest_signal() 이 순수 크로스 신호(BUY)를 가드 때문에 HOLD 로 강제한 경우에만
+        # 안내 문구를 붙인다 — 크로스 자체가 없어 원래 HOLD 인 경우와 구분하기 위해서.
+        if action == "HOLD" and _ma_raw_action(closes, short_window, long_window) == "BUY":
+            detail = (
+                "⚠️ 거래정지 가드 발동 중(최근 연속손절 또는 낙폭 초과) — 신규 진입 보류. "
+                + detail
+            )
         return {"action": action, "detail": detail,
                 "indicators": {"short_ma": short_val, "long_ma": long_val}}
 

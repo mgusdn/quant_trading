@@ -23,14 +23,21 @@ from pydantic import BaseModel  # noqa: E402
 
 import account_history_store  # noqa: E402
 import watchlist_store  # noqa: E402
-from toss import TossClient, account, backtest, cache, market, order  # noqa: E402
+from toss import TossClient, account, backtest, cache, market, notify_telegram, order, rebalance, tax  # noqa: E402
 from toss.client import TossApiError  # noqa: E402
 
 app = FastAPI(title="toss_bot 대시보드 API")
 
+DEV_FRONTEND_PORTS = (5173, 5174)
+DEV_FRONTEND_ORIGINS = [
+    f"http://{host}:{port}"
+    for port in DEV_FRONTEND_PORTS
+    for host in ("localhost", "127.0.0.1")
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=DEV_FRONTEND_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -132,6 +139,12 @@ def health() -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.get("/api/telegram-status")
+def api_telegram_status() -> dict[str, bool]:
+    """토큰 값 자체는 절대 노출하지 않고 설정 여부만 알려준다."""
+    return {"configured": notify_telegram.is_configured()}
+
+
 @app.get("/api/candles")
 def api_candles(symbol: str, interval: str = "1d", count: int = 300) -> dict[str, Any]:
     try:
@@ -181,6 +194,8 @@ def api_signal(
     count: int = 300,
     short: int = 5,
     long: int = 20,
+    guard_max_losses: Optional[int] = None,
+    guard_max_drawdown: Optional[float] = None,
     ibs_buy: float = 0.2,
     ibs_sell: float = 0.8,
     k: float = 0.5,
@@ -207,7 +222,9 @@ def api_signal(
 
         kwargs: dict[str, Any] = {}
         if strategy == "ma":
-            kwargs = {"short_window": short, "long_window": long}
+            kwargs = {"short_window": short, "long_window": long,
+                      "guard_max_consecutive_losses": guard_max_losses,
+                      "guard_max_drawdown_pct": guard_max_drawdown}
         elif strategy == "ibs":
             kwargs = {"buy_threshold": ibs_buy, "sell_threshold": ibs_sell}
         elif strategy == "vbo":
@@ -281,6 +298,15 @@ def api_backtest(
     stop_loss: Optional[float] = None,
     take_profit: Optional[float] = None,
     trailing_stop: Optional[float] = None,
+    trailing_take_profit: Optional[float] = None,
+    trailing_take_profit_activate: Optional[float] = None,
+    scale_out_pct: Optional[float] = None,
+    scale_out_fraction: Optional[float] = None,
+    guard_max_losses: Optional[int] = None,
+    guard_max_drawdown: Optional[float] = None,
+    dca_trigger: Optional[float] = None,
+    dca_fraction: Optional[float] = None,
+    dca_max_adds: Optional[int] = None,
     ibs_buy: float = 0.2,
     ibs_sell: float = 0.8,
     ma_filter: int = 200,
@@ -373,6 +399,49 @@ def api_optimize_robust(
         raise api_error(e) from e
 
 
+@app.get("/api/optimize-robust-grid")
+def api_optimize_robust_grid(
+    symbol: str,
+    strategy: str = Query("ma", pattern="^(ma|ibs|combo|vbo|vote)$"),
+    count: int = 1000,
+    window_days: int = 252,
+    step_days: int = 126,
+    metric: str = Query("win_rate_pct",
+                         pattern="^(win_rate_pct|mean_return_pct|worst_return_pct)$"),
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    """히트맵용 — optimize-robust(상위 N개)와 달리 잘라내지 않은 전체 격자를 반환한다.
+
+    STRATEGY_PARAM_GRIDS 의 파라미터 축(1개 또는 2개)을 기준으로 전체 조합을 롤링 구간
+    검증까지 돌려서 순위 없이(정렬은 그대로 유지) 전부 내려준다 — "특정 조합 하나만 반짝
+    좋은 게 아니라 주변 값들도 두루 괜찮은지" 히트맵으로 보여주기 위함이다.
+    portfolio 는 배분 비중이라 2차원 격자 개념이 안 맞아 여기서 지원하지 않는다.
+    """
+    try:
+        client = get_client()
+        eff_count = max(count, backtest.STRATEGY_MIN_COUNT.get(strategy, 0), window_days)
+        candles = market.get_all_candles(client, symbol, interval="1d", limit=eff_count)
+        grid = backtest.STRATEGY_PARAM_GRIDS[strategy]
+        axes = list(grid.keys())
+        if strategy == "ma":
+            ranked = backtest.optimize_ma_crossover_robust(
+                symbol, candles,
+                short_windows=grid["short_window"], long_windows=grid["long_window"],
+                window_days=window_days, step_days=step_days,
+                metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
+            )
+        else:
+            ranked = backtest.optimize_strategy_robust(
+                symbol, candles, strategy, window_days=window_days, step_days=step_days,
+                metric=metric, fee_bps=fee_bps, slippage_bps=slippage_bps,
+            )
+        return {"symbol": symbol, "strategy": strategy, "candle_count": len(candles),
+                "metric": metric, "axes": axes, "ranked": ranked}
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
 @app.get("/api/stresstest")
 def api_stresstest(
     symbol: str,
@@ -456,13 +525,31 @@ def _to_num(v: Any) -> float | None:
 
 @app.post("/api/account-history/snapshot")
 def api_account_history_snapshot() -> dict[str, Any]:
-    """클라이언트가 보낸 숫자를 믿지 않고, 서버가 직접 계좌를 조회해 스냅샷을 만든다."""
+    """클라이언트가 보낸 숫자를 믿지 않고, 서버가 직접 계좌를 조회해 스냅샷을 만든다.
+
+    market_value_krw_converted 는 market_value_usd 를 그날의 환율(/api/v1/exchange-rate)로
+    원화 환산한 값이다 — 환율 조회는 별도 try/except 로 감싸서, 환율 조회가 실패해도
+    (필드명 불확실성으로 실패할 수 있음 — toss/market.py 의 get_exchange_rate 참고)
+    스냅샷 자체는 계속 저장되게 한다.
+    """
     try:
-        holdings = account.get_holdings(get_client())
+        client = get_client()
+        holdings = account.get_holdings(client)
+        market_value_usd = _to_num(holdings.get("marketValue", {}).get("amount", {}).get("usd"))
+
+        market_value_krw_converted: float | None = None
+        if market_value_usd:
+            try:
+                rate = market.get_exchange_rate(client)
+                market_value_krw_converted = market_value_usd * rate
+            except Exception:  # noqa: BLE001
+                market_value_krw_converted = None
+
         snapshot = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "market_value_krw": _to_num(holdings.get("marketValue", {}).get("amount", {}).get("krw")),
-            "market_value_usd": _to_num(holdings.get("marketValue", {}).get("amount", {}).get("usd")),
+            "market_value_usd": market_value_usd,
+            "market_value_krw_converted": market_value_krw_converted,
             "profit_loss_rate": _to_num(holdings.get("profitLoss", {}).get("rate")),
         }
         return {"items": account_history_store.append(snapshot)}
@@ -473,6 +560,149 @@ def api_account_history_snapshot() -> dict[str, Any]:
 @app.get("/api/account-history")
 def api_account_history_list() -> dict[str, Any]:
     return {"items": account_history_store.load()}
+
+
+# ── 절세 참고 ────────────────────────────────────────────────────────────
+
+@app.get("/api/tax-summary")
+def api_tax_summary() -> dict[str, Any]:
+    """보유 종목별 "미실현" 손익 기준 절세 참고 정보 — 완전한 세금 계산이 아니다.
+
+    ⚠️ 스코프 한정: 이 프로젝트는 체결 내역 전체를 저장하지 않아 "올해 이미 실현한
+    손익 합계"를 추적할 방법이 없다. 그래서 여기서는 올해 실현손익을 0으로 두고
+    (realized_gains_krw=[]) "지금 이 보유 종목을 팔면 대략 이런 상황"만
+    `toss.tax.suggest_sell_for_tax()` 로 계산한다 — 실제로 올해 이미 실현한 손익이
+    있다면 공제 한도가 이미 일부 소진됐을 수 있으니 참고용으로만 볼 것(응답의 note 참고).
+
+    종목별 미실현 손익은 `profitLoss.amount` 필드 형태가 문서에 명확하지 않아 대신
+    확실히 문서화된 quantity/lastPrice/averagePurchasePrice 로 직접 계산한다
+    ((현재가 - 평단가) * 수량). 해외 종목은 원화 환산에 환율 조회가 필요한데, 실패하면
+    그 종목은 원화 환산값 없이 native 통화 금액만 내려준다.
+    """
+    try:
+        client = get_client()
+        holdings = account.get_holdings(client)
+        items = holdings.get("items", [])
+
+        exchange_rate: float | None = None
+        exchange_rate_error: str | None = None
+        try:
+            exchange_rate = market.get_exchange_rate(client)
+        except Exception as e:  # noqa: BLE001
+            exchange_rate_error = str(e)
+
+        rows: list[dict[str, Any]] = []
+        for it in items:
+            currency = str(it.get("currency") or "KRW").upper()
+            qty = _to_num(it.get("quantity"))
+            last = _to_num(it.get("lastPrice"))
+            avg = _to_num(it.get("averagePurchasePrice"))
+            gain_native = (last - avg) * qty if None not in (qty, last, avg) else None
+
+            if gain_native is None:
+                gain_krw = None
+            elif currency == "KRW":
+                gain_krw = gain_native
+            elif exchange_rate is not None:
+                gain_krw = gain_native * exchange_rate
+            else:
+                gain_krw = None
+
+            row: dict[str, Any] = {
+                "symbol": it.get("symbol"),
+                "name": it.get("name"),
+                "currency": currency,
+                "unrealized_gain_native": gain_native,
+                "unrealized_gain_krw": gain_krw,
+                "tax_hint": tax.suggest_sell_for_tax([], gain_krw) if gain_krw is not None else None,
+            }
+            rows.append(row)
+
+        return {
+            "items": rows,
+            "exchange_rate_usd_krw": exchange_rate,
+            "exchange_rate_error": exchange_rate_error,
+            "note": (
+                "이 정보는 현재 보유 종목의 '미실현' 손익만 기준으로 계산한 참고용 안내예요. "
+                "올해 이미 실현한 손익 합계는 반영하지 못했어요(체결 내역을 전부 저장하지 "
+                "않음) — 실제 세금 판단·신고는 세무사 또는 국세청(홈택스) 안내를 따르세요."
+            ),
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+# ── 리밸런싱 제안 ────────────────────────────────────────────────────────
+
+def _holdings_value_by_symbol(
+    items: list[dict[str, Any]], exchange_rate: float | None,
+) -> tuple[dict[str, float], list[str]]:
+    """보유 종목 리스트를 종목별 평가금액(원화 환산) dict 로 변환한다.
+
+    평가금액은 quantity × lastPrice 로 직접 계산한다 — /api/tax-summary 와 같은 이유로
+    항목별 marketValue 필드의 통화별 구조가 문서에 불명확해서다. 해외 종목은 환율로 원화
+    환산하고, 환율을 모르면(조회 실패) 원화 단일 통화 가정이 깨지므로 계산에서 제외한다
+    (제외된 심볼 목록도 함께 반환 — 안 그러면 "환율 조회 실패로 전량 매도 대상처럼
+    보이는" 상황을 사용자가 이유 없이 마주치게 된다).
+    """
+    result: dict[str, float] = {}
+    excluded: list[str] = []
+    for it in items:
+        symbol = it.get("symbol")
+        qty = _to_num(it.get("quantity"))
+        last = _to_num(it.get("lastPrice"))
+        if not symbol or qty is None or last is None:
+            continue
+        value_native = qty * last
+        currency = str(it.get("currency") or "KRW").upper()
+        if currency == "KRW":
+            value_krw = value_native
+        elif exchange_rate is not None:
+            value_krw = value_native * exchange_rate
+        else:
+            excluded.append(symbol)
+            continue
+        result[symbol] = result.get(symbol, 0.0) + value_krw
+    return result, excluded
+
+
+class RebalancePlanRequest(BaseModel):
+    target_weights: dict[str, float]
+    threshold_pct: float = 5.0
+
+
+@app.post("/api/rebalance-plan")
+def api_rebalance_plan(req: RebalancePlanRequest) -> dict[str, Any]:
+    """실제 계좌 보유 비중이 목표 비중에서 얼마나 벗어났는지 계산한다 — 제안만 하고 주문은 없다.
+
+    Hummingbot의 Inventory Skew 아이디어를 참고했지만, 여기서는 마켓메이킹 스프레드가 아니라
+    "실제 계좌"의 보유 종목 시가총액 비중을 목표 비중과 비교해 안내만 한다
+    (`toss.rebalance.compute_rebalance_plan` 참고 — 실주문 코드는 호출하지 않는다).
+    """
+    try:
+        client = get_client()
+        holdings = account.get_holdings(client)
+        items = holdings.get("items", [])
+
+        exchange_rate: float | None = None
+        try:
+            exchange_rate = market.get_exchange_rate(client)
+        except Exception:  # noqa: BLE001
+            exchange_rate = None
+
+        values, excluded = _holdings_value_by_symbol(items, exchange_rate)
+        plan = rebalance.compute_rebalance_plan(
+            values, req.target_weights, threshold_pct=req.threshold_pct,
+        )
+        if excluded:
+            plan["excluded_symbols"] = excluded
+            plan["note"] = (
+                f"환율 조회 실패로 {', '.join(excluded)} 은(는) 계산에서 제외됐어요 — "
+                "위 비중·제안은 이 종목들을 뺀 나머지 기준이에요."
+            )
+        return plan
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
 
 
 if __name__ == "__main__":

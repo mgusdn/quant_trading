@@ -6,6 +6,7 @@ test_mock.py 와 같은 방식(합성 데이터, 실행 스크립트 스타일)�
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 import tempfile
@@ -21,7 +22,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import account_history_store  # noqa: E402
 import app as appmod  # noqa: E402
 import watchlist_store  # noqa: E402
-from toss import TossClient, cache, market  # noqa: E402
+from toss import TossClient, account, cache, market  # noqa: E402
 from toss.config import Credentials  # noqa: E402
 
 
@@ -93,6 +94,21 @@ def test_health():
     print("✅ /api/health OK")
 
 
+def test_telegram_status_reflects_env_configuration():
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok", "TOSS_TELEGRAM_CHAT_ID": "1"}):
+        client = TestClient(appmod.app)
+        r = client.get("/api/telegram-status")
+    assert r.status_code == 200
+    assert r.json() == {"configured": True}
+
+    with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "", "TOSS_TELEGRAM_CHAT_ID": ""}):
+        client = TestClient(appmod.app)
+        r = client.get("/api/telegram-status")
+    assert r.status_code == 200
+    assert r.json() == {"configured": False}
+    print("✅ /api/telegram-status configured true/false OK")
+
+
 def test_backtest_ma_with_benchmark():
     with mock.patch.object(market, "get_all_candles", return_value=_bars()):
         client = TestClient(appmod.app)
@@ -120,6 +136,59 @@ def test_backtest_ma_trailing_stop_and_minute_interval():
     assert mocked.call_args.kwargs.get("interval") == "1m"
     print(f"✅ /api/backtest trailing_stop+interval=1m OK "
           f"(수익률 {body['result']['metrics']['total_return_pct']:+.2f}%)")
+
+
+def test_backtest_ma_new_exit_params_combo():
+    """trailing_take_profit/scale_out/guard 쿼리 파라미터 조합이 에러 없이 동작하는지 확인
+    (개별 로직 자체는 test_mock.py 에서 검증하고, 여기서는 웹 API 배선만 확인)."""
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
+        client = TestClient(appmod.app)
+        r = client.get("/api/backtest", params={
+            "symbol": "TEST", "strategy": "ma", "count": 300,
+            "trailing_take_profit": 3, "trailing_take_profit_activate": 5,
+            "scale_out_pct": 5, "scale_out_fraction": 0.5,
+            "guard_max_losses": 3, "guard_max_drawdown": 20,
+        })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["result"]["strategy"] == "ma"
+    print(f"✅ /api/backtest(ma) trailing_take_profit+scale_out+guard 파라미터 조합 OK "
+          f"(수익률 {body['result']['metrics']['total_return_pct']:+.2f}%)")
+
+
+def test_backtest_ma_dca_params():
+    """DCA 파라미터(position_pct<1과 함께)가 에러 없이 동작하는지, position_pct=1.0(기본값)과
+    같이 쓰면 400 으로 거부되는지 확인 — 개별 로직은 test_mock.py 에서 검증."""
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
+        client = TestClient(appmod.app)
+        r = client.get("/api/backtest", params={
+            "symbol": "TEST", "strategy": "ma", "count": 300, "position_pct": 0.5,
+            "dca_trigger": 5, "dca_fraction": 0.5, "dca_max_adds": 2,
+        })
+    assert r.status_code == 200
+    assert r.json()["result"]["strategy"] == "ma"
+
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
+        client = TestClient(appmod.app)
+        r_conflict = client.get("/api/backtest", params={
+            "symbol": "TEST", "strategy": "ma", "count": 300,  # position_pct 기본값 1.0
+            "dca_trigger": 5, "dca_fraction": 0.5, "dca_max_adds": 2,
+        })
+    assert r_conflict.status_code == 400, "position_pct=1.0(기본값)에서 DCA 쓰면 400 이어야 해요"
+    print("✅ /api/backtest(ma) DCA 파라미터 조합 OK + position_pct=1.0과 동시 사용 시 400 거부 OK")
+
+
+def test_signal_ma_guard_params_accepted():
+    with mock.patch.object(market, "get_all_candles", return_value=_bars(n=300)):
+        client = TestClient(appmod.app)
+        r = client.get("/api/signal", params={
+            "symbol": "TEST", "strategy": "ma", "short": 5, "long": 20,
+            "guard_max_losses": 3, "guard_max_drawdown": 20,
+        })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["action"] in ("BUY", "SELL", "HOLD")
+    print("✅ /api/signal(ma) guard_max_losses/guard_max_drawdown 파라미터 조합 OK")
 
 
 def test_backtest_invalid_interval_rejected():
@@ -208,6 +277,53 @@ def test_optimize_robust_all_strategies_return_ranked():
             assert len(r.json()["ranked"]) > 0, strategy
             assert "win_rate_pct" in r.json()["ranked"][0]
     print("✅ /api/optimize-robust 6개 전략 전부 ranked 반환 OK")
+
+
+def test_optimize_robust_grid_returns_full_grid_with_axes():
+    """/api/optimize-robust-grid 는 optimize-robust 와 달리 top 으로 잘라내지 않고
+    STRATEGY_PARAM_GRIDS 의 전체 조합을 axes 와 함께 반환해야 한다(히트맵용)."""
+    from toss import backtest
+
+    with mock.patch.object(market, "get_all_candles", return_value=_bars()):
+        client = TestClient(appmod.app)
+
+        r_ma = client.get("/api/optimize-robust-grid", params={
+            "symbol": "TEST", "strategy": "ma", "count": 1000,
+            "window_days": 252, "step_days": 126,
+        })
+        assert r_ma.status_code == 200, r_ma.text
+        body_ma = r_ma.json()
+        assert body_ma["axes"] == ["short_window", "long_window"]
+        ma_grid = backtest.STRATEGY_PARAM_GRIDS["ma"]
+        max_combos = sum(
+            1 for s in ma_grid["short_window"] for l in ma_grid["long_window"] if s < l
+        )
+        assert 0 < len(body_ma["ranked"]) <= max_combos
+        assert "short_window" in body_ma["ranked"][0]
+        assert "long_window" in body_ma["ranked"][0]
+
+        r_ibs = client.get("/api/optimize-robust-grid", params={
+            "symbol": "TEST", "strategy": "ibs", "count": 1000,
+            "window_days": 252, "step_days": 126,
+        })
+        assert r_ibs.status_code == 200, r_ibs.text
+        body_ibs = r_ibs.json()
+        assert body_ibs["axes"] == ["buy_threshold", "sell_threshold"]
+        ibs_grid = backtest.STRATEGY_PARAM_GRIDS["ibs"]
+        expected_ibs_combos = len(ibs_grid["buy_threshold"]) * len(ibs_grid["sell_threshold"])
+        assert len(body_ibs["ranked"]) == expected_ibs_combos
+
+    print("✅ /api/optimize-robust-grid ma/ibs 전체 격자 + axes 반환 OK")
+
+
+def test_optimize_robust_grid_rejects_portfolio_strategy():
+    """portfolio 는 배분 비중이라 2차원 격자 개념이 안 맞아 지원하지 않는다 (422 검증)."""
+    client = TestClient(appmod.app)
+    r = client.get("/api/optimize-robust-grid", params={
+        "symbol": "TEST", "strategy": "portfolio", "count": 1000,
+    })
+    assert r.status_code == 422
+    print("✅ /api/optimize-robust-grid portfolio 전략 거부(422) OK")
 
 
 def test_stresstest_rolling_windows():
@@ -332,6 +448,25 @@ def test_account_history_store_append_accumulates_and_trims():
     print("✅ account_history_store: 누적 저장 + max_entries 초과 시 오래된 것부터 삭제 OK")
 
 
+def test_account_history_store_same_day_overwrites_instead_of_accumulating():
+    """웹 콘솔은 새로고침할 때마다 스냅샷을 기록하므로(하루에도 여러 번), 같은 날짜 안에서는
+    새 항목을 추가하지 않고 마지막 항목을 최신 값으로 덮어써야 한다 — 안 그러면 max_entries
+    가정("하루 1번 기준 10년치")이 실제로는 훨씬 짧은 기간만 버티게 된다."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "account_history.json"
+        account_history_store.append({"timestamp": "2026-09-01T09:00:00+00:00", "profit_loss_rate": 0.01}, path=path)
+        items = account_history_store.append(
+            {"timestamp": "2026-09-01T15:00:00+00:00", "profit_loss_rate": 0.02}, path=path)
+        assert len(items) == 1
+        assert items[0]["profit_loss_rate"] == 0.02
+
+        items = account_history_store.append(
+            {"timestamp": "2026-09-02T09:00:00+00:00", "profit_loss_rate": 0.03}, path=path)
+        assert len(items) == 2
+        assert [i["timestamp"][:10] for i in items] == ["2026-09-01", "2026-09-02"]
+    print("✅ account_history_store: 같은 날짜 재기록 시 추가 대신 덮어쓰기 OK")
+
+
 def test_account_history_snapshot_endpoint_accumulates():
     """DEFAULT_PATH 는 함수 기본인자로 이미 바인딩돼 있어 모듈 속성만 바꿔선 안 먹힌다
     (watchlist 엔드포인트 테스트와 같은 이유로) — account_history_store.load/append 자체를
@@ -364,6 +499,175 @@ def test_account_history_snapshot_endpoint_accumulates():
     assert snap["profit_loss_rate"] == 0.05
     assert "timestamp" in snap
     print("✅ /api/account-history/snapshot 누적 + /api/account-history 조회 OK")
+
+
+def test_account_history_store_round_trips_market_value_krw_converted():
+    """market_value_krw_converted 는 선택 필드다 — 저장→로드 라운드트립에서 값이
+    그대로 보존돼야 한다(과거 기록에는 이 키가 없을 수도 있는 것과는 별개 관심사)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "account_history.json"
+        snapshot = {
+            "timestamp": "2026-09-02T09:00:00+00:00",
+            "market_value_krw": 1_000_000.0,
+            "market_value_usd": 700.0,
+            "market_value_krw_converted": 700.0 * 1400.0,
+            "profit_loss_rate": 0.05,
+        }
+        account_history_store.append(snapshot, path=path)
+        items = account_history_store.load(path=path)
+        assert items[0]["market_value_krw_converted"] == 980_000.0
+    print("✅ account_history_store: market_value_krw_converted 라운드트립 OK")
+
+
+def test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok():
+    """환율 조회(market.get_exchange_rate)는 항상 mock 처리 — 실제 네트워크 호출 금지."""
+    store: list[dict] = []
+
+    def fake_load():
+        return list(store)
+
+    def fake_append(snapshot):
+        store.append(snapshot)
+        return list(store)
+
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(account_history_store, "load", side_effect=fake_load), \
+         mock.patch.object(account_history_store, "append", side_effect=fake_append), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0):
+        client = TestClient(appmod.app)
+        r = client.post("/api/account-history/snapshot")
+
+    assert r.status_code == 200
+    snap = r.json()["items"][0]
+    assert snap["market_value_usd"] == 1000.0
+    assert snap["market_value_krw_converted"] == 1_400_000.0
+    print("✅ /api/account-history/snapshot: 환율 조회 성공 시 market_value_krw_converted 계산 OK")
+
+
+def test_account_history_snapshot_endpoint_survives_exchange_rate_failure():
+    """환율 조회가 실패해도(필드명 불확실성 등으로) 스냅샷 자체는 계속 저장돼야 한다."""
+    store: list[dict] = []
+
+    def fake_load():
+        return list(store)
+
+    def fake_append(snapshot):
+        store.append(snapshot)
+        return list(store)
+
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(account_history_store, "load", side_effect=fake_load), \
+         mock.patch.object(account_history_store, "append", side_effect=fake_append), \
+         mock.patch.object(market, "get_exchange_rate", side_effect=RuntimeError("환율 필드를 못 찾음")):
+        client = TestClient(appmod.app)
+        r = client.post("/api/account-history/snapshot")
+
+    assert r.status_code == 200
+    snap = r.json()["items"][0]
+    assert snap["market_value_usd"] == 1000.0
+    assert snap["market_value_krw_converted"] is None
+    print("✅ /api/account-history/snapshot: 환율 조회 실패해도 스냅샷은 저장 OK")
+
+
+def test_tax_summary_endpoint_computes_unrealized_gain_and_hint():
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0):
+        client = TestClient(appmod.app)
+        r = client.get("/api/tax-summary")
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["exchange_rate_usd_krw"] == 1400.0
+    assert body["exchange_rate_error"] is None
+    assert "note" in body and len(body["note"]) > 0
+    item = body["items"][0]
+    assert item["symbol"] == "005930"
+    # 고정값(홀딩 mock): quantity=1, lastPrice=80000, averagePurchasePrice=75000, currency 미지정→KRW
+    assert item["currency"] == "KRW"
+    assert item["unrealized_gain_native"] == 5000.0
+    assert item["unrealized_gain_krw"] == 5000.0
+    assert item["tax_hint"]["would_be_taxable"] is False
+    print("✅ /api/tax-summary: 미실현 손익 계산 + 절세 안내 OK")
+
+
+def test_tax_summary_endpoint_reports_exchange_rate_error_without_failing():
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(market, "get_exchange_rate", side_effect=RuntimeError("환율 필드를 못 찾음")):
+        client = TestClient(appmod.app)
+        r = client.get("/api/tax-summary")
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["exchange_rate_usd_krw"] is None
+    assert body["exchange_rate_error"] is not None
+    # 보유 종목이 KRW 라 환율 실패와 무관하게 손익 계산은 그대로 된다.
+    assert body["items"][0]["unrealized_gain_krw"] == 5000.0
+    print("✅ /api/tax-summary: 환율 조회 실패해도 200 응답 + 에러 사유 노출 OK")
+
+
+def test_rebalance_plan_endpoint_computes_suggestions():
+    """고정값(홀딩 mock): 005930 quantity=1, lastPrice=80000 → 평가금액 80,000원(KRW)뿐.
+    목표 50/50 이면 005930 은 과다보유(SELL), 069500 은 아직 안 산 종목(BUY) 제안이 나와야 한다."""
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0):
+        client = TestClient(appmod.app)
+        r = client.post("/api/rebalance-plan",
+                         json={"target_weights": {"005930": 0.5, "069500": 0.5}})
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total_value"] == 80_000.0
+    assert body["current_weights"]["005930"] == 100.0
+    assert body["current_weights"]["069500"] == 0.0
+    by_symbol = {s["symbol"]: s for s in body["suggestions"]}
+    assert by_symbol["005930"]["action"] == "SELL"
+    assert by_symbol["005930"]["amount"] == 40_000.0
+    assert by_symbol["069500"]["action"] == "BUY"
+    assert by_symbol["069500"]["amount"] == 40_000.0
+    print("✅ /api/rebalance-plan: 과다/과소 보유 종목 리밸런싱 제안 계산 OK")
+
+
+def test_rebalance_plan_endpoint_rejects_target_weights_not_summing_to_one():
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0):
+        client = TestClient(appmod.app)
+        r = client.post("/api/rebalance-plan",
+                         json={"target_weights": {"005930": 0.4, "069500": 0.4}})
+
+    assert r.status_code == 400
+    assert "1.0" in r.json()["detail"]
+    print("✅ /api/rebalance-plan: target_weights 합이 1.0이 아니면 400 OK")
+
+
+def test_rebalance_plan_excludes_symbols_when_exchange_rate_unavailable():
+    """환율 조회가 실패하면 해외(비 KRW) 종목은 계산에서 빠지는데, 그 사실이 응답에
+    excluded_symbols/note 로 남아야 한다 — 자기점검 중 발견: 안 남기면 "왜 갑자기
+    전량 매도 대상으로 나오지" 하고 사용자가 이유 없이 헷갈리게 된다."""
+    fake_holdings = {
+        "items": [
+            {"symbol": "005930", "quantity": "1", "lastPrice": "80000", "currency": "KRW"},
+            {"symbol": "AAPL", "quantity": "2", "lastPrice": "200", "currency": "USD"},
+        ],
+    }
+    fake_client = _fake_toss_client()
+    with mock.patch.object(appmod, "_client", fake_client), \
+         mock.patch.object(account, "get_holdings", return_value=fake_holdings), \
+         mock.patch.object(market, "get_exchange_rate", side_effect=RuntimeError("환율 조회 실패")):
+        client = TestClient(appmod.app)
+        r = client.post("/api/rebalance-plan", json={"target_weights": {"005930": 1.0}})
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["excluded_symbols"] == ["AAPL"]
+    assert "AAPL" in body["note"]
+    assert body["total_value"] == 80_000.0, "AAPL 은 제외되고 005930 평가금액만 잡혀야 해요"
+    print("✅ /api/rebalance-plan: 환율 조회 실패 시 해외 종목 제외 + excluded_symbols 안내 OK")
 
 
 def test_stocks_search_endpoint():
@@ -423,8 +727,12 @@ def test_watchlist_crud_endpoints():
 
 if __name__ == "__main__":
     test_health()
+    test_telegram_status_reflects_env_configuration()
     test_backtest_ma_with_benchmark()
     test_backtest_ma_trailing_stop_and_minute_interval()
+    test_backtest_ma_new_exit_params_combo()
+    test_backtest_ma_dca_params()
+    test_signal_ma_guard_params_accepted()
     test_backtest_invalid_interval_rejected()
     test_backtest_portfolio_has_correlations()
     test_backtest_invalid_strategy_rejected()
@@ -432,6 +740,8 @@ if __name__ == "__main__":
     test_backtest_regime_index_reports_coverage()
     test_backtest_regime_index_unsupported_strategy_rejected()
     test_optimize_robust_all_strategies_return_ranked()
+    test_optimize_robust_grid_returns_full_grid_with_axes()
+    test_optimize_robust_grid_rejects_portfolio_strategy()
     test_stresstest_rolling_windows()
     test_stresstest_single_strategy_filter()
     test_signal_all_strategies()
@@ -442,7 +752,16 @@ if __name__ == "__main__":
     test_watchlist_store_load_missing_file_returns_empty()
     test_account_history_store_load_missing_file_returns_empty()
     test_account_history_store_append_accumulates_and_trims()
+    test_account_history_store_same_day_overwrites_instead_of_accumulating()
     test_account_history_snapshot_endpoint_accumulates()
+    test_account_history_store_round_trips_market_value_krw_converted()
+    test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok()
+    test_account_history_snapshot_endpoint_survives_exchange_rate_failure()
+    test_tax_summary_endpoint_computes_unrealized_gain_and_hint()
+    test_tax_summary_endpoint_reports_exchange_rate_error_without_failing()
+    test_rebalance_plan_endpoint_computes_suggestions()
+    test_rebalance_plan_endpoint_rejects_target_weights_not_summing_to_one()
+    test_rebalance_plan_excludes_symbols_when_exchange_rate_unavailable()
     test_stocks_search_endpoint()
     test_stocks_search_blank_query_skips_cache_lookup()
     test_watchlist_crud_endpoints()

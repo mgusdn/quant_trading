@@ -136,6 +136,62 @@ def get_index_candles(
     return result or {"candles": [], "nextBefore": None}
 
 
+def get_exchange_rate(client: TossClient, currency_pair: str = "USD/KRW") -> float:
+    """환율 조회. GET /api/v1/exchange-rate.
+
+    ⚠️ tossapiguide.md 에는 이 엔드포인트가 경로만 나와 있고(163번째 줄 근처) 요청
+    파라미터·응답 필드 예시가 없다("미국 주식 원화 환산 수익률은 /api/v1/exchange-rate
+    와 조합해서 직접 계산" — 394번째 줄 근처). 그래서 이 함수는 방어적으로 짠다:
+
+    - 요청은 다른 엔드포인트 관례(camelCase)를 따라 `currencyPair` 파라미터로 보낸다.
+    - 응답의 `result` 가 리스트({"result": [...]})로 오든 객체({"result": {...}})로 오든
+      둘 다 처리한다.
+    - 통화쌍을 나타내는 필드명 후보(`currencyPair`/`pair`/`symbol`)와 환율 값을 나타내는
+      필드명 후보(`rate`/`exchangeRate`/`price`)를 순서대로 시도한다.
+    - 후보를 전부 시도해도 값을 못 찾으면 조용히 0/1 같은 잘못된 값을 반환하지 않고
+      `RuntimeError` 로 명확히 실패시킨다(원본 응답 일부를 메시지에 포함).
+
+    실제 필드명은 tossapiguide.md 에 없으므로 사용자가 로컬에서 `python main.py`
+    (또는 이 함수를 직접) 한 번 호출해 실제 응답을 확인한 뒤, 필요하면 위 후보
+    리스트를 조정해야 한다.
+    """
+    data = client.get("/api/v1/exchange-rate", params={"currencyPair": currency_pair})
+    result = data.get("result") if isinstance(data, dict) else data
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(result, list):
+        candidates = [r for r in result if isinstance(r, dict)]
+    elif isinstance(result, dict):
+        candidates = [result]
+
+    pair_keys = ("currencyPair", "pair", "symbol")
+    rate_keys = ("rate", "exchangeRate", "price")
+
+    row: dict[str, Any] | None = None
+    if len(candidates) == 1:
+        row = candidates[0]
+    else:
+        for c in candidates:
+            if any(c.get(pk) == currency_pair for pk in pair_keys):
+                row = c
+                break
+
+    if row is not None:
+        for rk in rate_keys:
+            v = row.get(rk)
+            if v is not None:
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    continue
+
+    raise RuntimeError(
+        f"환율 응답에서 {currency_pair} 값을 찾지 못했어요 — 응답 필드명이 예상(예: "
+        f"currencyPair/pair/symbol, rate/exchangeRate/price)과 다를 수 있어요. "
+        f"원본 응답 일부: {str(data)[:300]}"
+    )
+
+
 def get_all_index_candles(
     client: TossClient,
     index_symbol: str,
