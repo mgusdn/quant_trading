@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 from calendar import monthrange
@@ -21,6 +22,7 @@ OPERATING_POLICY_VERSION = 3
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 MIN_DISTINCT_RISKY_RETURNS = 6
+PLACEHOLDER_SOURCE_HOSTS = {"example.com", "example.org", "example.net", "invalid", "test"}
 GOAL_TARGET_BASES = ("today", "future_nominal")
 ACCOUNT_SCOPE_TOLERANCE_PCT = 5.0
 MAX_EVIDENCE_LAG_MONTHS = 3
@@ -847,7 +849,7 @@ def build_large_allocation_readiness(
     )
     evidence_integrity = historical_evidence.get("evidence_integrity", {})
     integrity_status = evidence_integrity.get("status", "missing")
-    integrity_ready = integrity_status == "traceable_observed"
+    integrity_ready = integrity_status == "documented_observed"
     integrity_blocked = integrity_status in {"hypothetical", "suspicious"}
     integrity_detail = str(
         evidence_integrity.get("message")
@@ -1332,6 +1334,8 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "data_quality": "missing",
         "source_name": None,
         "source_url": None,
+        "asset_sources": {},
+        "dataset_sha256": None,
         "evidence_kind": "unverified",
         "evaluation_basis": "unavailable",
         "evaluated_weights": None,
@@ -1353,6 +1357,10 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "status": "missing",
             "meets_large_allocation_standard": False,
             "source_url_valid": False,
+            "asset_sources_complete": False,
+            "asset_source_issues": [
+                "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처가 필요해요."
+            ],
             "unique_return_counts": {asset: 0 for asset in ASSET_CLASSES},
             "all_asset_series_identical": False,
             "message": "실제 관측 자료 여부와 추적 가능한 웹 출처를 아직 확인하지 않았어요.",
@@ -1418,25 +1426,109 @@ def _parse_month(value: Any) -> tuple[int, int]:
     return parsed.year, parsed.month
 
 
+def _is_public_https_url(value: Any) -> bool:
+    """문서화용 URL이 명백한 로컬·사설·예시 주소가 아닌 공개 HTTPS 형태인지 본다.
+
+    DNS나 원문을 조회하지 않으므로 주소의 실제 존재나 원자료의 정확성을 인증하지 않는다.
+    """
+    raw = str(value or "").strip()
+    try:
+        parsed = urlparse(raw)
+        hostname = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not hostname or parsed.username or parsed.password:
+        return False
+    if (
+        hostname == "localhost"
+        or hostname.endswith(".localhost")
+        or hostname.endswith(".local")
+        or hostname in PLACEHOLDER_SOURCE_HOSTS
+        or any(hostname.endswith(f".{host}") for host in PLACEHOLDER_SOURCE_HOSTS)
+    ):
+        return False
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return "." in hostname
+    return not (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_unspecified
+        or address.is_multicast
+    )
+
+
+def _normalize_asset_sources(
+    asset_sources: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """자산군별 시계열 문서를 정규화하고 큰 비중 근거에 필요한 누락을 설명한다."""
+    raw_sources = asset_sources if isinstance(asset_sources, dict) else {}
+    normalized: dict[str, dict[str, str]] = {}
+    issues: list[str] = []
+    for asset in ASSET_CLASSES:
+        raw = raw_sources.get(asset)
+        if not isinstance(raw, dict):
+            issues.append(f"{ASSET_LABELS[asset]} 시계열 이름과 출처가 없어요.")
+            continue
+        series_name = str(raw.get("series_name") or "").strip()
+        source_url = str(raw.get("source_url") or "").strip()
+        if not series_name:
+            issues.append(f"{ASSET_LABELS[asset]} 시계열 이름이 없어요.")
+        if not _is_public_https_url(source_url):
+            issues.append(
+                f"{ASSET_LABELS[asset]} 출처는 예시·로컬·사설 주소가 아닌 공개 HTTPS URL이어야 해요."
+            )
+        if series_name or source_url:
+            normalized[asset] = {
+                "series_name": series_name,
+                "source_url": source_url,
+            }
+    return normalized, issues
+
+
+def _dataset_sha256(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+) -> str:
+    """월과 자산군 수익률만 정규화해 동일 자료를 재현 비교할 데이터 지문을 만든다."""
+    canonical_rows = [
+        {
+            "month": f"{month_key[0]:04d}-{month_key[1]:02d}",
+            **{asset: asset_returns[asset] for asset in ASSET_CLASSES},
+        }
+        for month_key, asset_returns in parsed_rows
+    ]
+    encoded = json.dumps(
+        canonical_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _assess_evidence_integrity(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     *,
     evidence_kind: str,
     source_url: str,
+    asset_sources: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """수익률 자료가 큰 비중 판단에 쓸 최소한의 출처·형태 조건을 갖췄는지 본다.
 
     이 검사는 원자료의 진위를 인증하지 않는다. 사용자가 실제 관측 자료라고 명시했고,
-    출처를 다시 찾을 수 있으며, 명백히 상수이거나 모든 자산군이 복제된 입력이 아닌지만
-    확인해 합성·가공 자료가 큰 비중 게이트를 여는 것을 막는다.
+    자산군별 출처를 다시 찾을 수 있으며, 명백히 상수이거나 모든 자산군이 복제된 입력이
+    아닌지만 확인한다. 데이터 지문은 동일한 입력인지 재현할 수 있게 하지만 전자서명이나
+    원자료 인증은 아니다.
     """
     normalized_kind = str(evidence_kind or "unverified").strip().lower()
     if normalized_kind not in {"unverified", "observed", "hypothetical"}:
         raise ValueError("evidence_kind 는 observed 또는 hypothetical 이어야 해요.")
 
     normalized_url = str(source_url or "").strip()
-    parsed_url = urlparse(normalized_url)
-    source_url_valid = parsed_url.scheme in {"http", "https"} and bool(parsed_url.netloc)
+    source_url_valid = _is_public_https_url(normalized_url)
+    normalized_asset_sources, asset_source_issues = _normalize_asset_sources(asset_sources)
+    asset_sources_complete = not asset_source_issues
+    dataset_sha256 = _dataset_sha256(parsed_rows)
     unique_return_counts = {
         asset: len({round(asset_returns[asset], 8) for _, asset_returns in parsed_rows})
         for asset in ASSET_CLASSES
@@ -1459,11 +1551,12 @@ def _assess_evidence_integrity(
             "합성·가정·모델 자료는 분석 연습에는 사용할 수 있지만 실제 관측 손실 증거가 아니므로 "
             "큰 비중 판단에는 사용하지 않아요."
         )
-    elif normalized_kind != "observed" or not source_url_valid:
+    elif normalized_kind != "observed" or not asset_sources_complete:
         status = "unverified"
         message = (
-            "실제 관측 자료라고 구분하고 다시 확인할 수 있는 http(s) 웹 출처를 입력해야 "
-            "큰 비중 판단 근거로 검토할 수 있어요."
+            (asset_source_issues[0] + " " if asset_source_issues else "")
+            + "실제 관측 자료는 주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처를 "
+            "기록해야 큰 비중 판단 근거로 검토할 수 있어요."
         )
     elif all_asset_series_identical or not risky_series_vary:
         status = "suspicious"
@@ -1479,16 +1572,20 @@ def _assess_evidence_integrity(
             + "해 실제 시장 관측 자료 형태로 보기 어려워요. 원자료 열과 단위를 다시 확인하세요."
         )
     else:
-        status = "traceable_observed"
+        status = "documented_observed"
         message = (
-            "실제 관측 자료라는 사용자 구분, 웹 출처, 자산군별 최소 변동 형태를 확인했어요. "
-            "원자료의 진위·정확성이나 미래 재현성을 독립 인증한 것은 아니에요."
+            "주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처, 데이터 지문을 기록했어요. "
+            "원자료 내용을 내려받아 대조하거나 진위·정확성을 독립 인증한 것은 아니에요."
         )
 
     return {
         "status": status,
-        "meets_large_allocation_standard": status == "traceable_observed",
+        "meets_large_allocation_standard": status == "documented_observed",
         "source_url_valid": source_url_valid,
+        "asset_sources_complete": asset_sources_complete,
+        "asset_source_issues": asset_source_issues,
+        "asset_sources": normalized_asset_sources,
+        "dataset_sha256": dataset_sha256,
         "unique_return_counts": unique_return_counts,
         "all_asset_series_identical": all_asset_series_identical,
         "message": message,
@@ -1740,6 +1837,7 @@ def analyze_total_return_history(
     return_currency: str,
     evidence_kind: str = "unverified",
     source_url: str = "",
+    asset_sources: dict[str, Any] | None = None,
     evaluation_basis: str = "provided_target",
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
@@ -1844,6 +1942,7 @@ def analyze_total_return_history(
         parsed_rows,
         evidence_kind=evidence_kind,
         source_url=source_url,
+        asset_sources=asset_sources,
     )
 
     balances = {asset: target_weights[asset] / 100 for asset in ASSET_CLASSES}
@@ -2010,6 +2109,8 @@ def analyze_total_return_history(
         "data_quality": "sufficient" if status == "analyzed" else "limited",
         "source_name": str(source_name).strip(),
         "source_url": str(source_url or "").strip() or None,
+        "asset_sources": evidence_integrity["asset_sources"],
+        "dataset_sha256": evidence_integrity["dataset_sha256"],
         "evidence_kind": str(evidence_kind or "unverified").strip().lower(),
         "evaluation_basis": evaluation_basis,
         "evaluated_weights": {
@@ -2060,8 +2161,9 @@ def analyze_total_return_history(
             "1·3·5·10년 결과는 서로 겹치는 월별 구간이라 독립적인 시험 횟수가 아니에요. "
             f"큰 비중 근거에는 최신 완료월보다 최대 {maximum_data_lag_months}개월 늦은 자료까지만 "
             "사용하며 이 최신성 문턱은 수익 보장 기준이 아닌 갱신 누락 방지 규칙이에요. "
-            "자료 형태 검사는 원자료 진위를 인증하지 않으며, 과거 성과는 미래 수익이나 "
-            "최대손실을 보장하지 않아요."
+            "자산군별 공개 HTTPS 출처와 데이터 지문은 재현·추적을 위한 기록일 뿐 원문을 "
+            "자동 대조하거나 진위를 인증하지 않으며, 과거 성과는 미래 수익이나 최대손실을 "
+            "보장하지 않아요."
         ),
     }
 

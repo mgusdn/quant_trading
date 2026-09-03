@@ -1,6 +1,7 @@
 import type {
   AccountHistoryResponse,
   AccountItem,
+  AssetClass,
   BacktestResponse,
   BriefFetchResponse,
   BriefResponse,
@@ -106,6 +107,10 @@ export const api = {
     source_name: string
     source_url: string
     evidence_kind: "observed" | "hypothetical"
+    asset_sources: Partial<Record<AssetClass, {
+      series_name: string
+      source_url: string
+    }>>
     return_currency: "KRW" | "USD"
     includes_distributions: true
     rows: PortfolioTotalReturnRow[]

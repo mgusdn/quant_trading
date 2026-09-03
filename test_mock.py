@@ -780,6 +780,27 @@ def _portfolio_observed_like_rows(count=132, *, start_year=2015, start_month=9):
     return rows
 
 
+def _portfolio_asset_sources():
+    return {
+        "equity": {
+            "series_name": "VT 월별 총수익",
+            "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
+        },
+        "bond": {
+            "series_name": "BND 월별 총수익",
+            "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/bnd",
+        },
+        "gold": {
+            "series_name": "IAU 월별 총수익",
+            "source_url": "https://www.ishares.com/us/products/239561/ishares-gold-trust-fund",
+        },
+        "cash": {
+            "series_name": "SGOV 월별 총수익",
+            "source_url": "https://www.ishares.com/us/products/314116/ishares-0-3-month-treasury-bond-etf",
+        },
+    }
+
+
 def test_portfolio_total_return_history_describes_observed_risk_and_guards_capital():
     rows = _portfolio_total_return_rows()
     for asset in portfolio.ASSET_CLASSES:
@@ -963,7 +984,8 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
 
     copied = portfolio.analyze_total_return_history(
         _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["moderate"],
-        evidence_kind="observed", source_url="https://example.com/returns", **base_options,
+        evidence_kind="observed", source_url="https://www.portfoliovisualizer.com/",
+        asset_sources=_portfolio_asset_sources(), **base_options,
     )
     assert copied["evidence_integrity"]["status"] == "suspicious"
     assert copied["evidence_integrity"]["all_asset_series_identical"] is True
@@ -972,18 +994,67 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     observed = portfolio.analyze_total_return_history(
         _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
         portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
-        source_url="https://example.com/returns", **base_options,
+        source_url="https://www.portfoliovisualizer.com/",
+        asset_sources=_portfolio_asset_sources(), **base_options,
     )
     integrity = observed["evidence_integrity"]
-    assert integrity["status"] == "traceable_observed"
+    assert integrity["status"] == "documented_observed"
     assert integrity["source_url_valid"] is True
+    assert integrity["asset_sources_complete"] is True
     assert integrity["meets_large_allocation_standard"] is True
+    assert len(observed["dataset_sha256"]) == 64
     assert all(
         integrity["unique_return_counts"][asset] >= portfolio.MIN_DISTINCT_RISKY_RETURNS
         for asset in ("equity", "bond", "gold")
     )
     assert "독립 인증한 것은 아니" in integrity["message"]
-    print("✅ portfolio evidence integrity: 합성·출처 없음·복제 시계열 큰 비중 근거 차단 OK")
+
+    invalid_sources = _portfolio_asset_sources()
+    invalid_sources["cash"] = {
+        "series_name": "예시 현금 시계열",
+        "source_url": "https://example.com/cash",
+    }
+    invalid = portfolio.analyze_total_return_history(
+        _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+        portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+        asset_sources=invalid_sources, **base_options,
+    )
+    assert invalid["evidence_integrity"]["status"] == "unverified"
+    assert invalid["evidence_integrity"]["asset_sources_complete"] is False
+    assert any("현금 출처" in issue for issue in invalid["evidence_integrity"]["asset_source_issues"])
+
+    for rejected_url in (
+        "http://data.example.kr/cash",
+        "https://localhost/cash",
+        "https://127.0.0.1/cash",
+        "https://10.0.0.1/cash",
+    ):
+        rejected_sources = _portfolio_asset_sources()
+        rejected_sources["cash"] = {
+            "series_name": "거부 대상 현금 시계열",
+            "source_url": rejected_url,
+        }
+        rejected = portfolio.analyze_total_return_history(
+            _portfolio_observed_like_rows(120, start_year=2016, start_month=9),
+            portfolio.BASE_ALLOCATIONS["moderate"], evidence_kind="observed",
+            asset_sources=rejected_sources, **base_options,
+        )
+        assert rejected["evidence_integrity"]["status"] == "unverified", rejected_url
+
+    reversed_rows = list(reversed(_portfolio_observed_like_rows(120, start_year=2016, start_month=9)))
+    same_data = portfolio.analyze_total_return_history(
+        reversed_rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        evidence_kind="observed", asset_sources=_portfolio_asset_sources(), **base_options,
+    )
+    assert same_data["dataset_sha256"] == observed["dataset_sha256"]
+    changed_rows = _portfolio_observed_like_rows(120, start_year=2016, start_month=9)
+    changed_rows[0]["equity"] += 0.01
+    changed = portfolio.analyze_total_return_history(
+        changed_rows, portfolio.BASE_ALLOCATIONS["moderate"],
+        evidence_kind="observed", asset_sources=_portfolio_asset_sources(), **base_options,
+    )
+    assert changed["dataset_sha256"] != observed["dataset_sha256"]
+    print("✅ portfolio evidence integrity: 자산군별 공개 출처·자료 형태·데이터 지문 검증 OK")
 
 
 def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts():
@@ -1188,7 +1259,8 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
 
     history = portfolio.analyze_total_return_history(
         _portfolio_observed_like_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
-        source_name="관측형 검증", source_url="https://example.com/returns",
+        source_name="관측형 검증", source_url="https://www.portfoliovisualizer.com/",
+        asset_sources=_portfolio_asset_sources(),
         evidence_kind="observed", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
@@ -1224,7 +1296,8 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
 
     suspicious_history = portfolio.analyze_total_return_history(
         _portfolio_total_return_rows(), portfolio.BASE_ALLOCATIONS["aggressive"],
-        source_name="복제된 입력", source_url="https://example.com/returns",
+        source_name="복제된 입력", source_url="https://www.portfoliovisualizer.com/",
+        asset_sources=_portfolio_asset_sources(),
         evidence_kind="observed", includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=4_000_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),

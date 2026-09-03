@@ -972,6 +972,27 @@ def _portfolio_observed_like_evidence_rows(
     return rows
 
 
+def _portfolio_asset_sources():
+    return {
+        "equity": {
+            "series_name": "VT 월별 총수익",
+            "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
+        },
+        "bond": {
+            "series_name": "BND 월별 총수익",
+            "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/bnd",
+        },
+        "gold": {
+            "series_name": "IAU 월별 총수익",
+            "source_url": "https://www.ishares.com/us/products/239561/ishares-gold-trust-fund",
+        },
+        "cash": {
+            "series_name": "SGOV 월별 총수익",
+            "source_url": "https://www.ishares.com/us/products/314116/ishares-0-3-month-treasury-bond-etf",
+        },
+    }
+
+
 def test_portfolio_store_round_trip_and_review_date():
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "profile.json"
@@ -1039,8 +1060,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
     payload = {
         "source_name": "관측형 테스트 월별 총수익률",
-        "source_url": "https://example.com/monthly-total-returns",
+        "source_url": "https://www.portfoliovisualizer.com/",
         "evidence_kind": "observed",
+        "asset_sources": _portfolio_asset_sources(),
         "return_currency": "KRW",
         "includes_distributions": True,
         "rows": _portfolio_observed_like_evidence_rows(120),
@@ -1055,7 +1077,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 200, response.text
     evidence_body = response.json()["evidence"]
     assert evidence_body["data_quality"] == "sufficient"
-    assert evidence_body["evidence_integrity"]["status"] == "traceable_observed"
+    assert evidence_body["evidence_integrity"]["status"] == "documented_observed"
+    assert evidence_body["evidence_integrity"]["asset_sources_complete"] is True
+    assert len(evidence_body["dataset_sha256"]) == 64
     assert [row["risk_level"] for row in evidence_body["allocation_comparison"]] == [
         "defensive", "moderate", "aggressive",
     ]
@@ -1067,6 +1091,31 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert "자동 선택" in evidence_body["comparison_note"]
     assert captured["includes_distributions"] is True and "saved_at" in captured
     fetch.assert_not_called()
+
+    missing_asset_sources = {**payload, "asset_sources": {}}
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=missing_asset_sources,
+        )
+    assert response.status_code == 400
+    assert "주식 시계열" in response.json()["detail"]
+
+    placeholder_source = {
+        **payload,
+        "asset_sources": {
+            **payload["asset_sources"],
+            "cash": {
+                "series_name": "예시 현금 자료",
+                "source_url": "https://example.com/cash",
+            },
+        },
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=placeholder_source,
+        )
+    assert response.status_code == 400
+    assert "현금 출처" in response.json()["detail"]
 
     rejected = dict(payload)
     rejected["includes_distributions"] = False
@@ -1184,7 +1233,8 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
     )
     evidence = {
         "source_name": "관측형 구매력 검사", "return_currency": "KRW",
-        "source_url": "https://example.com/monthly-total-returns",
+        "source_url": "https://www.portfoliovisualizer.com/",
+        "asset_sources": _portfolio_asset_sources(),
         "evidence_kind": "observed", "includes_distributions": True,
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
@@ -1213,6 +1263,7 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
     payload = {
         "source_name": evidence["source_name"],
         "source_url": evidence["source_url"],
+        "asset_sources": evidence["asset_sources"],
         "evidence_kind": "observed", "return_currency": "KRW",
         "includes_distributions": True, "rows": evidence["rows"],
     }
@@ -1550,7 +1601,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
         "source_name": "관측형 안정 경로", "return_currency": "KRW",
-        "source_url": "https://example.com/monthly-total-returns",
+        "source_url": "https://www.portfoliovisualizer.com/",
+        "asset_sources": _portfolio_asset_sources(),
         "evidence_kind": "observed",
         "includes_distributions": True,
         "rows": _portfolio_observed_like_evidence_rows(),
@@ -1581,7 +1633,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
     assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
-    assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "traceable_observed"
+    assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "documented_observed"
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
 
@@ -1644,7 +1696,8 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
         "source_name": "관측형 안정 경로", "return_currency": "KRW",
-        "source_url": "https://example.com/monthly-total-returns",
+        "source_url": "https://www.portfoliovisualizer.com/",
+        "asset_sources": _portfolio_asset_sources(),
         "evidence_kind": "observed",
         "includes_distributions": True,
         "rows": _portfolio_observed_like_evidence_rows(),
@@ -1691,7 +1744,8 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
     evidence_rows[60]["equity"] = -40.0
     evidence = {
         "source_name": "관측형 최종비중 검사", "return_currency": "KRW",
-        "source_url": "https://example.com/monthly-total-returns",
+        "source_url": "https://www.portfoliovisualizer.com/",
+        "asset_sources": _portfolio_asset_sources(),
         "evidence_kind": "observed", "includes_distributions": True,
         "rows": evidence_rows, "saved_at": "2026-09-04T10:00:00+09:00",
     }
@@ -1704,6 +1758,7 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
     strategic_history = portfolio.analyze_total_return_history(
         evidence_rows, strategic, source_name=evidence["source_name"],
         source_url=evidence["source_url"], evidence_kind="observed",
+        asset_sources=evidence["asset_sources"],
         includes_distributions=True, return_currency="KRW",
         investable_assets_krw=10_000_000, max_loss_budget_krw=3_500_000,
         declared_loss_tolerance="over_25", as_of=date(2026, 9, 4),
@@ -1741,7 +1796,8 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
         evidence_rows[60][asset] = -50.0
     evidence = {
         "source_name": "관측형 손실 경로", "return_currency": "KRW",
-        "source_url": "https://example.com/monthly-total-returns",
+        "source_url": "https://www.portfoliovisualizer.com/",
+        "asset_sources": _portfolio_asset_sources(),
         "evidence_kind": "observed",
         "includes_distributions": True, "rows": evidence_rows,
         "saved_at": "2026-09-04T10:00:00+09:00",

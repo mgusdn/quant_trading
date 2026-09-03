@@ -730,10 +730,16 @@ class PortfolioTotalReturnRow(BaseModel):
     cash: float
 
 
+class PortfolioAssetSource(BaseModel):
+    series_name: str = Field(min_length=1, max_length=120)
+    source_url: str = Field(min_length=1, max_length=500)
+
+
 class PortfolioEvidenceRequest(BaseModel):
     source_name: str = Field(min_length=1, max_length=120)
     source_url: str = Field(default="", max_length=500)
     evidence_kind: Literal["observed", "hypothetical"] = "hypothetical"
+    asset_sources: dict[AssetClass, PortfolioAssetSource] = Field(default_factory=dict)
     return_currency: Literal["KRW", "USD"]
     includes_distributions: Literal[True]
     rows: list[PortfolioTotalReturnRow]
@@ -788,6 +794,7 @@ def _portfolio_evidence_analysis(
             source_name=raw.get("source_name", ""),
             source_url=raw.get("source_url", ""),
             evidence_kind=raw.get("evidence_kind", "unverified"),
+            asset_sources=raw.get("asset_sources", {}),
             evaluation_basis="final_target",
             includes_distributions=raw.get("includes_distributions") is True,
             return_currency=raw.get("return_currency", ""),
@@ -895,6 +902,7 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             source_name=payload["source_name"],
             source_url=payload.get("source_url", ""),
             evidence_kind=payload["evidence_kind"],
+            asset_sources=payload.get("asset_sources", {}),
             evaluation_basis="final_target",
             includes_distributions=payload["includes_distributions"],
             return_currency=payload["return_currency"],
@@ -905,6 +913,14 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             goal_monthly_contribution_krw=saved.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved.get("horizon_years") or 0) * 12,
         )
+        if (
+            payload["evidence_kind"] == "observed"
+            and not analysis["evidence_integrity"]["asset_sources_complete"]
+        ):
+            issues = analysis["evidence_integrity"]["asset_source_issues"]
+            raise ValueError(
+                str(issues[0] if issues else "관측 자료의 자산군별 출처를 확인하세요.")
+            )
         analysis["allocation_comparison"] = portfolio.compare_base_allocation_history(
             payload["rows"],
             selected_risk_level=assessment["confirmed_risk_level"],

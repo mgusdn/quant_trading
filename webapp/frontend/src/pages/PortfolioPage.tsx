@@ -56,7 +56,27 @@ const EVIDENCE_INTEGRITY_LABEL = {
   unverified: "출처 확인 필요",
   hypothetical: "합성자료 · 연습 전용",
   suspicious: "자료 형태 재확인",
-  traceable_observed: "실측 출처 형식 확인",
+  traceable_observed: "기존 출처 기록 보완 필요",
+  documented_observed: "자산군별 출처 기록",
+}
+
+type EvidenceAssetSources = Record<AssetClass, { series_name: string; source_url: string }>
+
+const EMPTY_EVIDENCE_ASSET_SOURCES: EvidenceAssetSources = {
+  equity: { series_name: "", source_url: "" },
+  bond: { series_name: "", source_url: "" },
+  gold: { series_name: "", source_url: "" },
+  cash: { series_name: "", source_url: "" },
+}
+
+function evidenceAssetSourcesFromPlan(plan: PortfolioPlanResponse): EvidenceAssetSources {
+  return Object.fromEntries(ASSET_ORDER.map((asset) => [
+    asset,
+    {
+      series_name: plan.historical_evidence.asset_sources[asset]?.series_name ?? "",
+      source_url: plan.historical_evidence.asset_sources[asset]?.source_url ?? "",
+    },
+  ])) as EvidenceAssetSources
 }
 
 const DEFAULT_PROFILE: PortfolioProfile = {
@@ -360,6 +380,9 @@ export function PortfolioPage() {
   const [evidenceSource, setEvidenceSource] = useState("")
   const [evidenceSourceUrl, setEvidenceSourceUrl] = useState("")
   const [evidenceKind, setEvidenceKind] = useState<"" | "observed" | "hypothetical">("")
+  const [evidenceAssetSources, setEvidenceAssetSources] = useState<EvidenceAssetSources>(
+    EMPTY_EVIDENCE_ASSET_SOURCES,
+  )
   const [evidenceCurrency, setEvidenceCurrency] = useState<"KRW" | "USD">("KRW")
   const [evidenceConfirmed, setEvidenceConfirmed] = useState(false)
   const evidenceFileInput = useRef<HTMLInputElement>(null)
@@ -372,6 +395,7 @@ export function PortfolioPage() {
     setEvidenceSourceUrl(next.historical_evidence.source_url ?? "")
     setEvidenceKind(next.historical_evidence.evidence_kind === "unverified"
       ? "" : next.historical_evidence.evidence_kind)
+    setEvidenceAssetSources(evidenceAssetSourcesFromPlan(next))
     setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
   }
 
@@ -398,6 +422,7 @@ export function PortfolioPage() {
               setEvidenceSourceUrl(next.historical_evidence.source_url ?? "")
               setEvidenceKind(next.historical_evidence.evidence_kind === "unverified"
                 ? "" : next.historical_evidence.evidence_kind)
+              setEvidenceAssetSources(evidenceAssetSourcesFromPlan(next))
               setEvidenceCurrency(next.historical_evidence.return_currency ?? "KRW")
             }
           } catch (e) {
@@ -476,6 +501,13 @@ export function PortfolioPage() {
 
   const saveEvidence = async () => {
     if (!evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed) return
+    if (evidenceKind === "observed" && ASSET_ORDER.some((asset) => (
+      !evidenceAssetSources[asset].series_name.trim()
+      || !evidenceAssetSources[asset].source_url.trim()
+    ))) {
+      setError("실제 관측 자료는 주식·채권·금·현금 각각의 시계열 이름과 공개 HTTPS 출처가 필요해요.")
+      return
+    }
     setWorking(true)
     setError(null)
     try {
@@ -484,6 +516,7 @@ export function PortfolioPage() {
         source_name: evidenceSource.trim(),
         source_url: evidenceSourceUrl.trim(),
         evidence_kind: evidenceKind,
+        asset_sources: evidenceKind === "observed" ? evidenceAssetSources : {},
         return_currency: evidenceCurrency,
         includes_distributions: true,
         rows,
@@ -520,6 +553,10 @@ export function PortfolioPage() {
 
   const allReviewChecksPassed = Object.values(reviewChecks).every(Boolean)
   const needsPolicyBaseline = (plan?.adherence.policy_records ?? 0) === 0
+  const evidenceAssetSourcesComplete = evidenceKind !== "observed" || ASSET_ORDER.every((asset) => (
+    Boolean(evidenceAssetSources[asset].series_name.trim())
+    && Boolean(evidenceAssetSources[asset].source_url.trim())
+  ))
 
   return (
     <div className="page-enter">
@@ -812,6 +849,36 @@ export function PortfolioPage() {
                 )}
               </div>
             )}
+            {(Object.keys(plan.historical_evidence.asset_sources).length > 0
+              || plan.historical_evidence.dataset_sha256) && (
+              <div className="evidence-provenance">
+                <strong>{Object.keys(plan.historical_evidence.asset_sources).length > 0
+                  ? "자산군별 시계열 기록" : "입력 데이터 지문"}</strong>
+                {Object.keys(plan.historical_evidence.asset_sources).length > 0 && (
+                  <div className="evidence-provenance-grid">
+                    {ASSET_ORDER.map((asset) => {
+                      const source = plan.historical_evidence.asset_sources[asset]
+                      if (!source) return null
+                      return (
+                        <div key={asset}>
+                          <span>{ASSET_LABEL[asset]}</span>
+                          <b>{source.series_name || "시계열 이름 없음"}</b>
+                          {source.source_url.startsWith("https://")
+                            ? <a href={source.source_url} target="_blank" rel="noreferrer">출처 열기</a>
+                            : <small>공개 HTTPS 출처 필요</small>}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+                {plan.historical_evidence.dataset_sha256 && (
+                  <code title={plan.historical_evidence.dataset_sha256}>
+                    데이터 SHA-256 · {plan.historical_evidence.dataset_sha256}
+                  </code>
+                )}
+                <small>출처 기록과 지문은 재현을 돕지만 원문 내용의 진위·정확성을 자동 인증하지 않습니다.</small>
+              </div>
+            )}
             <div className={`historical-guard ${plan.historical_evidence.evidence_integrity.meets_large_allocation_standard
               ? "within_observed_history"
               : plan.historical_evidence.evidence_integrity.status === "hypothetical"
@@ -979,6 +1046,38 @@ export function PortfolioPage() {
                   onChange={(event) => setEvidenceFile(event.target.files?.[0] ?? null)} />
               </div>
             </div>
+            {evidenceKind === "observed" && (
+              <div className="evidence-asset-sources">
+                <div className="stability-title">
+                  <strong>자산군별 관측 시계열 출처</strong>
+                  <span>각 열이 어떤 공개 시계열에서 왔는지 기록</span>
+                </div>
+                {ASSET_ORDER.map((asset) => (
+                  <div className="evidence-asset-source-row" key={asset}>
+                    <strong>{ASSET_LABEL[asset]}</strong>
+                    <label>
+                      <span>시계열 이름</span>
+                      <input value={evidenceAssetSources[asset].series_name}
+                        placeholder={`${ASSET_LABEL[asset]} 월별 총수익 시계열`}
+                        onChange={(event) => setEvidenceAssetSources((current) => ({
+                          ...current,
+                          [asset]: { ...current[asset], series_name: event.target.value },
+                        }))} />
+                    </label>
+                    <label>
+                      <span>공개 HTTPS 출처</span>
+                      <input type="url" value={evidenceAssetSources[asset].source_url}
+                        placeholder="https://…"
+                        onChange={(event) => setEvidenceAssetSources((current) => ({
+                          ...current,
+                          [asset]: { ...current[asset], source_url: event.target.value },
+                        }))} />
+                    </label>
+                  </div>
+                ))}
+                <div className="hint">페이지 주소를 기록하며 서버가 원문을 다운로드하거나 수익률 값과 대조하지는 않습니다.</div>
+              </div>
+            )}
             <label className="portfolio-check">
               <input type="checkbox" checked={evidenceConfirmed}
                 onChange={(event) => setEvidenceConfirmed(event.target.checked)} />
@@ -988,10 +1087,10 @@ export function PortfolioPage() {
               CSV 형식: month,equity,bond,gold,cash · 월은 YYYY-MM, 수익률은 1.2 또는 -3.4처럼 % 단위
             </div>
             <div className="surface-note warning-note" style={{ marginTop: 8 }}>
-              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 다시 확인 가능한 웹 출처, 자산군별 최소 변동 형태가 모두 필요합니다.</span>
+              <span className="surface-note-dot" /><span>합성자료는 계산 연습에만 사용합니다. 큰 비중 검토에는 실제 관측자료 구분, 네 자산군 각각의 공개 HTTPS 출처, 데이터 지문, 자산군별 최소 변동 형태가 모두 필요합니다.</span>
             </div>
             <div className="btn-row" style={{ marginTop: 12 }}>
-              <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed}
+              <button className="btn" disabled={working || !evidenceFile || !evidenceSource.trim() || !evidenceKind || !evidenceConfirmed || !evidenceAssetSourcesComplete}
                 onClick={saveEvidence}>CSV 검증하고 저장</button>
               {plan.historical_evidence.status !== "missing" && (
                 <button className="btn btn-secondary" disabled={working} onClick={clearEvidence}>검증 데이터 지우기</button>
