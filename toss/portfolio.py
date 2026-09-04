@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 16
+OPERATING_POLICY_VERSION = 17
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1046,6 +1046,7 @@ def operating_policy_methodology() -> dict[str, Any]:
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
+            "current_connected_account_required_for_large_allocation": True,
             "current_unrealized_loss_guard": {
                 "source": "toss_holdings_item_profit_loss_amount_after_cost",
                 "summary_reconciliation": "per_currency_before_fx_required",
@@ -3292,6 +3293,96 @@ def build_account_reference_loss_guard(
     }
 
 
+def _account_pilot_gate_state(
+    account_pilot: dict[str, Any] | None,
+) -> tuple[bool, bool, str]:
+    """실계좌 파일럿의 통과·즉시차단·설명을 하나의 규칙으로 만든다."""
+    pilot_status = (
+        str(account_pilot.get("status") or "baseline_needed")
+        if account_pilot else "baseline_needed"
+    )
+    pilot_loss_breach = bool(
+        account_pilot and account_pilot.get("current_policy_loss_breach")
+    )
+    pilot_ready = bool(
+        account_pilot and account_pilot.get("meets_large_allocation_standard")
+        and not pilot_loss_breach
+    )
+    pilot_blocked = pilot_loss_breach or pilot_status in {
+        "invalid", "allocation_deviation", "large_cash_flow_unvalued",
+        "loss_limit_exceeded",
+    }
+    if pilot_loss_breach and account_pilot is not None:
+        breach_drawdown = account_pilot.get("loss_breach_drawdown_pct")
+        breach_ceiling = account_pilot.get("loss_breach_ceiling_pct")
+        breach_summary = (
+            f"실계좌 손실감시 낙폭 {float(breach_drawdown):.1f}%가 적용 기준 "
+            f"{float(breach_ceiling):.1f}%를 넘었어요. "
+            if breach_drawdown is not None and breach_ceiling is not None else
+            "실계좌 손실감시에서 적용 손실 기준을 이미 넘었어요. "
+        )
+        detail = breach_summary + str(
+            account_pilot.get("message")
+            or "비중 확대를 멈추고 프로필과 위험등급을 재평가하세요."
+        )
+    else:
+        detail = str(
+            account_pilot.get("message")
+            if account_pilot else
+            "실계좌 기준점과 외부 입·출금을 분리한 12개월 관찰이 필요해요."
+        )
+    return pilot_ready, pilot_blocked, detail
+
+
+def add_unavailable_account_checks_to_large_allocation_readiness(
+    readiness: dict[str, Any],
+    account_pilot: dict[str, Any] | None,
+    *,
+    reason: str,
+) -> dict[str, Any]:
+    """현재 계좌를 조회하지 못해도 큰 비중 필수 검사를 삭제하지 않는다."""
+    pilot_ready, pilot_blocked, pilot_detail = _account_pilot_gate_state(account_pilot)
+    account_criteria = [
+        {
+            "id": "account_connection",
+            "label": "현재 토스 계좌 검증",
+            "status": "pending",
+            "detail": reason,
+        },
+        {
+            "id": "account_pilot",
+            "label": "실계좌 12개월 파일럿",
+            "status": "passed" if pilot_ready else ("blocked" if pilot_blocked else "pending"),
+            "detail": pilot_detail,
+        },
+    ]
+    criteria = [*readiness.get("criteria", []), *account_criteria]
+    result = {
+        **readiness,
+        "criteria": criteria,
+        "checks_passed": sum(
+            1 for criterion in criteria if criterion.get("status") == "passed"
+        ),
+        "checks_total": len(criteria),
+        "can_consider_large_allocation": False,
+    }
+    if readiness.get("status") == "blocked":
+        return result
+    if pilot_blocked:
+        result.update({
+            "status": "blocked",
+            "headline": "실계좌 파일럿의 손실 기록을 먼저 재확인하세요",
+            "next_action": pilot_detail,
+        })
+    elif readiness.get("status") == "eligible_for_review":
+        result.update({
+            "status": "evidence_needed",
+            "headline": "큰 비중 전에 현재 계좌 검증이 필요해요",
+            "next_action": reason,
+        })
+    return result
+
+
 def add_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     scope_guard: dict[str, Any],
@@ -3353,38 +3444,14 @@ def add_account_checks_to_large_allocation_readiness(
         concentration_guard.get("message")
         or "개별 종목이 전체 투자 가능 자산의 10%를 넘는지 확인해야 해요."
     )
-    pilot_required = account_pilot is not None
-    pilot_status = str(account_pilot.get("status") or "baseline_needed") if account_pilot else "baseline_needed"
-    pilot_loss_breach = bool(
-        account_pilot and account_pilot.get("current_policy_loss_breach")
-    )
-    pilot_ready = bool(
-        account_pilot and account_pilot.get("meets_large_allocation_standard")
-        and not pilot_loss_breach
-    )
-    pilot_blocked = pilot_loss_breach or pilot_status in {
-        "invalid", "allocation_deviation", "large_cash_flow_unvalued",
-        "loss_limit_exceeded",
-    }
-    if pilot_loss_breach and account_pilot is not None:
-        breach_drawdown = account_pilot.get("loss_breach_drawdown_pct")
-        breach_ceiling = account_pilot.get("loss_breach_ceiling_pct")
-        breach_summary = (
-            f"실계좌 손실감시 낙폭 {float(breach_drawdown):.1f}%가 적용 기준 "
-            f"{float(breach_ceiling):.1f}%를 넘었어요. "
-            if breach_drawdown is not None and breach_ceiling is not None else
-            "실계좌 손실감시에서 적용 손실 기준을 이미 넘었어요. "
-        )
-        pilot_detail = breach_summary + str(
-            account_pilot.get("message") or "비중 확대를 멈추고 프로필과 위험등급을 재평가하세요."
-        )
-    else:
-        pilot_detail = str(
-            account_pilot.get("message")
-            if account_pilot else
-            "실계좌 기준점과 외부 입·출금을 분리한 12개월 관찰이 필요해요."
-        )
+    pilot_ready, pilot_blocked, pilot_detail = _account_pilot_gate_state(account_pilot)
     account_criteria = [
+        {
+            "id": "account_connection",
+            "label": "현재 토스 계좌 검증",
+            "status": "passed",
+            "detail": "이 응답에서 토스 계좌를 새로 조회했어요.",
+        },
         {
             "id": "account_scope",
             "label": "연결 계좌 분석 범위",
@@ -3430,12 +3497,12 @@ def add_account_checks_to_large_allocation_readiness(
             "status": "passed" if concentration_ready else "blocked",
             "detail": concentration_detail,
         },
-        *([{
+        {
             "id": "account_pilot",
             "label": "실계좌 12개월 파일럿",
             "status": "passed" if pilot_ready else ("blocked" if pilot_blocked else "pending"),
             "detail": pilot_detail,
-        }] if pilot_required else []),
+        },
     ]
     criteria = [*readiness.get("criteria", []), *account_criteria]
     result = {
@@ -3464,7 +3531,7 @@ def add_account_checks_to_large_allocation_readiness(
             "headline": "실계좌 파일럿의 비중·현금흐름·손실 기록을 먼저 재확인하세요",
             "next_action": pilot_detail,
         })
-    elif pilot_required and not pilot_ready and readiness.get("status") == "eligible_for_review":
+    elif not pilot_ready and readiness.get("status") == "eligible_for_review":
         result.update({
             "status": "evidence_needed",
             "can_consider_large_allocation": False,

@@ -727,13 +727,14 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
+    assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m16-")
+    assert methodology_fingerprint.startswith("m17-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c16-")
+    assert core_methodology_fingerprint.startswith("c17-")
     assert pilot_methodology_fingerprint.startswith("pm17-")
-    assert policy_fingerprint.startswith("v16-")
+    assert policy_fingerprint.startswith("v17-")
     assert pilot_fingerprint.startswith("p17-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -2823,9 +2824,13 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     allowed = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean,
     )
-    assert allowed["status"] == "eligible_for_review"
-    assert allowed["can_consider_large_allocation"] is True
-    assert allowed["checks_passed"] == allowed["checks_total"] == 6
+    assert allowed["status"] == "evidence_needed"
+    assert allowed["can_consider_large_allocation"] is False
+    assert allowed["checks_passed"] == 7
+    assert allowed["checks_total"] == 8
+    allowed_checks = {row["id"]: row for row in allowed["criteria"]}
+    assert allowed_checks["account_connection"]["status"] == "passed"
+    assert allowed_checks["account_pilot"]["status"] == "pending"
 
     pilot_pending = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean, {
@@ -2835,7 +2840,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pilot_pending["status"] == "evidence_needed"
     assert pilot_pending["can_consider_large_allocation"] is False
-    assert pilot_pending["checks_total"] == 7
+    assert pilot_pending["checks_total"] == 8
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
@@ -2894,7 +2899,46 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         },
     )
     assert pilot_allowed["status"] == "eligible_for_review"
-    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 7
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 8
+
+    disconnected = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
+        readiness, {
+            "status": "sufficient", "meets_large_allocation_standard": True,
+            "message": "12개월 관찰 완료",
+        }, reason="이번 조회에서는 현재 계좌를 확인하지 않았어요.",
+    )
+    disconnected_checks = {row["id"]: row for row in disconnected["criteria"]}
+    assert disconnected["status"] == "evidence_needed"
+    assert disconnected["can_consider_large_allocation"] is False
+    assert disconnected["checks_passed"] == 2 and disconnected["checks_total"] == 3
+    assert disconnected_checks["account_connection"]["status"] == "pending"
+    assert disconnected_checks["account_pilot"]["status"] == "passed"
+
+    disconnected_breach = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
+        readiness, {
+            "status": "loss_limit_exceeded", "meets_large_allocation_standard": False,
+            "message": "실계좌 손실 기준 초과",
+        }, reason="현재 계좌를 확인하지 못했어요.",
+    )
+    assert disconnected_breach["status"] == "blocked"
+    assert disconnected_breach["can_consider_large_allocation"] is False
+    assert "손실 기준 초과" in disconnected_breach["next_action"]
+
+    practice_readiness = {
+        **readiness,
+        "status": "practice_period",
+        "can_consider_large_allocation": False,
+        "headline": "준수 기록 관찰 중",
+        "next_action": "분기 점검을 이어가세요.",
+    }
+    disconnected_practice = (
+        portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
+            practice_readiness, None, reason="현재 계좌를 확인하지 못했어요.",
+        )
+    )
+    assert disconnected_practice["status"] == "practice_period"
+    assert disconnected_practice["can_consider_large_allocation"] is False
+    assert disconnected_practice["next_action"] == "분기 점검을 이어가세요."
 
     reference_over = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean, {

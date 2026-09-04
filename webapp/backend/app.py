@@ -2137,6 +2137,21 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_reference_loss_guard=account_analysis["reference_loss_guard"],
                 )
             )
+        else:
+            account_check_reason = (
+                "토스 계좌를 현재 검증하지 못했어요. 연결 설정을 확인하고 계좌를 포함해 "
+                "다시 조회하세요."
+                if include_account else
+                "이번 조회에서는 토스 계좌 검증을 생략했어요. 목표비중은 볼 수 있지만 "
+                "큰 비중 검토에는 현재 계좌 조회가 필요해요."
+            )
+            large_allocation_readiness = (
+                portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
+                    large_allocation_readiness,
+                    account_pilot,
+                    reason=account_check_reason,
+                )
+            )
         account_cash_krw: float | None = None
         required_cash_reserve_krw: float | None = None
         if (

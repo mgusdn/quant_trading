@@ -2930,7 +2930,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m16-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m17-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3081,8 +3081,9 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
         if row["id"].startswith("account_")
     }
     assert set(account_checks) == {
-        "account_scope", "account_loss", "account_reference_loss", "account_current_loss",
-        "account_classification", "account_concentration", "account_pilot",
+        "account_connection", "account_scope", "account_loss", "account_reference_loss",
+        "account_current_loss", "account_classification", "account_concentration",
+        "account_pilot",
     }
     assert all(
         row["status"] == "passed" for key, row in account_checks.items()
@@ -3420,9 +3421,13 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         )
     assert response.status_code == 200, response.text
     gate = response.json()["large_allocation_readiness"]
-    assert gate["status"] == "eligible_for_review"
-    assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 13
+    assert gate["status"] == "evidence_needed"
+    assert gate["can_consider_large_allocation"] is False
+    assert gate["checks_passed"] == 13
+    assert gate["checks_total"] == 15
+    no_account_checks = {row["id"]: row for row in gate["criteria"]}
+    assert no_account_checks["account_connection"]["status"] == "pending"
+    assert no_account_checks["account_pilot"]["status"] == "pending"
     assert response.json()["historical_evidence"]["forward_observation"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["forward_observation"]["observation_months"] >= 12
     assert response.json()["historical_evidence"]["forward_observation"]["meets_large_allocation_standard"] is True
@@ -3438,9 +3443,34 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert entry["status"] == "locked" and entry["options"] == []
     assert entry["portfolio_scope_amount_krw"] == 10_000_000
     assert entry["total_amount_krw"] == 2_000_000
-    assert entry["cash_check_status"] == "account_check_required"
-    assert "토스 계좌를 연결" in entry["message"]
+    assert entry["cash_check_status"] == "not_checked"
+    assert "현재 계좌 조회가 필요" in entry["message"]
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(appmod, "get_client", side_effect=RuntimeError("계좌 연결 실패")), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        failed_account_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert failed_account_response.status_code == 200, failed_account_response.text
+    failed_account_body = failed_account_response.json()
+    failed_account_gate = failed_account_body["large_allocation_readiness"]
+    failed_account_checks = {
+        row["id"]: row for row in failed_account_gate["criteria"]
+    }
+    assert failed_account_body["account"]["connected"] is False
+    assert failed_account_gate["status"] == "evidence_needed"
+    assert failed_account_gate["can_consider_large_allocation"] is False
+    assert failed_account_checks["account_connection"]["status"] == "pending"
+    assert failed_account_checks["account_pilot"]["status"] == "passed"
+    assert failed_account_body["entry_plan_comparison"]["status"] == "locked"
+    assert "계좌를 현재 검증하지 못" in failed_account_body["entry_plan_comparison"]["message"]
     create_order.assert_not_called()
 
     mismatched_evidence = json.loads(json.dumps(evidence))
@@ -3612,7 +3642,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 20
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 21
     assert any(
         row["id"] == "account_pilot" and row["status"] == "passed"
         for row in cash_limited_body["large_allocation_readiness"]["criteria"]
@@ -3786,8 +3816,9 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 18
-    assert concentrated_gate["checks_total"] == 20
+    assert concentrated_gate["checks_passed"] == 19
+    assert concentrated_gate["checks_total"] == 21
+    assert concentrated_checks["account_connection"] == "passed"
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_reference_loss"] == "passed"
