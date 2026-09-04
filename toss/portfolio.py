@@ -11,7 +11,7 @@ import json
 import math
 import random
 from calendar import monthrange
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from statistics import median, pstdev
 from typing import Any
 from urllib.parse import urlparse
@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 9
+OPERATING_POLICY_VERSION = 10
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -44,6 +44,9 @@ PATH_RESAMPLE_MDD_PERCENTILE = 90
 PATH_RESAMPLE_GOAL_PERCENTILE = 10
 PATH_DOMINANCE_BLOCK_PCT = 50.0
 MIN_FORWARD_OBSERVATION_MONTHS = 12
+ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
+ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
+ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -911,6 +914,15 @@ def operating_policy_methodology() -> dict[str, Any]:
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
+            "pilot": {
+                "return_method": "modified_dietz_estimate",
+                "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
+                "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
+                "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
+                "cash_flow_dates_required": True,
+                "policy_fingerprint_scoped": True,
+                "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
+            },
         },
         "protected_capital": {
             "stable_income_emergency_months": 3,
@@ -1307,6 +1319,317 @@ def assess_profile_freshness(
     }
 
 
+def _account_pilot_datetime(value: Any) -> datetime:
+    """저장된 관찰 시각을 UTC로 정규화한다."""
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("관찰 시각이 없어요.")
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("관찰 시각 형식이 올바르지 않아요.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _account_pilot_local_date(value: Any) -> date:
+    """현금흐름일 대조에 쓸 기록지의 현지 날짜를 보존한다."""
+    raw = str(value or "").strip()
+    try:
+        return date.fromisoformat(raw[:10])
+    except ValueError as exc:
+        raise ValueError("관찰 시각 형식이 올바르지 않아요.") from exc
+
+
+def analyze_account_pilot(
+    observations: list[dict[str, Any]] | None,
+    current_policy_fingerprint: str,
+    *,
+    declared_loss_ceiling_pct: float | None = None,
+    loss_budget_ceiling_pct: float | None = None,
+    required_intervals: int = ACCOUNT_PILOT_REQUIRED_INTERVALS,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """외부 현금흐름을 분리한 실계좌 월 관찰을 분석한다.
+
+    관찰 사이의 수익률은 현금흐름 발생일에 가중치를 두는 Modified Dietz
+    추정치다. 입·출금 시점마다 정확한 평가액을 남긴 TWR이 아니며 GIPS
+    준수·감사 성과로 표현하지 않는다. 정책 지문이 다른 기록은 현재 파일럿에
+    섞지 않는다.
+    """
+    if not str(current_policy_fingerprint or "").strip():
+        raise ValueError("현재 운용정책 지문이 필요해요.")
+    if required_intervals < 1:
+        raise ValueError("required_intervals는 1 이상이어야 해요.")
+    ceilings: list[float] = []
+    declared_ceiling = None
+    budget_ceiling = None
+    for raw_ceiling, label in (
+        (declared_loss_ceiling_pct, "선언 손실 한도"),
+        (loss_budget_ceiling_pct, "원화 손실예산 비율"),
+    ):
+        if raw_ceiling is None:
+            continue
+        normalized = float(raw_ceiling)
+        if not math.isfinite(normalized) or normalized <= 0:
+            raise ValueError(f"{label}는 유한한 0 초과 비율이어야 해요.")
+        ceilings.append(normalized)
+        if label == "선언 손실 한도":
+            declared_ceiling = normalized
+        else:
+            budget_ceiling = normalized
+    ceiling = min(ceilings) if ceilings else None
+
+    stored = observations if isinstance(observations, list) else []
+    matching: list[tuple[datetime, date, dict[str, Any]]] = []
+    invalid_records = 0
+    for item in stored:
+        if not isinstance(item, dict):
+            invalid_records += 1
+            continue
+        if str(item.get("policy_fingerprint") or "") != current_policy_fingerprint:
+            continue
+        try:
+            matching.append((
+                _account_pilot_datetime(item.get("recorded_at")),
+                _account_pilot_local_date(item.get("recorded_at")),
+                item,
+            ))
+        except ValueError:
+            invalid_records += 1
+    matching.sort(key=lambda row: row[0])
+    today = as_of or date.today()
+    common = {
+        "policy_fingerprint": current_policy_fingerprint,
+        "required_intervals": required_intervals,
+        "required_observations": required_intervals + 1,
+        "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
+        "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
+        "stored_observations": len(stored),
+        "excluded_policy_observations": sum(
+            1 for item in stored
+            if isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "") != current_policy_fingerprint
+        ),
+        "invalid_records": invalid_records,
+        "return_method": "modified_dietz_estimate",
+        "research_url": (
+            "https://www.gipsstandards.org/standards/gips-standards-for-firms/"
+            "gips-standards-handbook-for-firms/"
+        ),
+        "methodology_note": (
+            "외부 입·출금의 금액과 날짜를 분리한 Modified Dietz 월간 추정치예요. "
+            "입·출금 직전·직후마다 계좌를 평가하는 정확한 TWR보다 오차가 클 수 있고, "
+            "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요."
+        ),
+        "guarantee_boundary": (
+            "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
+            "성과가 아니에요. 12개월을 채우거나 과거 수익이 나도 미래 수익·원금·최대손실은 보장되지 않아요."
+        ),
+    }
+    if not matching:
+        return {
+            **common,
+            "status": "baseline_needed",
+            "meets_large_allocation_standard": False,
+            "current_policy_observations": 0,
+            "valid_intervals": 0,
+            "current_interval_streak": 0,
+            "latest_recorded_at": None,
+            "earliest_next_observation_date": None,
+            "observation_due_date": None,
+            "is_stale": False,
+            "cumulative_return_pct": None,
+            "max_drawdown_pct": None,
+            "declared_loss_ceiling_pct": declared_ceiling,
+            "loss_budget_ceiling_pct": budget_ceiling,
+            "effective_loss_ceiling_pct": ceiling,
+            "intervals": [],
+            "latest_interval_status": "baseline_needed",
+            "message": (
+                "토스 계좌의 첫 기준점을 기록하세요. 첫 기록은 수익률이 아니며, 이후 월별 "
+                "평가액과 그 사이의 외부 입·출금을 대조하는 시작점이에요."
+            ),
+        }
+
+    interval_rows: list[dict[str, Any]] = []
+    baseline_errors: list[str] = []
+    first_item = matching[0][2]
+    if first_item.get("cash_flows_confirmed") is not True:
+        baseline_errors.append("첫 기준점의 외부 현금흐름 확인이 필요해요.")
+    if first_item.get("external_cash_flows") not in (None, []):
+        baseline_errors.append("첫 기준점에는 이전 구간의 입·출금을 넣을 수 없어요.")
+    try:
+        baseline_value = float(first_item.get("total_value_krw"))
+        if not math.isfinite(baseline_value) or baseline_value <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        baseline_errors.append("첫 기준점 계좌 평가액이 0보다 큰 유한한 금액이어야 해요.")
+
+    for (_start_at, start_on, start), (_end_at, end_on, end) in zip(matching, matching[1:]):
+        errors: list[str] = []
+        duration_days = (end_on - start_on).days
+        if not ACCOUNT_PILOT_MIN_INTERVAL_DAYS <= duration_days <= ACCOUNT_PILOT_MAX_INTERVAL_DAYS:
+            errors.append(
+                f"관찰 간격 {duration_days}일은 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}~"
+                f"{ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일 범위가 아니에요."
+            )
+        if end.get("cash_flows_confirmed") is not True:
+            errors.append("구간의 모든 외부 입·출금을 확인해야 해요.")
+        try:
+            beginning_value = float(start.get("total_value_krw"))
+            ending_value = float(end.get("total_value_krw"))
+            if (
+                not math.isfinite(beginning_value) or beginning_value <= 0
+                or not math.isfinite(ending_value) or ending_value < 0
+            ):
+                raise ValueError
+        except (TypeError, ValueError):
+            beginning_value = 0.0
+            ending_value = 0.0
+            errors.append("구간 시작·종료 계좌 평가액이 올바르지 않아요.")
+
+        flows = end.get("external_cash_flows") or []
+        if not isinstance(flows, list):
+            flows = []
+            errors.append("외부 입·출금 목록 형식이 올바르지 않아요.")
+        cash_flow_total = 0.0
+        weighted_cash_flow = 0.0
+        for flow in flows:
+            if not isinstance(flow, dict):
+                errors.append("외부 입·출금 항목 형식이 올바르지 않아요.")
+                continue
+            try:
+                occurred_on = date.fromisoformat(str(flow.get("occurred_on") or ""))
+                amount = float(flow.get("amount_krw"))
+                if not math.isfinite(amount) or amount == 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append("입·출금 날짜와 0이 아닌 유한한 금액을 확인하세요.")
+                continue
+            if not start_on < occurred_on <= end_on:
+                errors.append("입·출금일은 이전 관찰일 다음부터 현재 관찰일까지여야 해요.")
+                continue
+            cash_flow_total += amount
+            if duration_days > 0:
+                remaining_days = (end_on - occurred_on).days
+                weighted_cash_flow += amount * remaining_days / duration_days
+
+        return_pct: float | None = None
+        if not errors:
+            denominator = beginning_value + weighted_cash_flow
+            if denominator <= 0:
+                errors.append("현금흐름 가중 후 시작 자본이 0 이하라 수익률을 계산할 수 없어요.")
+            else:
+                interval_return = (
+                    ending_value - beginning_value - cash_flow_total
+                ) / denominator
+                if not math.isfinite(interval_return) or interval_return < -1:
+                    errors.append("계좌 가치와 현금흐름을 재확인하세요. 유효한 수익률을 계산할 수 없어요.")
+                else:
+                    return_pct = round(interval_return * 100, 6)
+        interval_rows.append({
+            "period_from": start_on.isoformat(),
+            "period_to": end_on.isoformat(),
+            "duration_days": duration_days,
+            "status": "valid" if not errors else "invalid",
+            "return_pct": return_pct,
+            "beginning_value_krw": int(round(beginning_value)),
+            "ending_value_krw": int(round(ending_value)),
+            "external_cash_flow_krw": int(round(cash_flow_total)),
+            "error": errors[0] if errors else None,
+        })
+
+    trailing_valid: list[dict[str, Any]] = []
+    for row in interval_rows:
+        if row["status"] == "valid":
+            trailing_valid.append(row)
+        else:
+            trailing_valid = []
+    wealth = 1.0
+    peak = 1.0
+    max_drawdown_pct = 0.0
+    for row in trailing_valid:
+        wealth *= 1 + float(row["return_pct"]) / 100
+        peak = max(peak, wealth)
+        if peak > 0:
+            max_drawdown_pct = max(max_drawdown_pct, (peak - wealth) / peak * 100)
+
+    _latest_at, latest_on, latest_item = matching[-1]
+    latest_age_days = (today - latest_on).days
+    stale = latest_age_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
+    future_dated = latest_age_days < 0
+    current_streak = len(trailing_valid)
+    loss_exceeded = (
+        ceiling is not None and current_streak > 0
+        and max_drawdown_pct > ceiling + 1e-9
+    )
+    enough = current_streak >= required_intervals and not stale and not future_dated
+    latest_interval_status = (
+        "baseline" if len(matching) == 1 else str(interval_rows[-1]["status"])
+    )
+    if baseline_errors or invalid_records or future_dated or latest_interval_status == "invalid":
+        status = "invalid"
+        message = (
+            baseline_errors[0] if baseline_errors else
+            "저장된 관찰에 시각 형식 오류가 있어요." if invalid_records else
+            "관찰일이 미래입니다. 시스템 날짜를 확인하세요." if future_dated else
+            str(interval_rows[-1].get("error") or "최신 관찰 구간을 재확인하세요.")
+        )
+    elif stale:
+        status = "stale"
+        message = (
+            f"마지막 관찰 후 {latest_age_days}일이 지났어요. 현재 계좌 가치와 "
+            "그 사이 외부 입·출금을 확인해 새 관찰을 남기세요."
+        )
+    elif loss_exceeded:
+        status = "loss_limit_exceeded"
+        message = (
+            f"현재 정책의 실계좌 관찰 최대낙폭 {max_drawdown_pct:.1f}%가 "
+            f"적용 손실 기준 {ceiling:.1f}%를 넘었어요. 비중 확대를 멈추고 프로필을 재평가하세요."
+        )
+    elif enough:
+        status = "sufficient"
+        message = (
+            f"현재 정책으로 연속 {current_streak}개 월간 구간을 관찰했어요. "
+            "이는 실제 운용 기록이지 미래 안정성 인증은 아니에요."
+        )
+    else:
+        status = "observing"
+        message = (
+            f"현재 정책의 유효한 월간 구간은 연속 {current_streak}/{required_intervals}개예요. "
+            "수익의 크기로 판단하지 말고 같은 방법으로 관찰을 이어가세요."
+        )
+
+    return {
+        **common,
+        "status": status,
+        "meets_large_allocation_standard": status == "sufficient",
+        "current_policy_observations": len(matching),
+        "valid_intervals": sum(1 for row in interval_rows if row["status"] == "valid"),
+        "current_interval_streak": current_streak,
+        "latest_recorded_at": str(latest_item.get("recorded_at")),
+        "earliest_next_observation_date": (
+            latest_on + timedelta(days=ACCOUNT_PILOT_MIN_INTERVAL_DAYS)
+        ).isoformat(),
+        "observation_due_date": (
+            latest_on + timedelta(days=ACCOUNT_PILOT_MAX_INTERVAL_DAYS)
+        ).isoformat(),
+        "is_stale": stale,
+        "cumulative_return_pct": (
+            round((wealth - 1) * 100, 6) if current_streak else None
+        ),
+        "max_drawdown_pct": round(max_drawdown_pct, 6) if current_streak else None,
+        "declared_loss_ceiling_pct": declared_ceiling,
+        "loss_budget_ceiling_pct": budget_ceiling,
+        "effective_loss_ceiling_pct": ceiling,
+        "intervals": interval_rows,
+        "latest_interval_status": latest_interval_status,
+        "message": message,
+    }
+
+
 def build_large_allocation_readiness(
     assessment: dict[str, Any],
     stress_test: dict[str, Any],
@@ -1668,6 +1991,7 @@ def add_account_checks_to_large_allocation_readiness(
     account_loss_guard: dict[str, Any],
     current_loss_guard: dict[str, Any],
     account_analysis: dict[str, Any],
+    account_pilot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """계좌를 조회한 경우 큰 비중 게이트에 실제 보유구조 검사를 붙인다."""
     scope_ready = bool(scope_guard.get("can_use_account_amounts"))
@@ -1706,6 +2030,17 @@ def add_account_checks_to_large_allocation_readiness(
         concentration_guard.get("message")
         or "개별 종목이 전체 투자 가능 자산의 10%를 넘는지 확인해야 해요."
     )
+    pilot_required = account_pilot is not None
+    pilot_status = str(account_pilot.get("status") or "baseline_needed") if account_pilot else "baseline_needed"
+    pilot_ready = bool(
+        account_pilot and account_pilot.get("meets_large_allocation_standard")
+    )
+    pilot_blocked = pilot_status in {"invalid", "loss_limit_exceeded"}
+    pilot_detail = str(
+        account_pilot.get("message")
+        if account_pilot else
+        "실계좌 기준점과 외부 입·출금을 분리한 12개월 관찰이 필요해요."
+    )
     account_criteria = [
         {
             "id": "account_scope",
@@ -1743,6 +2078,12 @@ def add_account_checks_to_large_allocation_readiness(
             "status": "passed" if concentration_ready else "blocked",
             "detail": concentration_detail,
         },
+        *([{
+            "id": "account_pilot",
+            "label": "실계좌 12개월 파일럿",
+            "status": "passed" if pilot_ready else ("blocked" if pilot_blocked else "pending"),
+            "detail": pilot_detail,
+        }] if pilot_required else []),
     ]
     criteria = [*readiness.get("criteria", []), *account_criteria]
     result = {
@@ -1763,6 +2104,20 @@ def add_account_checks_to_large_allocation_readiness(
                 criterion["detail"] for criterion in account_criteria
                 if criterion["status"] == "blocked"
             ),
+        })
+    elif pilot_blocked:
+        result.update({
+            "status": "blocked",
+            "can_consider_large_allocation": False,
+            "headline": "실계좌 파일럿의 손실·기록을 먼저 재확인하세요",
+            "next_action": pilot_detail,
+        })
+    elif pilot_required and not pilot_ready and readiness.get("status") == "eligible_for_review":
+        result.update({
+            "status": "evidence_needed",
+            "can_consider_large_allocation": False,
+            "headline": "큰 비중 전에 실계좌 파일럿을 완료하세요",
+            "next_action": pilot_detail,
         })
     return result
 

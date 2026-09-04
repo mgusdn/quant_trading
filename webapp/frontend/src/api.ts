@@ -10,6 +10,9 @@ import type {
   OptimizeRobustGridResponse,
   OptimizeRobustResponse,
   PreviewOrder,
+  PortfolioAccountCashFlow,
+  PortfolioAccountObservation,
+  PortfolioAccountPilot,
   PortfolioPlanResponse,
   PortfolioHistoricalEvidence,
   PortfolioMarketSignalRow,
@@ -114,6 +117,15 @@ export const api = {
     putJson<PortfolioProfileResponse>("/api/portfolio-profile", profile),
   portfolioPlan: (includeAccount = true) =>
     getJson<PortfolioPlanResponse>("/api/portfolio-plan", { include_account: includeAccount }),
+  recordPortfolioAccountObservation: (value: {
+    cash_flows_confirmed: true
+    external_cash_flows: PortfolioAccountCashFlow[]
+    note: string
+  }) => postJson<{
+    observation: PortfolioAccountObservation
+    items: PortfolioAccountObservation[]
+    account_pilot: PortfolioAccountPilot
+  }>("/api/portfolio-account-observation", value),
   refreshPortfolioMarket: () =>
     postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
       "/api/portfolio-market/refresh", {},

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
@@ -27,6 +27,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware  # noqa: E402
 import account_history_store  # noqa: E402
 import brief  # noqa: E402
 import portfolio_evidence_store  # noqa: E402
+import portfolio_observation_store  # noqa: E402
 import portfolio_store  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, account, backtest, cache, market, notify_telegram, order, portfolio, rebalance, tax  # noqa: E402
@@ -740,6 +741,17 @@ class PortfolioReviewRequest(BaseModel):
     allocation_based_decisions: StrictBool
 
 
+class PortfolioExternalCashFlowRequest(BaseModel):
+    occurred_on: date
+    amount_krw: float = Field(allow_inf_nan=False)
+
+
+class PortfolioAccountObservationRequest(BaseModel):
+    cash_flows_confirmed: Literal[True]
+    external_cash_flows: list[PortfolioExternalCashFlowRequest] = Field(default_factory=list)
+    note: str = Field(default="", max_length=200)
+
+
 class PortfolioTotalReturnRow(BaseModel):
     month: str = Field(min_length=7, max_length=7)
     equity: float
@@ -1152,6 +1164,177 @@ def api_portfolio_evidence_clear() -> dict[str, Any]:
         raise api_error(e) from e
 
 
+def _account_pilot_loss_ceiling(profile: dict[str, Any]) -> float | None:
+    """설문의 수치화 가능한 손실 상한만 실계좌 낙폭 대조에 쓴다."""
+    return {
+        "up_to_10": 10.0,
+        "up_to_25": 25.0,
+        "over_25": None,
+    }.get(str(profile.get("max_loss_tolerance") or ""))
+
+
+def _account_pilot_budget_ceiling(profile: dict[str, Any]) -> float | None:
+    """원화 손실예산을 현재 투자 범위 대비 비율로 바꿔 관찰 낙폭과 맞춘다."""
+    principal = float(profile.get("investable_assets_krw") or 0)
+    loss_budget = float(profile.get("max_loss_budget_krw") or 0)
+    if principal <= 0 or loss_budget <= 0:
+        return None
+    return loss_budget / principal * 100
+
+
+def _account_pilot_analysis(
+    profile: dict[str, Any], policy_fingerprint: str,
+) -> dict[str, Any]:
+    return portfolio.analyze_account_pilot(
+        portfolio_observation_store.load(),
+        policy_fingerprint,
+        declared_loss_ceiling_pct=_account_pilot_loss_ceiling(profile),
+        loss_budget_ceiling_pct=_account_pilot_budget_ceiling(profile),
+    )
+
+
+@app.get("/api/portfolio-account-observations")
+def api_portfolio_account_observations() -> dict[str, Any]:
+    """현재 정책의 실계좌 파일럿과 로컬 관찰 원본을 보여준다."""
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        policy_fingerprint = portfolio.operating_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        return {
+            "items": portfolio_observation_store.load(),
+            "account_pilot": _account_pilot_analysis(saved, policy_fingerprint),
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.post("/api/portfolio-account-observation")
+def api_portfolio_account_observation(
+    request: PortfolioAccountObservationRequest,
+) -> dict[str, Any]:
+    """서버가 실제 계좌를 조회해 월 관찰을 기록한다.
+
+    클라이언트가 계좌 평가액을 보낼 수 없게 하고, 사용자는 이전 관찰 후
+    외부에서 넣거나 뺀 현금의 날짜·금액만 확인한다. 주문 API는 호출하지 않는다.
+    """
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        if assessment["status"] != "ready":
+            raise ValueError("투자 준비 항목을 해결한 뒤 실계좌 파일럿 기준점을 남기세요.")
+        market_regime = _load_market_regime()
+        allocation = portfolio.target_allocation(
+            assessment["confirmed_risk_level"], market_regime["regime"],
+        )
+        policy_fingerprint = portfolio.operating_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        stored = portfolio_observation_store.load()
+        current_policy_items = [
+            item for item in stored
+            if isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+        ]
+        payload = _model_dict(request)
+        external_cash_flows = []
+        for item in payload["external_cash_flows"]:
+            flow = _model_dict(item) if isinstance(item, BaseModel) else item
+            amount = float(flow["amount_krw"])
+            if amount == 0:
+                raise ValueError("외부 입·출금은 0이 아닌 금액으로 입력하세요.")
+            occurred_on = flow["occurred_on"]
+            external_cash_flows.append({
+                "occurred_on": (
+                    occurred_on.isoformat()
+                    if isinstance(occurred_on, date) else str(occurred_on)
+                ),
+                "amount_krw": amount,
+            })
+        if not current_policy_items and external_cash_flows:
+            raise ValueError("첫 기준점에는 이전 구간이 없으므로 외부 입·출금을 넣지 않아요.")
+
+        client = get_client()
+        holdings = account.get_holdings(client)
+        buying_krw = order.get_buying_power(client, "KRW")
+        buying_usd = order.get_buying_power(client, "USD")
+        try:
+            exchange_rate = market.get_exchange_rate(client)
+        except Exception:  # noqa: BLE001
+            exchange_rate = None
+        account_analysis = portfolio.analyze_account(
+            holdings.get("items", []), buying_krw, buying_usd, exchange_rate,
+            allocation["final"], security_types=_load_security_types(),
+            classification_overrides=saved.get("classification_overrides", {}),
+            threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+            can_rebalance=False,
+            blocked_reason="월 관찰은 기록만 하며 리밸런싱 주문을 만들지 않아요.",
+        )
+        if (
+            not account_analysis.get("account_complete")
+            or account_analysis.get("unclassified")
+            or account_analysis.get("excluded_symbols")
+        ):
+            raise ValueError(
+                "모든 보유자산·현금·환율을 한 기준으로 집계한 뒤에만 관찰을 기록해요. "
+                "미분류 자산과 환율 누락을 먼저 해결하세요."
+            )
+        total_value = float(account_analysis.get("total_value_krw") or 0)
+        if total_value <= 0:
+            raise ValueError("계좌 평가액이 0원이라 관찰 기준점을 남길 수 없어요.")
+        current_weights = account_analysis.get("current_weights") or {}
+        max_deviation = max(
+            abs(float(current_weights.get(asset) or 0) - float(allocation["final"][asset]))
+            for asset in portfolio.ASSET_CLASSES
+        )
+        observation = {
+            "schema_version": 1,
+            "recorded_at": datetime.now(timezone.utc).astimezone().isoformat(),
+            "policy_fingerprint": policy_fingerprint,
+            "total_value_krw": int(round(total_value)),
+            "values_krw": {
+                asset: int(round(float((account_analysis.get("values_krw") or {}).get(asset) or 0)))
+                for asset in portfolio.ASSET_CLASSES
+            },
+            "weights_pct": {
+                asset: round(float(current_weights.get(asset) or 0), 6)
+                for asset in portfolio.ASSET_CLASSES
+            },
+            "target_weights_pct": {
+                asset: float(allocation["final"][asset]) for asset in portfolio.ASSET_CLASSES
+            },
+            "max_deviation_pct": round(max_deviation, 6),
+            "cash_flows_confirmed": True,
+            "external_cash_flows": external_cash_flows,
+            "note": str(payload.get("note") or "").strip(),
+            "data_source": "toss_account_query",
+        }
+        candidate_analysis = portfolio.analyze_account_pilot(
+            [*stored, observation], policy_fingerprint,
+            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
+            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+        )
+        if current_policy_items and candidate_analysis["latest_interval_status"] != "valid":
+            raise ValueError(candidate_analysis["message"])
+        items = portfolio_observation_store.append(observation)
+        return {
+            "observation": observation,
+            "items": items,
+            "account_pilot": portfolio.analyze_account_pilot(
+                items, policy_fingerprint,
+                declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
+                loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+            ),
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
 @app.get("/api/portfolio-plan")
 def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
     """저장된 설문과 캐시된 시장 데이터로 목표비중을 만들고, 계좌 연결 시 차이를 계산한다."""
@@ -1168,6 +1351,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         policy_fingerprint = portfolio.operating_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
+        account_pilot = _account_pilot_analysis(saved, policy_fingerprint)
         adherence = portfolio.summarize_adherence(
             saved.get("review_history"), policy_fingerprint,
         )
@@ -1307,6 +1491,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_analysis["loss_guard"],
                     account_analysis["current_loss_guard"],
                     account_analysis,
+                    account_pilot,
                 )
             )
         account_cash_krw: float | None = None
@@ -1367,6 +1552,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             "market_regime": market_regime,
             "review": review,
             "adherence": adherence,
+            "account_pilot": account_pilot,
             "large_allocation_readiness": large_allocation_readiness,
             "entry_plan_comparison": entry_plan_comparison,
             "operating_policy": portfolio.build_operating_policy(

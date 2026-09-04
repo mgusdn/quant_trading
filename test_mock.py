@@ -592,9 +592,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
-    assert methodology_fingerprint.startswith("m9-")
+    assert methodology_fingerprint.startswith("m10-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert policy_fingerprint.startswith("v9-")
+    assert policy_fingerprint.startswith("v10-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -2404,6 +2404,27 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert allowed["can_consider_large_allocation"] is True
     assert allowed["checks_passed"] == allowed["checks_total"] == 6
 
+    pilot_pending = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "observing", "meets_large_allocation_standard": False,
+            "message": "연속 2/12개월 관찰 중",
+        },
+    )
+    assert pilot_pending["status"] == "evidence_needed"
+    assert pilot_pending["can_consider_large_allocation"] is False
+    assert pilot_pending["checks_total"] == 7
+    assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
+    assert pilot_pending["criteria"][-1]["status"] == "pending"
+
+    pilot_allowed = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "sufficient", "meets_large_allocation_standard": True,
+            "message": "12개월 관찰 완료",
+        },
+    )
+    assert pilot_allowed["status"] == "eligible_for_review"
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 7
+
     concentrated = portfolio.analyze_account(
         [
             {"symbol": "AAPL", "quantity": "8", "lastPrice": "10", "currency": "KRW"},
@@ -2432,7 +2453,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert statuses["account_classification"] == "blocked"
     assert statuses["account_concentration"] == "blocked"
     assert "MYSTERY" in unclassified["next_action"]
-    print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·개별 종목 10% 이내 강제 OK")
+    print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·집중도·실계좌 12개월 파일럿 강제 OK")
 
 
 def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
@@ -4553,6 +4574,121 @@ def _daily_series(day0_iso: str, n: int, start: float = 100.0, step: float = 1.0
     return bars
 
 
+def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
+    policy_id = "v-test-current"
+    observation_dates = [
+        "2025-08-01", "2025-09-01", "2025-10-01", "2025-11-01",
+        "2025-12-01", "2026-01-01", "2026-02-01", "2026-03-01",
+        "2026-04-01", "2026-05-01", "2026-06-01", "2026-07-01",
+        "2026-08-01",
+    ]
+    observations = [{
+        "schema_version": 1,
+        "recorded_at": f"{observation_dates[0]}T09:00:00+09:00",
+        "policy_fingerprint": policy_id,
+        "total_value_krw": 10_000_000,
+        "cash_flows_confirmed": True,
+        "external_cash_flows": [],
+    }]
+    value = 10_000_000.0
+    for index, observed_on in enumerate(observation_dates[1:], start=1):
+        start_on = date.fromisoformat(observation_dates[index - 1])
+        end_on = date.fromisoformat(observed_on)
+        flow_on = start_on + timedelta(days=(end_on - start_on).days // 2)
+        cash_flow = 100_000.0
+        weight = (end_on - flow_on).days / (end_on - start_on).days
+        value = value + cash_flow + 0.01 * (value + weight * cash_flow)
+        observations.append({
+            "schema_version": 1,
+            "recorded_at": f"{observed_on}T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": value,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [{
+                "occurred_on": flow_on.isoformat(), "amount_krw": cash_flow,
+            }],
+        })
+
+    result = portfolio.analyze_account_pilot(
+        [
+            {
+                "recorded_at": "2025-07-01T09:00:00+09:00",
+                "policy_fingerprint": "v-old-policy",
+                "total_value_krw": 9_000_000,
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [],
+            },
+            *observations,
+        ],
+        policy_id,
+        declared_loss_ceiling_pct=10,
+        as_of=date(2026, 9, 1),
+    )
+    assert result["status"] == "sufficient"
+    assert result["current_policy_observations"] == 13
+    assert result["current_interval_streak"] == result["required_intervals"] == 12
+    assert result["excluded_policy_observations"] == 1
+    assert abs(result["cumulative_return_pct"] - 12.682503) < 1e-5
+    assert result["max_drawdown_pct"] == 0
+    assert all(abs(row["return_pct"] - 1) < 1e-5 for row in result["intervals"])
+    assert result["return_method"] == "modified_dietz_estimate"
+    assert "단순 평가액 증감을 성과로 사용하지 않" in result["methodology_note"]
+    assert "보장되지 않" in result["guarantee_boundary"]
+
+    bad_flow = [dict(row) for row in observations[:2]]
+    bad_flow[1] = {
+        **bad_flow[1],
+        "external_cash_flows": [{"occurred_on": "2025-08-01", "amount_krw": 100_000}],
+    }
+    invalid = portfolio.analyze_account_pilot(
+        bad_flow, policy_id, as_of=date(2025, 9, 2),
+    )
+    assert invalid["status"] == "invalid"
+    assert invalid["current_interval_streak"] == 0
+    assert "이전 관찰일 다음" in invalid["message"]
+
+    loss_observations = [observations[0], {
+        **observations[1],
+        "total_value_krw": 8_000_000,
+        "external_cash_flows": [],
+    }]
+    loss = portfolio.analyze_account_pilot(
+        loss_observations, policy_id,
+        declared_loss_ceiling_pct=25,
+        loss_budget_ceiling_pct=10,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert loss["status"] == "loss_limit_exceeded"
+    assert loss["max_drawdown_pct"] == 20
+    assert loss["declared_loss_ceiling_pct"] == 25
+    assert loss["loss_budget_ceiling_pct"] == loss["effective_loss_ceiling_pct"] == 10
+    assert loss["meets_large_allocation_standard"] is False
+
+    midnight_kst = portfolio.analyze_account_pilot([
+        {
+            "recorded_at": "2026-09-05T00:30:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 10_000_000,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+        },
+        {
+            "recorded_at": "2026-10-05T00:30:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 10_100_000,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [
+                {"occurred_on": "2026-10-05", "amount_krw": 100_000},
+            ],
+        },
+    ], policy_id, required_intervals=1, as_of=date(2026, 10, 5))
+    assert midnight_kst["status"] == "sufficient"
+    assert midnight_kst["intervals"][0]["status"] == "valid"
+    assert midnight_kst["latest_recorded_at"].startswith("2026-10-05")
+    print("✅ portfolio: 실계좌 현금흐름 분리·정책별 12개월 파일럿 분석 OK")
+
+
 
 
 if __name__ == "__main__":
@@ -4598,6 +4734,7 @@ if __name__ == "__main__":
     test_portfolio_connected_account_gate_requires_classification_and_diversification()
     test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis()
     test_portfolio_account_scope_guard_requires_same_analysis_principal()
+    test_portfolio_account_pilot_separates_cash_flows_and_policy_periods()
     test_sma()
     test_ma_crossover_round_trip()
     test_ma_crossover_fees_and_slippage_reduce_return()

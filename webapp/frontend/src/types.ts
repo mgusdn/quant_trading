@@ -506,6 +506,70 @@ export interface PortfolioAccountAnalysis {
   loss_guard?: PortfolioCapitalGuard
 }
 
+export interface PortfolioAccountCashFlow {
+  occurred_on: string
+  amount_krw: number
+}
+
+export interface PortfolioAccountObservation {
+  schema_version: number
+  recorded_at: string
+  policy_fingerprint: string
+  total_value_krw: number
+  values_krw: Record<AssetClass, number>
+  weights_pct: Record<AssetClass, number>
+  target_weights_pct: Record<AssetClass, number>
+  max_deviation_pct: number
+  cash_flows_confirmed: true
+  external_cash_flows: PortfolioAccountCashFlow[]
+  note: string
+  data_source: "toss_account_query"
+}
+
+export interface PortfolioAccountPilotInterval {
+  period_from: string
+  period_to: string
+  duration_days: number
+  status: "valid" | "invalid"
+  return_pct: number | null
+  beginning_value_krw: number
+  ending_value_krw: number
+  external_cash_flow_krw: number
+  error: string | null
+}
+
+export interface PortfolioAccountPilot {
+  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "loss_limit_exceeded"
+  policy_fingerprint: string
+  meets_large_allocation_standard: boolean
+  required_intervals: number
+  required_observations: number
+  minimum_interval_days: number
+  maximum_interval_days: number
+  stored_observations: number
+  current_policy_observations: number
+  excluded_policy_observations: number
+  invalid_records: number
+  valid_intervals: number
+  current_interval_streak: number
+  latest_recorded_at: string | null
+  earliest_next_observation_date: string | null
+  observation_due_date: string | null
+  is_stale: boolean
+  cumulative_return_pct: number | null
+  max_drawdown_pct: number | null
+  declared_loss_ceiling_pct: number | null
+  loss_budget_ceiling_pct: number | null
+  effective_loss_ceiling_pct: number | null
+  intervals: PortfolioAccountPilotInterval[]
+  latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid"
+  return_method: "modified_dietz_estimate"
+  research_url: string
+  message: string
+  methodology_note: string
+  guarantee_boundary: string
+}
+
 export interface PortfolioContributionPlan {
   status: "ready" | "setup_needed" | "blocked"
   monthly_amount_krw: number
@@ -562,7 +626,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
+    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration" | "account_pilot"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -1055,6 +1119,7 @@ export interface PortfolioPlanResponse {
     is_due: boolean
   }
   adherence: PortfolioAdherence
+  account_pilot: PortfolioAccountPilot
   large_allocation_readiness: PortfolioLargeAllocationReadiness
   entry_plan_comparison: PortfolioEntryPlanComparison
   operating_policy: PortfolioOperatingPolicy

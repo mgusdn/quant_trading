@@ -34,6 +34,14 @@ const LARGE_ALLOCATION_LABEL = {
 const READINESS_CRITERION_LABEL = {
   passed: "통과", pending: "필요", blocked: "보류",
 }
+const ACCOUNT_PILOT_LABEL = {
+  baseline_needed: "기준점 필요",
+  observing: "월별 관찰 중",
+  sufficient: "12개월 관찰 완료",
+  stale: "관찰 지연",
+  invalid: "기록 재확인",
+  loss_limit_exceeded: "손실 기준 초과",
+}
 const HISTORY_GUARD_LABEL = {
   insufficient_evidence: "근거 부족",
   needs_inputs: "입력 필요",
@@ -142,6 +150,12 @@ function formatReturnPct(value: number | null): string {
 function formatCostHeadroom(value: number | null, capped: boolean): string {
   if (value === null) return "—"
   return `${capped ? "≥" : ""}${value.toFixed(1)}%/년`
+}
+
+function localDateIso(): string {
+  const now = new Date()
+  const offset = now.getTimezoneOffset() * 60_000
+  return new Date(now.getTime() - offset).toISOString().slice(0, 10)
 }
 
 function parseTotalReturnCsv(text: string): PortfolioTotalReturnRow[] {
@@ -525,6 +539,12 @@ export function PortfolioPage() {
   const [evidenceMarketSignalFile, setEvidenceMarketSignalFile] = useState<File | null>(null)
   const [evidenceCurrency, setEvidenceCurrency] = useState<"KRW" | "USD">("KRW")
   const [evidenceConfirmed, setEvidenceConfirmed] = useState(false)
+  const [observationCashFlows, setObservationCashFlows] = useState<Array<{
+    occurred_on: string
+    amount_krw: string
+  }>>([])
+  const [observationFlowsConfirmed, setObservationFlowsConfirmed] = useState(false)
+  const [observationNote, setObservationNote] = useState("")
   const evidenceFileInput = useRef<HTMLInputElement>(null)
 
   const loadPlan = async (account = includeAccount) => {
@@ -638,6 +658,37 @@ export function PortfolioPage() {
     try {
       const saved = await api.savePortfolioProfile(next)
       if (saved.profile) setProfile(saved.profile)
+      await loadPlan(true)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const recordAccountObservation = async () => {
+    if (!observationFlowsConfirmed) {
+      setError("이전 관찰 후의 모든 외부 입·출금을 확인했다고 표시하세요.")
+      return
+    }
+    setWorking(true)
+    setError(null)
+    try {
+      const flows = observationCashFlows.map((row) => ({
+        occurred_on: row.occurred_on,
+        amount_krw: Number(row.amount_krw),
+      }))
+      if (flows.some((row) => !row.occurred_on || !Number.isFinite(row.amount_krw) || row.amount_krw === 0)) {
+        throw new Error("입·출금 날짜와 0이 아닌 금액을 확인하세요.")
+      }
+      await api.recordPortfolioAccountObservation({
+        cash_flows_confirmed: true,
+        external_cash_flows: flows,
+        note: observationNote.trim(),
+      })
+      setObservationCashFlows([])
+      setObservationFlowsConfirmed(false)
+      setObservationNote("")
       await loadPlan(true)
     } catch (e) {
       setError(message(e))
@@ -1916,6 +1967,92 @@ export function PortfolioPage() {
                     <span><strong>개별 종목 집중도:</strong> {plan.account.concentration_guard.message}</span>
                   </div>
                 )}
+                <div id="account-pilot" className={`account-pilot ${plan.account_pilot.status}`}>
+                  <div className="account-pilot-head">
+                    <div>
+                      <strong>실계좌 월별 파일럿</strong>
+                      <span>평가액과 외부 입·출금을 분리한 개인 관찰</span>
+                    </div>
+                    <span className={`badge ${plan.account_pilot.status === "sufficient" ? "accent" : "neutral"}`}>
+                      {ACCOUNT_PILOT_LABEL[plan.account_pilot.status]}
+                    </span>
+                  </div>
+                  <div className="account-pilot-metrics">
+                    <span><small>연속 유효 구간</small><b>{plan.account_pilot.current_interval_streak}/{plan.account_pilot.required_intervals}</b></span>
+                    <span><small>누적 추정 수익률</small><b>{formatReturnPct(plan.account_pilot.cumulative_return_pct)}</b></span>
+                    <span><small>관찰 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
+                  </div>
+                  <div className="progress-track" role="progressbar"
+                    aria-label={`실계좌 파일럿 ${plan.account_pilot.current_interval_streak}개월`}
+                    aria-valuemin={0} aria-valuemax={plan.account_pilot.required_intervals}
+                    aria-valuenow={plan.account_pilot.current_interval_streak}>
+                    <span style={{ width: `${Math.min(plan.account_pilot.current_interval_streak / plan.account_pilot.required_intervals * 100, 100)}%` }} />
+                  </div>
+                  <p>{plan.account_pilot.message}</p>
+                  {plan.account_pilot.latest_recorded_at && (
+                    <small className="hint">
+                      마지막 {plan.account_pilot.latest_recorded_at.slice(0, 10)} · 다음 기록 {plan.account_pilot.earliest_next_observation_date}–{plan.account_pilot.observation_due_date}
+                    </small>
+                  )}
+                  {plan.account_pilot.effective_loss_ceiling_pct !== null && (
+                    <small className="hint account-pilot-limit">
+                      적용 손실 기준 {plan.account_pilot.effective_loss_ceiling_pct.toFixed(1)}%
+                      {plan.account_pilot.loss_budget_ceiling_pct !== null
+                        ? ` · 원화 손실예산÷투자 가능 자산 ${plan.account_pilot.loss_budget_ceiling_pct.toFixed(1)}%`
+                        : ""}
+                    </small>
+                  )}
+                  <div className="account-pilot-form">
+                    {plan.account_pilot.status !== "baseline_needed" && (
+                      <>
+                        <div className="account-pilot-form-title">
+                          <strong>이전 관찰 후 외부 입·출금</strong>
+                          <button type="button" className="btn btn-secondary" disabled={working}
+                            onClick={() => setObservationCashFlows((rows) => [
+                              ...rows, { occurred_on: localDateIso(), amount_krw: "" },
+                            ])}>입·출금 추가</button>
+                        </div>
+                        {observationCashFlows.length === 0 && (
+                          <span className="hint">외부에서 넣거나 뺀 돈이 없었다면 추가하지 않아도 됩니다.</span>
+                        )}
+                        {observationCashFlows.map((row, index) => (
+                          <div className="account-cash-flow-row" key={`${index}-${row.occurred_on}`}>
+                            <input type="date" aria-label={`${index + 1}번째 입출금일`}
+                              value={row.occurred_on} disabled={working}
+                              onChange={(event) => setObservationCashFlows((rows) => rows.map((item, rowIndex) => (
+                                rowIndex === index ? { ...item, occurred_on: event.target.value } : item
+                              )))} />
+                            <input type="number" step={10000} aria-label={`${index + 1}번째 입출금액`}
+                              placeholder="+입금 / -출금" value={row.amount_krw} disabled={working}
+                              onChange={(event) => setObservationCashFlows((rows) => rows.map((item, rowIndex) => (
+                                rowIndex === index ? { ...item, amount_krw: event.target.value } : item
+                              )))} />
+                            <button type="button" className="btn btn-secondary" disabled={working}
+                              onClick={() => setObservationCashFlows((rows) => rows.filter((_, rowIndex) => rowIndex !== index))}>삭제</button>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    <label className="portfolio-check compact">
+                      <input type="checkbox" checked={observationFlowsConfirmed} disabled={working}
+                        onChange={(event) => setObservationFlowsConfirmed(event.target.checked)} />
+                      <span>{plan.account_pilot.status === "baseline_needed"
+                        ? "첫 기준점이며 이전 성과 구간이 없음을 확인했어요."
+                        : "이전 관찰 후의 모든 외부 입·출금 날짜와 금액을 확인했어요."}</span>
+                    </label>
+                    <input value={observationNote} maxLength={200} disabled={working}
+                      placeholder="선택 메모 · 이번 달의 특이사항"
+                      onChange={(event) => setObservationNote(event.target.value)} />
+                    <button className="btn" disabled={working || !observationFlowsConfirmed}
+                      onClick={recordAccountObservation}>
+                      {plan.account_pilot.status === "baseline_needed" ? "오늘 계좌 기준점 기록" : "오늘 월 관찰 기록"}
+                    </button>
+                  </div>
+                  <div className="hint account-pilot-boundary">
+                    {plan.account_pilot.methodology_note} {plan.account_pilot.guarantee_boundary}{" "}
+                    <a href={plan.account_pilot.research_url} target="_blank" rel="noreferrer">계산 기준</a>
+                  </div>
+                </div>
                 <div className="table-wrap mobile-cards">
                   <table>
                     <thead><tr><th>자산군</th><th>현재</th><th>목표</th><th>차이</th><th>참고 행동</th></tr></thead>

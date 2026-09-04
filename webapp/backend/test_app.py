@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import account_history_store  # noqa: E402
 import app as appmod  # noqa: E402
 import portfolio_evidence_store  # noqa: E402
+import portfolio_observation_store  # noqa: E402
 import portfolio_store  # noqa: E402
 import watchlist_store  # noqa: E402
 from toss import TossClient, account, cache, market, order, portfolio  # noqa: E402
@@ -532,6 +533,34 @@ def test_account_history_store_round_trips_market_value_krw_converted():
     print("✅ account_history_store: market_value_krw_converted 라운드트립 OK")
 
 
+def test_portfolio_observation_store_is_private_and_never_overwrites_same_month():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "portfolio_observations.json"
+        first = {
+            "recorded_at": "2026-08-01T09:00:00+09:00",
+            "policy_fingerprint": "v10-current",
+            "total_value_krw": 10_000_000,
+        }
+        items = portfolio_observation_store.append(first, path=path)
+        assert items == [first]
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        try:
+            portfolio_observation_store.append({
+                **first, "recorded_at": "2026-08-25T09:00:00+09:00",
+            }, path=path)
+        except ValueError as exc:
+            assert "한 달에 한 번" in str(exc)
+        else:
+            raise AssertionError("같은 정책·같은 달 관찰을 덮어쓰면 안 됩니다.")
+        items = portfolio_observation_store.append({
+            **first,
+            "recorded_at": "2026-08-25T09:00:00+09:00",
+            "policy_fingerprint": "v10-new-policy",
+        }, path=path)
+        assert len(items) == 2
+    print("✅ portfolio_observation_store: 0600 보존 + 월 관찰 덮어쓰기 방지 OK")
+
+
 def test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok():
     """환율 조회(market.get_exchange_rate)는 항상 mock 처리 — 실제 네트워크 호출 금지."""
     store: list[dict] = []
@@ -1036,6 +1065,73 @@ def _portfolio_market_signal_source(rows):
         "source_url": "https://investor.vanguard.com/investment-products/etfs/profile/vt",
         "rows": signal_rows,
     }
+
+
+def test_portfolio_account_observation_records_server_valued_baseline_without_orders():
+    profile = _portfolio_profile(experience_level="over_3y")
+    stored: list[dict] = []
+
+    def load_observations():
+        return list(stored)
+
+    def append_observation(value):
+        stored.append(value)
+        return list(stored)
+
+    holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "65", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "10", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "5", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+    ]}
+
+    def buying_power(_client, currency):
+        return 2_000_000 if currency == "KRW" else 0
+
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(portfolio_observation_store, "append", side_effect=append_observation), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        baseline = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={"cash_flows_confirmed": True, "external_cash_flows": [], "note": "시작"},
+        )
+        listed = TestClient(appmod.app).get("/api/portfolio-account-observations")
+        zero_flow = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{"occurred_on": date.today().isoformat(), "amount_krw": 0}],
+            },
+        )
+    assert baseline.status_code == 200, baseline.text
+    body = baseline.json()
+    assert body["observation"]["total_value_krw"] == 10_000_000
+    assert body["observation"]["values_krw"] == {
+        "equity": 6_500_000, "bond": 1_000_000, "gold": 500_000, "cash": 2_000_000,
+    }
+    assert body["observation"]["data_source"] == "toss_account_query"
+    assert body["observation"]["external_cash_flows"] == []
+    assert body["account_pilot"]["status"] == "observing"
+    assert body["account_pilot"]["current_policy_observations"] == 1
+    assert body["account_pilot"]["cumulative_return_pct"] is None
+    assert listed.status_code == 200 and len(listed.json()["items"]) == 1
+    assert zero_flow.status_code == 400
+    assert "0이 아닌" in zero_flow.json()["detail"]
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-account-observation: 서버 계좌값 기준점 + 주문 미호출 OK")
 
 
 def test_portfolio_store_round_trip_and_review_date():
@@ -1718,7 +1814,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m9-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m10-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -1870,9 +1966,13 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     }
     assert set(account_checks) == {
         "account_scope", "account_loss", "account_current_loss",
-        "account_classification", "account_concentration",
+        "account_classification", "account_concentration", "account_pilot",
     }
-    assert all(row["status"] == "passed" for row in account_checks.values())
+    assert all(
+        row["status"] == "passed" for key, row in account_checks.items()
+        if key != "account_pilot"
+    )
+    assert account_checks["account_pilot"]["status"] == "pending"
     assert account_body["connected"] is True and account_body["actionable"] is True
     assert account_body["scope_guard"]["status"] == "aligned"
     assert account_body["loss_guard"]["status"] == "within_limits"
@@ -2107,6 +2207,10 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
     }
+    sufficient_account_pilot = {
+        "status": "sufficient", "meets_large_allocation_standard": True,
+        "message": "실계좌 연속 12개월 관찰 완료",
+    }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
@@ -2241,8 +2345,37 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     def diversified_buying_power(_client, currency):
         return 2_500_000 if currency == "KRW" else 0
 
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value={
+             "status": "baseline_needed", "meets_large_allocation_standard": False,
+             "message": "토스 계좌의 첫 기준점을 기록하세요.",
+         }), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        no_pilot_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    no_pilot_body = no_pilot_response.json()
+    assert no_pilot_body["large_allocation_readiness"]["status"] == "evidence_needed"
+    assert no_pilot_body["large_allocation_readiness"]["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "account_pilot" and row["status"] == "pending"
+        for row in no_pilot_body["large_allocation_readiness"]["criteria"]
+    )
+    assert no_pilot_body["entry_plan_comparison"]["status"] == "locked"
+    assert "첫 기준점" in no_pilot_body["entry_plan_comparison"]["message"]
+    create_order.assert_not_called()
+
     with mock.patch.object(portfolio_store, "load", return_value=cash_limited_profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -2257,7 +2390,11 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 18
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 19
+    assert any(
+        row["id"] == "account_pilot" and row["status"] == "passed"
+        for row in cash_limited_body["large_allocation_readiness"]["criteria"]
+    )
     cash_entry = cash_limited_body["entry_plan_comparison"]
     assert cash_entry["status"] == "locked"
     assert cash_entry["cash_check_status"] == "over_available_excess"
@@ -2269,6 +2406,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -2369,7 +2507,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
     assert concentrated_gate["checks_passed"] == 17
-    assert concentrated_gate["checks_total"] == 18
+    assert concentrated_gate["checks_total"] == 19
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"
@@ -2692,6 +2830,7 @@ if __name__ == "__main__":
     test_account_history_store_same_day_overwrites_instead_of_accumulating()
     test_account_history_snapshot_endpoint_accumulates()
     test_account_history_store_round_trips_market_value_krw_converted()
+    test_portfolio_observation_store_is_private_and_never_overwrites_same_month()
     test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok()
     test_account_history_snapshot_endpoint_survives_exchange_rate_failure()
     test_tax_summary_endpoint_computes_unrealized_gain_and_hint()
@@ -2710,6 +2849,7 @@ if __name__ == "__main__":
     test_brief_endpoint_survives_account_failure()
     test_brief_fetch_endpoint_collects_missing_symbols()
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
+    test_portfolio_account_observation_records_server_valued_baseline_without_orders()
     test_portfolio_store_round_trip_and_review_date()
     test_portfolio_evidence_store_round_trip_clear_and_invalid_file()
     test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data()

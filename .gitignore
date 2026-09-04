@@ -31,6 +31,9 @@ data/watchlist.json
 # 계좌 손익 히스토리 — 개인 데이터, git 제외
 data/account_history.json
 
+# 실계좌 포트폴리오 파일럿 관찰 — 입·출금과 평가액을 포함한 개인 데이터
+data/portfolio_observations.json
+
 # 개인 맞춤 포트폴리오 설문·분류·점검일 — 개인 데이터, git 제외
 data/portfolio_profile.json
 

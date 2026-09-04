@@ -919,6 +919,118 @@
   margin-top: 3px;
 }
 
+.account-pilot {
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  margin: 14px 0;
+  padding: 16px;
+  scroll-margin-top: 80px;
+}
+
+.account-pilot.invalid,
+.account-pilot.loss_limit_exceeded,
+.account-pilot.stale {
+  background: var(--warn-dim);
+  border-color: #f5d6a2;
+}
+
+.account-pilot-head,
+.account-pilot-form-title {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.account-pilot-head > div {
+  display: grid;
+  gap: 2px;
+}
+
+.account-pilot-head > div > span,
+.account-pilot p,
+.account-pilot-boundary {
+  color: var(--text-dim);
+}
+
+.account-pilot-limit {
+  display: block;
+  margin-top: 4px;
+}
+
+.account-pilot-metrics {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(3, 1fr);
+  margin: 14px 0 10px;
+}
+
+.account-pilot-metrics > span {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  display: grid;
+  padding: 10px 12px;
+}
+
+.account-pilot-metrics small {
+  color: var(--text-faint);
+}
+
+.account-pilot-metrics b {
+  font-size: 17px;
+}
+
+.account-pilot .progress-track {
+  margin-bottom: 12px;
+}
+
+.account-pilot-form {
+  border-top: 1px solid var(--border-soft);
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+}
+
+.account-pilot-form > input,
+.account-cash-flow-row input {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  min-height: 40px;
+  padding: 8px 10px;
+}
+
+.account-cash-flow-row {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(140px, .7fr) minmax(180px, 1fr) auto;
+}
+
+.account-pilot-boundary {
+  border-top: 1px solid var(--border-soft);
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.account-pilot-boundary a {
+  color: var(--accent-press);
+  font-weight: 700;
+}
+
+@media (max-width: 640px) {
+  .account-pilot-metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .account-cash-flow-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .allocation-list {
   display: grid;
   gap: 17px;
