@@ -593,7 +593,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p6-current",
+            "policy_fingerprint": "p7-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1672,7 +1672,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm6-")
+    assert body["methodology_fingerprint"].startswith("pm7-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["latest_amendment_count"] == 1

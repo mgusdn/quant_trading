@@ -608,14 +608,19 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "minimum_of_start_end_and_current"
     )
     assert methodology["account"]["pilot"]["later_ceiling_increase_erases_breach"] is False
+    assert (
+        methodology["account"]["pilot"]["loss_surveillance_scope"]
+        == "all_valid_cash_flow_qualified_intervals_regardless_of_allocation_adherence"
+    )
+    assert methodology["account"]["pilot"]["allocation_deviation_erases_loss_breach"] is False
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm6-")
+    assert pilot_methodology_fingerprint.startswith("pm7-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p6-")
+    assert pilot_fingerprint.startswith("p7-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5179,6 +5184,64 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert tightened_after_loss["status"] == "loss_limit_exceeded"
     assert tightened_after_loss["loss_breach_ceiling_pct"] == 5
     assert tightened_after_loss["intervals"][0]["applied_loss_ceiling_pct"] == 5
+
+    allocation_deviation_loss_observations = [
+        historical_ceiling_observations[0],
+        {
+            **historical_ceiling_observations[1],
+            "weights_pct": {"equity": 54, "bond": 31, "gold": 10, "cash": 5},
+            "max_deviation_pct": 6,
+        },
+    ]
+    deviated_loss = portfolio.analyze_account_pilot(
+        allocation_deviation_loss_observations, policy_id,
+        declared_loss_ceiling_pct=10,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert deviated_loss["status"] == "allocation_deviation"
+    assert deviated_loss["measurement_qualified_intervals"] == 0
+    assert deviated_loss["loss_surveillance_intervals"] == 1
+    assert deviated_loss["qualified_policy_segments"] == 0
+    assert deviated_loss["loss_surveillance_segments"] == 1
+    assert deviated_loss["max_drawdown_pct"] == 20
+    assert deviated_loss["current_policy_loss_breach"] is True
+    assert deviated_loss["loss_breach_drawdown_pct"] == 20
+    assert "실제 계좌 손실은 별도 감시" in deviated_loss["message"]
+
+    recovered_after_deviated_loss = [
+        *allocation_deviation_loss_observations,
+        {
+            **historical_ceiling_observations[1],
+            "recorded_at": "2025-10-01T09:00:00+09:00",
+            "total_value_krw": 8_000_000,
+            **allocation_snapshot,
+        },
+    ]
+    recovered_value = 8_000_000.0
+    recovered_baseline = date(2025, 10, 1)
+    for interval_index in range(1, 13):
+        recovered_value *= 1.01
+        recovered_on = recovered_baseline + timedelta(days=30 * interval_index)
+        recovered_after_deviated_loss.append({
+            **historical_ceiling_observations[1],
+            "recorded_at": f"{recovered_on.isoformat()}T09:00:00+09:00",
+            "total_value_krw": recovered_value,
+            **allocation_snapshot,
+        })
+    recovered_loss = portfolio.analyze_account_pilot(
+        recovered_after_deviated_loss, policy_id,
+        declared_loss_ceiling_pct=10,
+        required_intervals=12,
+        as_of=recovered_baseline + timedelta(days=360),
+    )
+    assert recovered_loss["status"] == "loss_limit_exceeded"
+    assert recovered_loss["current_interval_streak"] == 12
+    assert recovered_loss["measurement_qualified_intervals"] == 12
+    assert recovered_loss["loss_surveillance_intervals"] == 14
+    assert recovered_loss["current_policy_loss_breach"] is True
+    assert recovered_loss["max_drawdown_pct"] == 20
+    assert recovered_loss["meets_large_allocation_standard"] is False
 
     incomplete_snapshot = portfolio.analyze_account_pilot(
         [

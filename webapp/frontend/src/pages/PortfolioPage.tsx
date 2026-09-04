@@ -2110,7 +2110,7 @@ export function PortfolioPage() {
                   <div className="account-pilot-metrics">
                     <span><small>연속 유효 구간</small><b>{plan.account_pilot.current_interval_streak}/{plan.account_pilot.required_intervals}</b></span>
                     <span><small>누적 추정 수익률</small><b>{formatReturnPct(plan.account_pilot.cumulative_return_pct)}</b></span>
-                    <span><small>정책 전체 구간 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
+                    <span><small>실계좌 손실감시 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
                     <span><small>최신 목표 차이</small><b>{plan.account_pilot.latest_max_deviation_pct === null
                       ? "—" : `${plan.account_pilot.latest_max_deviation_pct.toFixed(1)}%p`}</b></span>
                   </div>
@@ -2138,7 +2138,7 @@ export function PortfolioPage() {
                     <div className="surface-note warning-note" style={{ marginTop: 8 }}>
                       <span className="surface-note-dot" />
                       <span>
-                        같은 정책에서 확인된 손실 기준 초과는 관찰 공백·비중 이탈이나 이후
+                        같은 정책에서 계산 가능한 실계좌 손실 기준 초과는 관찰 공백·비중 이탈이나 이후
                         허용손실·손실예산 상향으로 지워지지 않습니다.
                         {plan.account_pilot.loss_breach_drawdown_pct !== null
                           && plan.account_pilot.loss_breach_ceiling_pct !== null
@@ -2154,7 +2154,14 @@ export function PortfolioPage() {
                     && plan.account_pilot.current_streak_max_drawdown_pct !== null && (
                     <small className="hint account-pilot-limit">
                       현재 연속 구간 최대낙폭 {formatReturnPct(-plan.account_pilot.current_streak_max_drawdown_pct)}
-                      {` · 정책 전체 유효 구간 묶음 ${plan.account_pilot.qualified_policy_segments}개 중 최악값은 위에 표시`}
+                      {` · 정책 준수 구간 묶음 ${plan.account_pilot.qualified_policy_segments}개, 위 값은 별도 실계좌 손실감시 기준`}
+                    </small>
+                  )}
+                  {plan.account_pilot.loss_surveillance_intervals
+                    > plan.account_pilot.measurement_qualified_intervals && (
+                    <small className="hint account-pilot-limit">
+                      정책 준수 성과 {plan.account_pilot.measurement_qualified_intervals}구간과 별도로,
+                      목표비중 이탈 구간을 포함한 손실감시 {plan.account_pilot.loss_surveillance_intervals}구간을 보존해요.
                     </small>
                   )}
                   {plan.account_pilot.latest_gross_cash_flow_pct !== null && (

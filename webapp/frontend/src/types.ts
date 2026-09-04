@@ -614,6 +614,7 @@ export interface PortfolioAccountPilot {
   valid_intervals: number
   allocation_adherent_intervals: number
   measurement_qualified_intervals: number
+  loss_surveillance_intervals: number
   current_interval_streak: number
   latest_recorded_at: string | null
   earliest_next_observation_date: string | null
@@ -623,6 +624,7 @@ export interface PortfolioAccountPilot {
   max_drawdown_pct: number | null
   current_streak_max_drawdown_pct: number | null
   qualified_policy_segments: number
+  loss_surveillance_segments: number
   current_policy_loss_breach: boolean
   loss_breach_drawdown_pct: number | null
   loss_breach_ceiling_pct: number | null
