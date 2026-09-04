@@ -4652,8 +4652,12 @@ def test_cache_load_reads_existing_file_without_client():
         cache.save_candles("TEST", "1d", bars, cache_dir=tmpdir)
         # client=None 이어도 캐시 파일이 있으면 네트워크 없이 읽어야 한다.
         loaded = cache.load_candles(None, "TEST", need=30, cache_dir=tmpdir)
+        metadata = cache.candle_cache_metadata("TEST", "1d", cache_dir=tmpdir)
     assert len(loaded) == 30
     assert loaded[0]["timestamp"] == bars[0]["timestamp"]
+    assert metadata["schema_version"] == 1
+    assert metadata["symbol"] == "TEST" and metadata["interval"] == "1d"
+    assert metadata["candle_count"] == 30 and len(metadata["candles_sha256"]) == 64
     print("✅ cache.load_candles: 캐시 파일이 있으면 client 없이도 오프라인으로 읽음 OK")
 
 
@@ -4673,6 +4677,41 @@ def test_cache_atomic_save_preserves_previous_file_on_serialization_failure():
         assert cache.load_candles(None, "ATOMIC", need=30, cache_dir=tmpdir) == bars
         assert list(Path(tmpdir).glob(".ATOMIC_1d.json.*.tmp")) == []
     print("✅ cache.save_candles: 실패 시 이전 캐시 보존 + 원자 교체 OK")
+
+
+def test_cache_rejects_wrong_identity_legacy_format_and_tampered_content():
+    bars = _cyclic_bars(n=30)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = cache.save_candles("BOUND", "1d", bars, cache_dir=tmpdir)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["symbol"] = "OTHER"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            cache.load_candles(None, "BOUND", need=30, cache_dir=tmpdir)
+            raise AssertionError("다른 종목 캐시를 BOUND 데이터로 읽으면 안 돼요")
+        except ValueError as error:
+            assert "정체성" in str(error)
+
+        path = cache.save_candles("BOUND", "1d", bars, cache_dir=tmpdir)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["candles"][0]["closePrice"] += 1
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            cache.load_candles(None, "BOUND", need=30, cache_dir=tmpdir)
+            raise AssertionError("내용이 바뀐 캐시 지문을 신뢰하면 안 돼요")
+        except ValueError as error:
+            assert "내용 지문" in str(error)
+
+        path = cache.save_candles("BOUND", "1d", bars, cache_dir=tmpdir)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.pop("schema_version")
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            cache.load_candles(None, "BOUND", need=30, cache_dir=tmpdir)
+            raise AssertionError("연결 정보가 없는 기존 캐시를 자동 신뢰하면 안 돼요")
+        except ValueError as error:
+            assert "버전" in str(error) and "다시 갱신" in str(error)
+    print("✅ cache.load_candles: 종목·주기·버전·내용 지문 불일치 차단 OK")
 
 
 def test_cache_load_fetches_and_saves_when_missing():
@@ -5713,6 +5752,7 @@ if __name__ == "__main__":
     test_offline_evaluation_fixture()
     test_cache_load_reads_existing_file_without_client()
     test_cache_atomic_save_preserves_previous_file_on_serialization_failure()
+    test_cache_rejects_wrong_identity_legacy_format_and_tampered_content()
     test_cache_load_fetches_and_saves_when_missing()
     test_cache_load_raises_on_insufficient_candles()
     test_cache_load_refresh_forces_refetch()

@@ -3880,14 +3880,18 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
             "timestamp": f"{year:04d}-{month:02d}-28T00:00:00+00:00",
             "closePrice": 100 + index,
         })
-    with mock.patch.object(appmod, "get_client", return_value=object()), \
+    with tempfile.TemporaryDirectory() as refresh_dir, \
+         mock.patch.object(appmod, "CACHE_DIR", Path(refresh_dir)), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(market, "get_all_candles", return_value=rising) as fetch, \
-         mock.patch.object(cache, "save_candles") as save:
-        client = TestClient(appmod.app)
-        refreshed = client.post("/api/portfolio-market/refresh")
+         mock.patch.object(cache, "save_candles", wraps=cache.save_candles) as save:
+        refreshed = TestClient(appmod.app).post("/api/portfolio-market/refresh")
     assert refreshed.status_code == 200, refreshed.text
     fetch.assert_called_once()
     save.assert_called_once()
+    assert refreshed.json()["market_regime"]["cache_metadata"]["symbol"] == "VT"
+    assert refreshed.json()["market_regime"]["cache_metadata"]["interval"] == "1d"
+    assert len(refreshed.json()["market_regime"]["cache_metadata"]["candles_sha256"]) == 64
     assert set(refreshed.json()["policy_diagnostics"]) == set(portfolio.RISK_LEVELS)
     assert refreshed.json()["policy_diagnostics"]["moderate"]["baseline"]["turnover_pct"] == 0
 
@@ -3907,6 +3911,21 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
         assert "기존 캐시를 유지" in rejected_refresh.json()["detail"]
         save_invalid.assert_not_called()
         assert cache_path.read_bytes() == previous_cache
+
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)):
+            cached_regime = appmod._load_market_regime()
+        assert cached_regime["regime"] == "risk_on"
+        assert cached_regime["cache_metadata"]["candle_count"] == len(rising)
+        assert len(cached_regime["cache_metadata"]["candles_sha256"]) == 64
+
+        tampered_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        tampered_payload["candles"][0]["closePrice"] += 1
+        cache_path.write_text(json.dumps(tampered_payload), encoding="utf-8")
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)):
+            rejected_cache = appmod._load_market_regime()
+        assert rejected_cache["regime"] == "unavailable"
+        assert rejected_cache["cache_metadata"] is None
+        assert "내용 지문" in rejected_cache["reason"]
 
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")

@@ -825,7 +825,11 @@ def _model_dict(model: BaseModel) -> dict[str, Any]:
 def _load_market_regime() -> dict[str, Any]:
     try:
         candles = cache.load_candles(None, "VT", need=1, cache_dir=CACHE_DIR)
-        return portfolio.analyze_market_regime(candles)
+        result = portfolio.analyze_market_regime(candles)
+        result["cache_metadata"] = cache.candle_cache_metadata(
+            "VT", "1d", cache_dir=CACHE_DIR,
+        )
+        return result
     except (ValueError, RuntimeError, KeyError) as e:
         detail = str(e)
         if "VT 캔들 캐시가 없어요" in detail:
@@ -837,6 +841,7 @@ def _load_market_regime() -> dict[str, Any]:
             "reason": f"{detail} 시장 조정을 적용하지 않고 기본비중을 유지했어요.",
             "policy_note": portfolio.MARKET_POLICY_NOTE,
             "is_stale": True,
+            "cache_metadata": None,
         }
 
 
@@ -2200,6 +2205,9 @@ def api_portfolio_market_refresh() -> dict[str, Any]:
                 f"{market_regime['reason']}"
             )
         cache.save_candles("VT", "1d", candles, cache_dir=CACHE_DIR)
+        market_regime["cache_metadata"] = cache.candle_cache_metadata(
+            "VT", "1d", cache_dir=CACHE_DIR,
+        )
         diagnostics: dict[str, Any] | None
         try:
             diagnostics = {

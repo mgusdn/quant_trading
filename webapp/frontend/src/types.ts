@@ -414,6 +414,14 @@ export interface PortfolioMarketRegime {
   policy_note: string
   evidence: RegimeEvidence[]
   is_stale: boolean
+  cache_metadata: {
+    schema_version: number
+    symbol: string
+    interval: string
+    fetched_at: string
+    candle_count: number
+    candles_sha256: string
+  } | null
 }
 
 export interface PortfolioInstrument {

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -21,6 +22,7 @@ from . import market
 from .client import TossApiError, TossClient
 
 DEFAULT_CACHE_DIR = Path("data/cache")
+CANDLE_CACHE_SCHEMA_VERSION = 1
 
 
 def _cache_path(symbol: str, interval: str, cache_dir: Path | str) -> Path:
@@ -54,27 +56,92 @@ def _write_json_atomic(payload: dict[str, Any], path: Path) -> None:
         raise
 
 
+def candles_sha256(candles: list[dict[str, Any]]) -> str:
+    """순서와 값을 포함한 캔들 목록의 결정적 내용 지문을 만든다."""
+    encoded = json.dumps(
+        candles,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def save_candles(
     symbol: str,
     interval: str,
     candles: list[dict[str, Any]],
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
 ) -> Path:
-    """캔들을 `{"symbol","interval","fetched_at","candles"}` 형태로 캐시 파일에 저장한다."""
+    """캔들과 형식 버전·정체성·개수·내용 지문을 원자적으로 저장한다."""
     path = _cache_path(symbol, interval, cache_dir)
     payload = {
+        "schema_version": CANDLE_CACHE_SCHEMA_VERSION,
         "symbol": symbol,
         "interval": interval,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "candle_count": len(candles),
+        "candles_sha256": candles_sha256(candles),
         "candles": candles,
     }
     _write_json_atomic(payload, path)
     return path
 
 
-def _read_cache_file(path: Path) -> list[dict[str, Any]]:
+def _read_cache_payload(
+    path: Path, expected_symbol: str, expected_interval: str,
+) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    return payload.get("candles", [])
+    if not isinstance(payload, dict):
+        raise ValueError(f"캔들 캐시가 JSON 객체가 아니에요: {path}")
+    if payload.get("schema_version") != CANDLE_CACHE_SCHEMA_VERSION:
+        raise ValueError(f"캔들 캐시 버전이 없거나 올바르지 않아요. 다시 갱신하세요: {path}")
+    if payload.get("symbol") != expected_symbol or payload.get("interval") != expected_interval:
+        raise ValueError(
+            f"캔들 캐시 정체성이 요청과 달라요 "
+            f"({payload.get('symbol')}·{payload.get('interval')} != "
+            f"{expected_symbol}·{expected_interval}): {path}"
+        )
+    try:
+        fetched_at = datetime.fromisoformat(str(payload.get("fetched_at") or ""))
+    except ValueError as exc:
+        raise ValueError(f"캔들 캐시 수집 시각이 올바르지 않아요: {path}") from exc
+    if fetched_at.tzinfo is None:
+        raise ValueError(f"캔들 캐시 수집 시각에 시간대가 없어요: {path}")
+    candles = payload.get("candles")
+    if not isinstance(candles, list) or any(not isinstance(row, dict) for row in candles):
+        raise ValueError(f"캔들 캐시 데이터 형식이 올바르지 않아요: {path}")
+    if type(payload.get("candle_count")) is not int or payload["candle_count"] != len(candles):
+        raise ValueError(f"캔들 캐시 개수 기록이 실제 데이터와 달라요: {path}")
+    stored_sha256 = str(payload.get("candles_sha256") or "")
+    if len(stored_sha256) != 64 or stored_sha256 != candles_sha256(candles):
+        raise ValueError(f"캔들 캐시 내용 지문이 일치하지 않아요. 다시 갱신하세요: {path}")
+    return payload
+
+
+def _read_cache_file(
+    path: Path, expected_symbol: str, expected_interval: str,
+) -> list[dict[str, Any]]:
+    return _read_cache_payload(path, expected_symbol, expected_interval)["candles"]
+
+
+def candle_cache_metadata(
+    symbol: str, interval: str = "1d", cache_dir: Path | str = DEFAULT_CACHE_DIR,
+) -> dict[str, Any]:
+    """검증을 통과한 캔들 캐시의 정체성·수집시각·내용 지문만 반환한다."""
+    path = _cache_path(symbol, interval, cache_dir)
+    if not path.exists():
+        raise ValueError(f"{symbol} 캔들 캐시가 없어요: {path}")
+    payload = _read_cache_payload(path, symbol, interval)
+    return {
+        "schema_version": payload["schema_version"],
+        "symbol": payload["symbol"],
+        "interval": payload["interval"],
+        "fetched_at": payload["fetched_at"],
+        "candle_count": payload["candle_count"],
+        "candles_sha256": payload["candles_sha256"],
+    }
 
 
 def load_candles(
@@ -102,7 +169,7 @@ def load_candles(
         candles = market.get_all_candles(client, symbol, interval=interval, limit=need)
         save_candles(symbol, interval, candles, cache_dir=cache_dir)
     else:
-        candles = _read_cache_file(path)
+        candles = _read_cache_file(path, symbol, interval)
 
     if len(candles) < need:
         raise ValueError(
@@ -136,7 +203,7 @@ def fetch_symbols(
     for symbol in symbols:
         path = _cache_path(symbol, interval, cache_dir)
         if not refresh and path.exists():
-            result[symbol] = len(_read_cache_file(path))
+            result[symbol] = len(_read_cache_file(path, symbol, interval))
             continue
         if fetched_any:
             time.sleep(sleep_seconds)

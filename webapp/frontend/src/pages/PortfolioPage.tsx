@@ -2020,6 +2020,15 @@ export function PortfolioPage() {
               <span>{plan.market_regime.reason} {plan.market_regime.data_as_of && `(기준 ${plan.market_regime.data_as_of})`}</span>
             </div>
             <div className="hint" style={{ marginTop: 10 }}>{plan.market_regime.policy_note}</div>
+            {plan.market_regime.cache_metadata && (
+              <div className="hint" style={{ marginTop: 6 }}
+                title={plan.market_regime.cache_metadata.candles_sha256}>
+                검증 캐시 {plan.market_regime.cache_metadata.symbol}·{plan.market_regime.cache_metadata.interval}
+                {" · "}{plan.market_regime.cache_metadata.candle_count}개
+                {" · 저장 "}{new Date(plan.market_regime.cache_metadata.fetched_at).toLocaleString("ko-KR")}
+                {" · SHA-256 "}{plan.market_regime.cache_metadata.candles_sha256.slice(0, 12)}…
+              </div>
+            )}
             {plan.market_regime.evidence.length > 0 && (
               <div className="regime-evidence">
                 {plan.market_regime.evidence.map((row) => (
