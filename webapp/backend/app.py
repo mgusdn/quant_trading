@@ -1078,6 +1078,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         )
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,
+            market_regime=market_regime,
         )
         fixed_shock_ready = stress_test["capital_guard"]["status"] == "within_limits"
         historical_conflict = (

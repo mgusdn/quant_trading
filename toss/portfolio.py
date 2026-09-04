@@ -861,6 +861,7 @@ def build_large_allocation_readiness(
     historical_evidence: dict[str, Any],
     adherence: dict[str, Any],
     review_schedule: dict[str, Any] | None = None,
+    market_regime: dict[str, Any] | None = None,
     *,
     required_review_streak: int = 4,
 ) -> dict[str, Any]:
@@ -891,6 +892,34 @@ def build_large_allocation_readiness(
         if quality_ready else
         str(quality_issues[0] if quality_issues else "기간과 원화 기준을 확인해야 해요.")
     )
+    market_data_required = market_regime is not None
+    market_regime_name = (
+        str(market_regime.get("regime") or "unavailable")
+        if market_regime is not None else "unavailable"
+    )
+    market_data_as_of = (
+        str(market_regime.get("data_as_of") or "").strip()
+        if market_regime is not None else ""
+    )
+    market_data_ready = (
+        not market_data_required
+        or (
+            market_regime_name in {"risk_on", "neutral", "risk_off"}
+            and not bool(market_regime.get("is_stale"))
+            and bool(market_data_as_of)
+        )
+    )
+    if market_data_ready and market_data_required:
+        market_data_detail = (
+            f"VT 최신 완료월 데이터({market_data_as_of})로 현재 목표비중을 계산했어요."
+        )
+    elif market_regime is not None:
+        market_data_detail = str(
+            market_regime.get("reason")
+            or "VT 최신 완료월 데이터가 없어 큰 비중 진입 검토를 잠갔어요. 시장 데이터를 업데이트하세요."
+        )
+    else:
+        market_data_detail = "현재 시장 데이터 검사는 이 호출에서 생략됐어요."
     evidence_integrity = historical_evidence.get("evidence_integrity", {})
     integrity_status = evidence_integrity.get("status", "missing")
     integrity_ready = integrity_status == "source_matched_observed"
@@ -1031,6 +1060,11 @@ def build_large_allocation_readiness(
             "status": "passed" if quality_ready else "pending",
             "detail": quality_detail,
         },
+        *([{
+            "id": "current_market_data", "label": "현재 VT 완료월 데이터",
+            "status": "passed" if market_data_ready else "pending",
+            "detail": market_data_detail,
+        }] if market_data_required else []),
         {
             "id": "evidence_integrity", "label": "실측 출처·원본·VT 신호 대조",
             "status": "passed" if integrity_ready else ("blocked" if integrity_blocked else "pending"),
@@ -1080,10 +1114,10 @@ def build_large_allocation_readiness(
         )
     elif (
         not quality_ready or not integrity_ready or not stress_coverage_ready or not history_ready
-        or not overlay_ready or not path_ready or not goal_ready
+        or not overlay_ready or not path_ready or not goal_ready or not market_data_ready
     ):
         status = "evidence_needed"
-        headline = "큰 비중 판단에 필요한 손실 증거가 부족해요"
+        headline = "큰 비중 판단에 필요한 최신 근거가 부족해요"
         next_action = next(
             criterion["detail"] for criterion in criteria if criterion["status"] == "pending"
         )

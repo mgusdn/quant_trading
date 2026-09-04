@@ -515,7 +515,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string

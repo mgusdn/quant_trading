@@ -1835,7 +1835,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 10
+    assert gate["checks_passed"] == gate["checks_total"] == 11
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
@@ -1852,6 +1852,31 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 10_000_000
     assert all(not ({"recommended", "rank"} & set(row)) for row in entry["options"])
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    stale_regime = {
+        "regime": "unavailable", "data_as_of": "2026-07-31", "is_stale": True,
+        "reason": "최신 완료월 VT 데이터가 없어요.",
+        "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=stale_regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        stale_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert stale_response.status_code == 200, stale_response.text
+    stale_body = stale_response.json()
+    assert stale_body["large_allocation_readiness"]["status"] == "evidence_needed"
+    assert stale_body["entry_plan_comparison"]["status"] == "locked"
+    assert any(
+        row["id"] == "current_market_data" and row["status"] == "pending"
+        for row in stale_body["large_allocation_readiness"]["criteria"]
+    )
     create_order.assert_not_called()
 
     higher_goal_profile = {**profile, "target_amount_krw": 100_000_000}
@@ -1905,8 +1930,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 14
-    assert concentrated_gate["checks_total"] == 15
+    assert concentrated_gate["checks_passed"] == 15
+    assert concentrated_gate["checks_total"] == 16
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"

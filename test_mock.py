@@ -1646,6 +1646,29 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
 
+    fresh_market = {
+        "regime": "neutral", "data_as_of": "2026-08-31",
+        "is_stale": False, "reason": "완료월 데이터 확인",
+    }
+    eligible_with_market = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews, market_regime=fresh_market,
+    )
+    assert eligible_with_market["status"] == "eligible_for_review"
+    assert eligible_with_market["checks_passed"] == eligible_with_market["checks_total"] == 11
+    stale_market = {
+        "regime": "unavailable", "data_as_of": "2026-07-31",
+        "is_stale": True, "reason": "최신 완료월 VT 데이터가 없어요.",
+    }
+    stale_market_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews, market_regime=stale_market,
+    )
+    assert stale_market_gate["status"] == "evidence_needed"
+    assert stale_market_gate["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "current_market_data" and row["status"] == "pending"
+        for row in stale_market_gate["criteria"]
+    )
+
     calm_rows = _portfolio_observed_like_rows()
     calm_rows[54].update({"equity": 4.0, "bond": -0.2, "gold": 1.0, "cash": 0.2})
     calm_history = portfolio.analyze_total_return_history(
