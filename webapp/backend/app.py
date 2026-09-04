@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from datetime import date, datetime, timezone
@@ -21,11 +22,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
-from pydantic import BaseModel, Field, StrictBool  # noqa: E402
+from pydantic import BaseModel, ConfigDict, Field, StrictBool  # noqa: E402
 from starlette.middleware.trustedhost import TrustedHostMiddleware  # noqa: E402
 
 import account_history_store  # noqa: E402
 import brief  # noqa: E402
+import portfolio_cash_flow_valuation_store  # noqa: E402
 import portfolio_evidence_store  # noqa: E402
 import portfolio_observation_store  # noqa: E402
 import portfolio_store  # noqa: E402
@@ -742,6 +744,8 @@ class PortfolioReviewRequest(BaseModel):
 
 
 class PortfolioExternalCashFlowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     occurred_on: date
     amount_krw: float = Field(allow_inf_nan=False)
 
@@ -757,6 +761,13 @@ class PortfolioAccountObservationCorrectionRequest(BaseModel):
     cash_flows_confirmed: Literal[True]
     external_cash_flows: list[PortfolioExternalCashFlowRequest] = Field(default_factory=list)
     reason: str = Field(min_length=1, max_length=200)
+
+
+class PortfolioCashFlowValuationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_amount_krw: float = Field(allow_inf_nan=False)
+    confirmation: Literal[True]
 
 
 class PortfolioTotalReturnRow(BaseModel):
@@ -1189,34 +1200,216 @@ def _account_pilot_budget_ceiling(profile: dict[str, Any]) -> float | None:
     return loss_budget / principal * 100
 
 
+def _used_cash_flow_valuation_ids(
+    observations: list[dict[str, Any]], *, exclude_recorded_at: str | None = None,
+) -> set[str]:
+    used: set[str] = set()
+    for observation in observations:
+        if not isinstance(observation, dict):
+            continue
+        if (
+            exclude_recorded_at is not None
+            and str(observation.get("recorded_at") or "") == exclude_recorded_at
+        ):
+            continue
+        flows = observation.get("external_cash_flows") or []
+        if not isinstance(flows, list):
+            continue
+        for flow in flows:
+            if not isinstance(flow, dict):
+                continue
+            valuation_id = str(flow.get("valuation_id") or "").strip()
+            if valuation_id:
+                used.add(valuation_id)
+    return used
+
+
+def _cash_flow_valuation_summary(
+    policy_fingerprint: str,
+    observations: list[dict[str, Any]],
+    valuations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    used_ids = _used_cash_flow_valuation_ids(observations)
+    current = [
+        item for item in valuations
+        if isinstance(item, dict)
+        and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+    ]
+    latest_by_flow: dict[tuple[str, float], dict[str, Any]] = {}
+    for item in current:
+        key = (
+            str(item.get("expected_occurrence_on") or ""),
+            float(item.get("expected_amount_krw") or 0),
+        )
+        previous = latest_by_flow.get(key)
+        if (
+            previous is None
+            or str(item.get("recorded_at") or "")
+            > str(previous.get("recorded_at") or "")
+        ):
+            latest_by_flow[key] = item
+    active = list(latest_by_flow.values())
+    pending = [
+        {
+            "valuation_id": str(item.get("valuation_id") or ""),
+            "recorded_at": str(item.get("recorded_at") or ""),
+            "expected_occurrence_on": str(item.get("expected_occurrence_on") or ""),
+            "expected_amount_krw": float(item.get("expected_amount_krw") or 0),
+            "total_value_krw": int(round(float(item.get("total_value_krw") or 0))),
+        }
+        for item in active
+        if str(item.get("valuation_id") or "") not in used_ids
+    ]
+    pending.sort(key=lambda item: item["recorded_at"], reverse=True)
+    return {
+        "cash_flow_valuation_records": len(current),
+        "superseded_cash_flow_valuation_records": len(current) - len(active),
+        "excluded_cash_flow_valuation_records": sum(
+            1 for item in valuations
+            if isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "") != policy_fingerprint
+        ),
+        "pending_cash_flow_valuations": pending,
+    }
+
+
 def _account_pilot_analysis(
     profile: dict[str, Any], policy_fingerprint: str,
 ) -> dict[str, Any]:
-    return portfolio.analyze_account_pilot(
-        portfolio_observation_store.load(),
+    observations = portfolio_observation_store.load()
+    valuations = portfolio_cash_flow_valuation_store.load()
+    analysis = portfolio.analyze_account_pilot(
+        observations,
         policy_fingerprint,
         declared_loss_ceiling_pct=_account_pilot_loss_ceiling(profile),
         loss_budget_ceiling_pct=_account_pilot_budget_ceiling(profile),
     )
+    return {
+        **analysis,
+        **_cash_flow_valuation_summary(
+            policy_fingerprint, observations, valuations,
+        ),
+    }
+
+
+def _read_complete_portfolio_account(
+    saved: dict[str, Any], target_weights: dict[str, float], *, blocked_reason: str,
+) -> dict[str, Any]:
+    """주문 없이 토스 보유자산·현금·환율을 같은 시점의 원화 평가액으로 집계한다."""
+    client = get_client()
+    holdings = account.get_holdings(client)
+    buying_krw = order.get_buying_power(client, "KRW")
+    buying_usd = order.get_buying_power(client, "USD")
+    try:
+        exchange_rate = market.get_exchange_rate(client)
+    except Exception:  # noqa: BLE001
+        exchange_rate = None
+    account_analysis = portfolio.analyze_account(
+        holdings.get("items", []), buying_krw, buying_usd, exchange_rate,
+        target_weights, security_types=_load_security_types(),
+        classification_overrides=saved.get("classification_overrides", {}),
+        threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+        can_rebalance=False,
+        blocked_reason=blocked_reason,
+    )
+    if (
+        not account_analysis.get("account_complete")
+        or account_analysis.get("unclassified")
+        or account_analysis.get("excluded_symbols")
+    ):
+        raise ValueError(
+            "모든 보유자산·현금·환율을 한 기준으로 집계한 뒤에만 평가액을 기록해요. "
+            "미분류 자산과 환율 누락을 먼저 해결하세요."
+        )
+    if float(account_analysis.get("total_value_krw") or 0) <= 0:
+        raise ValueError("계좌 평가액이 0원이라 기록할 수 없어요.")
+    return account_analysis
+
+
+def _attach_cash_flow_valuations(
+    flows: list[dict[str, Any]],
+    policy_fingerprint: str,
+    observations: list[dict[str, Any]],
+    *, exclude_recorded_at: str | None = None,
+    valuation_recorded_after: str | None = None,
+    valuation_recorded_no_later_than: str | None = None,
+) -> list[dict[str, Any]]:
+    """정책·날짜·금액이 정확히 맞는 미사용 서버 평가액만 현금흐름에 연결한다."""
+    valuations = portfolio_cash_flow_valuation_store.load()
+    used_ids = _used_cash_flow_valuation_ids(
+        observations, exclude_recorded_at=exclude_recorded_at,
+    )
+    attached: list[dict[str, Any]] = []
+    for flow in flows:
+        candidates = [
+            item for item in valuations
+            if isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+            and str(item.get("expected_occurrence_on") or "") == flow["occurred_on"]
+            and abs(
+                float(item.get("expected_amount_krw") or 0)
+                - float(flow["amount_krw"])
+            ) <= 1e-9
+            and (
+                valuation_recorded_after is None
+                or str(item.get("recorded_at") or "") > valuation_recorded_after
+            )
+            and (
+                valuation_recorded_no_later_than is None
+                or str(item.get("recorded_at") or "")
+                <= valuation_recorded_no_later_than
+            )
+        ]
+        candidates.sort(
+            key=lambda item: str(item.get("recorded_at") or ""), reverse=True,
+        )
+        if (
+            not candidates
+            or str(candidates[0].get("valuation_id") or "") in used_ids
+        ):
+            attached.append(dict(flow))
+            continue
+        valuation = candidates[0]
+        valuation_id = str(valuation["valuation_id"])
+        used_ids.add(valuation_id)
+        attached.append({
+            **flow,
+            "valuation_id": valuation_id,
+            "valuation_recorded_at": str(valuation["recorded_at"]),
+            "valuation_before_krw": float(valuation["total_value_krw"]),
+            "valuation_expected_amount_krw": float(valuation["expected_amount_krw"]),
+            "valuation_policy_fingerprint": policy_fingerprint,
+            "valuation_source": "toss_account_query",
+        })
+    return attached
 
 
 def _normalize_portfolio_external_cash_flows(
     raw_items: list[PortfolioExternalCashFlowRequest] | list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     normalized = []
+    seen: set[tuple[str, float]] = set()
     for item in raw_items:
         flow = _model_dict(item) if isinstance(item, BaseModel) else item
         amount = float(flow["amount_krw"])
         if amount == 0:
             raise ValueError("외부 입·출금은 0이 아닌 금액으로 입력하세요.")
         occurred_on = flow["occurred_on"]
-        normalized.append({
+        normalized_flow = {
             "occurred_on": (
                 occurred_on.isoformat()
                 if isinstance(occurred_on, date) else str(occurred_on)
             ),
             "amount_krw": amount,
-        })
+        }
+        key = (normalized_flow["occurred_on"], amount)
+        if key in seen:
+            raise ValueError(
+                "같은 날 같은 금액의 입·출금은 시점을 구분할 수 없어요. 합계로 입력하거나 "
+                "서로 다른 금액으로 확인하세요."
+            )
+        seen.add(key)
+        normalized.append(normalized_flow)
     return normalized
 
 
@@ -1249,23 +1442,35 @@ def api_portfolio_account_observations_export() -> Response:
         items = portfolio_observation_store.load()
         if not items:
             raise ValueError("내보낼 실계좌 관찰 기록이 없어요.")
+        cash_flow_valuations = portfolio_cash_flow_valuation_store.load()
         assessment = portfolio.assess_profile(saved)
         policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
-        account_pilot = portfolio.analyze_account_pilot(
-            items, policy_fingerprint,
-            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
-            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
-        )
+        account_pilot = {
+            **portfolio.analyze_account_pilot(
+                items, policy_fingerprint,
+                declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
+                loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+            ),
+            **_cash_flow_valuation_summary(
+                policy_fingerprint, items, cash_flow_valuations,
+            ),
+        }
         bundle = {
-            "schema_version": 1,
+            "schema_version": 2,
             "exported_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "current_policy_fingerprint": policy_fingerprint,
             "methodology_fingerprint": portfolio.account_pilot_methodology_fingerprint(),
             "methodology": portfolio.account_pilot_methodology(),
             "observations_sha256": portfolio.account_observations_fingerprint(items),
+            "cash_flow_valuations_sha256": (
+                portfolio.account_cash_flow_valuations_fingerprint(
+                    cash_flow_valuations,
+                )
+            ),
             "items": items,
+            "cash_flow_valuations": cash_flow_valuations,
             "account_pilot": account_pilot,
             "import_supported": False,
             "boundary": (
@@ -1281,8 +1486,99 @@ def api_portfolio_account_observations_export() -> Response:
                 "Content-Disposition": (
                     'attachment; filename="portfolio_account_observations_bundle.json"'
                 ),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
             },
         )
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.post("/api/portfolio-account-cash-flow-valuation")
+def api_portfolio_account_cash_flow_valuation(
+    request: PortfolioCashFlowValuationRequest,
+) -> dict[str, Any]:
+    """외부 입·출금 실행 직전의 실계좌 평가액을 주문 없이 서버에서 기록한다."""
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        if assessment["status"] != "ready":
+            raise ValueError("투자 준비 항목을 해결한 뒤 현금흐름 시점 평가액을 남기세요.")
+        payload = _model_dict(request)
+        expected_amount = float(payload["expected_amount_krw"])
+        if expected_amount == 0:
+            raise ValueError("예정 입·출금액은 0이 아니어야 해요.")
+        market_regime = _load_market_regime()
+        allocation = portfolio.target_allocation(
+            assessment["confirmed_risk_level"], market_regime["regime"],
+        )
+        policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        observations = portfolio_observation_store.load()
+        if not any(
+            isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+            for item in observations
+        ):
+            raise ValueError(
+                "현재 실계좌 파일럿의 첫 기준점을 기록한 뒤 입·출금 직전 평가를 남기세요."
+            )
+        account_analysis = _read_complete_portfolio_account(
+            saved, allocation["final"],
+            blocked_reason="입·출금 직전 평가는 기록만 하며 주문을 만들지 않아요.",
+        )
+        total_value = float(account_analysis["total_value_krw"])
+        if expected_amount < 0 and total_value + expected_amount <= 0:
+            raise ValueError("예정 출금 뒤 계좌 평가액이 0 이하가 될 수 없어요.")
+        recorded_at = datetime.now(timezone.utc).astimezone().isoformat()
+        expected_on = recorded_at[:10]
+        valuation_id = hashlib.sha256(
+            (
+                f"{policy_fingerprint}|{recorded_at}|"
+                f"{expected_on}|{expected_amount:.10f}|{total_value:.4f}"
+            ).encode("utf-8")
+        ).hexdigest()
+        current_weights = account_analysis.get("current_weights") or {}
+        valuation = {
+            "schema_version": 1,
+            "valuation_id": valuation_id,
+            "recorded_at": recorded_at,
+            "expected_occurrence_on": expected_on,
+            "expected_amount_krw": expected_amount,
+            "policy_fingerprint": policy_fingerprint,
+            "total_value_krw": int(round(total_value)),
+            "values_krw": {
+                asset: int(round(float(
+                    (account_analysis.get("values_krw") or {}).get(asset) or 0,
+                )))
+                for asset in portfolio.ASSET_CLASSES
+            },
+            "weights_pct": {
+                asset: round(float(current_weights.get(asset) or 0), 6)
+                for asset in portfolio.ASSET_CLASSES
+            },
+            "target_weights_pct": {
+                asset: float(allocation["final"][asset])
+                for asset in portfolio.ASSET_CLASSES
+            },
+            "data_source": "toss_account_query",
+            "purpose": "before_external_cash_flow",
+            "user_confirmation": True,
+        }
+        items = portfolio_cash_flow_valuation_store.append(valuation)
+        return {
+            "valuation": valuation,
+            **_cash_flow_valuation_summary(
+                policy_fingerprint, observations, items,
+            ),
+            "boundary": (
+                "평가 직후 같은 날 예정금액의 외부 입·출금을 실행해야 연결돼요. "
+                "이 기록은 주문이나 이체를 실행하지 않아요."
+            ),
+        }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -1322,42 +1618,29 @@ def api_portfolio_account_observation(
         )
         if not current_policy_items and external_cash_flows:
             raise ValueError("첫 기준점에는 이전 구간이 없으므로 외부 입·출금을 넣지 않아요.")
+        external_cash_flows = _attach_cash_flow_valuations(
+            external_cash_flows, policy_fingerprint, stored,
+            valuation_recorded_after=(
+                max(
+                    str(item.get("recorded_at") or "")
+                    for item in current_policy_items
+                )
+                if current_policy_items else None
+            ),
+        )
 
-        client = get_client()
-        holdings = account.get_holdings(client)
-        buying_krw = order.get_buying_power(client, "KRW")
-        buying_usd = order.get_buying_power(client, "USD")
-        try:
-            exchange_rate = market.get_exchange_rate(client)
-        except Exception:  # noqa: BLE001
-            exchange_rate = None
-        account_analysis = portfolio.analyze_account(
-            holdings.get("items", []), buying_krw, buying_usd, exchange_rate,
-            allocation["final"], security_types=_load_security_types(),
-            classification_overrides=saved.get("classification_overrides", {}),
-            threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
-            can_rebalance=False,
+        account_analysis = _read_complete_portfolio_account(
+            saved, allocation["final"],
             blocked_reason="월 관찰은 기록만 하며 리밸런싱 주문을 만들지 않아요.",
         )
-        if (
-            not account_analysis.get("account_complete")
-            or account_analysis.get("unclassified")
-            or account_analysis.get("excluded_symbols")
-        ):
-            raise ValueError(
-                "모든 보유자산·현금·환율을 한 기준으로 집계한 뒤에만 관찰을 기록해요. "
-                "미분류 자산과 환율 누락을 먼저 해결하세요."
-            )
         total_value = float(account_analysis.get("total_value_krw") or 0)
-        if total_value <= 0:
-            raise ValueError("계좌 평가액이 0원이라 관찰 기준점을 남길 수 없어요.")
         current_weights = account_analysis.get("current_weights") or {}
         max_deviation = max(
             abs(float(current_weights.get(asset) or 0) - float(allocation["final"][asset]))
             for asset in portfolio.ASSET_CLASSES
         )
         observation = {
-            "schema_version": 1,
+            "schema_version": 2,
             "recorded_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "policy_fingerprint": policy_fingerprint,
             "total_value_krw": int(round(total_value)),
@@ -1389,11 +1672,7 @@ def api_portfolio_account_observation(
         return {
             "observation": observation,
             "items": items,
-            "account_pilot": portfolio.analyze_account_pilot(
-                items, policy_fingerprint,
-                declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
-                loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
-            ),
+            "account_pilot": _account_pilot_analysis(saved, policy_fingerprint),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -1430,6 +1709,17 @@ def api_portfolio_account_observation_correction(
         if len(targets) != 1:
             raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
         ordered = sorted(matching, key=lambda item: str(item.get("recorded_at") or ""))
+        target_index = ordered.index(targets[0])
+        previous_recorded_at = (
+            str(ordered[target_index - 1].get("recorded_at") or "")
+            if target_index > 0 else None
+        )
+        external_cash_flows = _attach_cash_flow_valuations(
+            external_cash_flows, policy_fingerprint, stored,
+            exclude_recorded_at=target_recorded_at,
+            valuation_recorded_after=previous_recorded_at,
+            valuation_recorded_no_later_than=target_recorded_at,
+        )
         if ordered and ordered[0] is targets[0] and external_cash_flows:
             raise ValueError("첫 기준점에는 이전 성과 구간이 없어 외부 입·출금을 넣을 수 없어요.")
 

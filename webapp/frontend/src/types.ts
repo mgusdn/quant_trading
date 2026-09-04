@@ -509,6 +509,20 @@ export interface PortfolioAccountAnalysis {
 export interface PortfolioAccountCashFlow {
   occurred_on: string
   amount_krw: number
+  valuation_id?: string
+  valuation_recorded_at?: string
+  valuation_before_krw?: number
+  valuation_expected_amount_krw?: number
+  valuation_policy_fingerprint?: string
+  valuation_source?: "toss_account_query"
+}
+
+export interface PortfolioPendingCashFlowValuation {
+  valuation_id: string
+  recorded_at: string
+  expected_occurrence_on: string
+  expected_amount_krw: number
+  total_value_krw: number
 }
 
 export interface PortfolioAccountObservationAmendment {
@@ -545,7 +559,12 @@ export interface PortfolioAccountPilotInterval {
   external_cash_flow_krw: number
   gross_external_cash_flow_krw: number
   gross_cash_flow_pct: number | null
+  large_cash_flow_detected: boolean
   large_cash_flow_requires_revaluation: boolean
+  cash_flow_time_valued: boolean
+  cash_flow_valuation_count: number
+  return_method: "modified_dietz_estimate" | "cash_flow_time_twr"
+  revaluation_error: string | null
   error: string | null
   policy_adherent: boolean
   start_max_deviation_pct: number | null
@@ -586,9 +605,15 @@ export interface PortfolioAccountPilot {
   latest_amendment_count: number
   latest_gross_cash_flow_pct: number | null
   latest_large_cash_flow_requires_revaluation: boolean
+  latest_cash_flow_time_valued: boolean
+  latest_cash_flow_valuation_count: number
+  cash_flow_valuation_records: number
+  superseded_cash_flow_valuation_records: number
+  excluded_cash_flow_valuation_records: number
+  pending_cash_flow_valuations: PortfolioPendingCashFlowValuation[]
   intervals: PortfolioAccountPilotInterval[]
   latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid"
-  return_method: "modified_dietz_estimate"
+  return_method: "modified_dietz_or_cash_flow_time_twr"
   research_url: string
   message: string
   methodology_note: string

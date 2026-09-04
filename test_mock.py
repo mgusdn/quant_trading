@@ -596,12 +596,13 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
     assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
+    assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
     assert methodology_fingerprint.startswith("m11-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c11-")
-    assert pilot_methodology_fingerprint.startswith("pm2-")
+    assert pilot_methodology_fingerprint.startswith("pm3-")
     assert policy_fingerprint.startswith("v11-")
-    assert pilot_fingerprint.startswith("p2-")
+    assert pilot_fingerprint.startswith("p3-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -4684,6 +4685,13 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert portfolio.account_observations_fingerprint([
         {**observations[0], "amendment_history": [{"reason": "정정"}]},
     ]) != observation_fingerprint
+    valuation_fingerprint = portfolio.account_cash_flow_valuations_fingerprint([{
+        "valuation_id": "valuation-1", "total_value_krw": 10_000_000,
+    }])
+    assert len(valuation_fingerprint) == 64
+    assert portfolio.account_cash_flow_valuations_fingerprint([{
+        "valuation_id": "valuation-1", "total_value_krw": 10_000_001,
+    }]) != valuation_fingerprint
     value = 10_000_000.0
     for index, observed_on in enumerate(observation_dates[1:], start=1):
         start_on = date.fromisoformat(observation_dates[index - 1])
@@ -4730,7 +4738,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert abs(result["cumulative_return_pct"] - 12.682503) < 1e-5
     assert result["max_drawdown_pct"] == 0
     assert all(abs(row["return_pct"] - 1) < 1e-5 for row in result["intervals"])
-    assert result["return_method"] == "modified_dietz_estimate"
+    assert result["return_method"] == "modified_dietz_or_cash_flow_time_twr"
     assert "단순 평가액 증감을 성과로 사용하지 않" in result["methodology_note"]
     assert "보장되지 않" in result["guarantee_boundary"]
 
@@ -4750,8 +4758,91 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert material["measurement_qualified_intervals"] == 0
     assert material["latest_gross_cash_flow_pct"] == 10
     assert material["latest_large_cash_flow_requires_revaluation"] is True
+    assert material["latest_cash_flow_time_valued"] is False
+    assert material["intervals"][0]["return_method"] == "modified_dietz_estimate"
     assert material["intervals"][0]["return_pct"] is not None
     assert "10.0% 이상" in material["message"]
+
+    cash_flow_time_valued = [
+        {
+            **observations[0],
+            "total_value_krw": 10_000_000,
+        },
+        {
+            **observations[1],
+            "total_value_krw": 11_550_000,
+            "external_cash_flows": [{
+                "occurred_on": "2025-08-16",
+                "amount_krw": 1_000_000,
+                "valuation_id": "server-snapshot-1",
+                "valuation_recorded_at": "2025-08-16T08:30:00+09:00",
+                "valuation_before_krw": 10_500_000,
+                "valuation_expected_amount_krw": 1_000_000,
+                "valuation_policy_fingerprint": policy_id,
+                "valuation_source": "toss_account_query",
+            }],
+        },
+    ]
+    valued = portfolio.analyze_account_pilot(
+        cash_flow_time_valued, policy_id, as_of=date(2025, 9, 2),
+    )
+    expected_linked_return = ((10_500_000 / 10_000_000)
+                              * (11_550_000 / 11_500_000) - 1) * 100
+    assert valued["status"] == "observing"
+    assert valued["current_interval_streak"] == 1
+    assert valued["measurement_qualified_intervals"] == 1
+    assert valued["latest_large_cash_flow_requires_revaluation"] is False
+    assert valued["latest_cash_flow_time_valued"] is True
+    assert valued["latest_cash_flow_valuation_count"] == 1
+    assert valued["intervals"][0]["large_cash_flow_detected"] is True
+    assert valued["intervals"][0]["cash_flow_time_valued"] is True
+    assert valued["intervals"][0]["return_method"] == "cash_flow_time_twr"
+    assert abs(valued["intervals"][0]["return_pct"] - expected_linked_return) < 1e-6
+
+    mismatched_valuation = [dict(row) for row in cash_flow_time_valued]
+    mismatched_valuation[1] = {
+        **mismatched_valuation[1],
+        "external_cash_flows": [{
+            **mismatched_valuation[1]["external_cash_flows"][0],
+            "valuation_expected_amount_krw": 900_000,
+        }],
+    }
+    mismatch = portfolio.analyze_account_pilot(
+        mismatched_valuation, policy_id, as_of=date(2025, 9, 2),
+    )
+    assert mismatch["status"] == "large_cash_flow_unvalued"
+    assert mismatch["current_interval_streak"] == 0
+    assert mismatch["intervals"][0]["cash_flow_time_valued"] is False
+    assert "같은 날·같은 금액" in mismatch["intervals"][0]["revaluation_error"]
+
+    partially_valued = [
+        {**observations[0], "total_value_krw": 10_000_000},
+        {
+            **observations[1],
+            "total_value_krw": 10_500_000,
+            "external_cash_flows": [
+                {
+                    "occurred_on": "2025-08-10",
+                    "amount_krw": 600_000,
+                    "valuation_id": "server-snapshot-partial",
+                    "valuation_recorded_at": "2025-08-10T08:30:00+09:00",
+                    "valuation_before_krw": 10_200_000,
+                    "valuation_expected_amount_krw": 600_000,
+                    "valuation_policy_fingerprint": policy_id,
+                    "valuation_source": "toss_account_query",
+                },
+                {"occurred_on": "2025-08-20", "amount_krw": -500_000},
+            ],
+        },
+    ]
+    partial = portfolio.analyze_account_pilot(
+        partially_valued, policy_id, as_of=date(2025, 9, 2),
+    )
+    assert partial["latest_gross_cash_flow_pct"] == 11
+    assert partial["status"] == "large_cash_flow_unvalued"
+    assert partial["latest_cash_flow_time_valued"] is False
+    assert partial["intervals"][0]["cash_flow_valuation_count"] == 1
+    assert "직전 계좌 평가 기록" in partial["intervals"][0]["revaluation_error"]
 
     below_material = [dict(row) for row in material_flow]
     below_material[1] = {

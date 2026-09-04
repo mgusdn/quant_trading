@@ -547,6 +547,8 @@ export function PortfolioPage() {
   }>>([])
   const [observationFlowsConfirmed, setObservationFlowsConfirmed] = useState(false)
   const [observationNote, setObservationNote] = useState("")
+  const [cashFlowValuationAmount, setCashFlowValuationAmount] = useState("")
+  const [cashFlowValuationConfirmed, setCashFlowValuationConfirmed] = useState(false)
   const [correctionOpen, setCorrectionOpen] = useState(false)
   const [correctionCashFlows, setCorrectionCashFlows] = useState<Array<{
     occurred_on: string
@@ -698,6 +700,26 @@ export function PortfolioPage() {
       setObservationCashFlows([])
       setObservationFlowsConfirmed(false)
       setObservationNote("")
+      await loadPlan(true)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const recordCashFlowValuation = async () => {
+    const amount = Number(cashFlowValuationAmount)
+    if (!cashFlowValuationConfirmed || !Number.isFinite(amount) || amount === 0) {
+      setError("오늘 실행할 0이 아닌 입·출금 예정액과 직전 평가 동의를 확인하세요.")
+      return
+    }
+    setWorking(true)
+    setError(null)
+    try {
+      await api.recordPortfolioCashFlowValuation(amount)
+      setCashFlowValuationAmount("")
+      setCashFlowValuationConfirmed(false)
       await loadPlan(true)
     } catch (e) {
       setError(message(e))
@@ -2088,6 +2110,47 @@ export function PortfolioPage() {
                       최근 구간 외부 입·출금 절대액 {plan.account_pilot.latest_gross_cash_flow_pct.toFixed(1)}%
                       {` · ${plan.account_pilot.large_cash_flow_pct.toFixed(1)}%부터 현금흐름 시점 재평가 필요`}
                     </small>
+                  )}
+                  {plan.account_pilot.latest_cash_flow_time_valued && (
+                    <small className="hint account-pilot-limit">
+                      최근 큰 현금흐름 {plan.account_pilot.latest_cash_flow_valuation_count}건은
+                      서버가 직전에 조회한 평가액으로 하위기간 수익률을 연결했어요.
+                    </small>
+                  )}
+                  {plan.account_pilot.current_policy_observations > 0 && (
+                    <div className="account-pilot-form account-pilot-cash-flow-valuation">
+                      <div className="account-pilot-form-title">
+                        <strong>큰 입·출금 직전 계좌 평가</strong>
+                      </div>
+                      <span className="hint">
+                        이번 관찰 구간의 입·출금 절대액 합계가 시작 평가액의 {plan.account_pilot.large_cash_flow_pct.toFixed(1)}%
+                        이상일 수 있다면, 돈을 옮기기 직전에 오늘의 예정금액을 입력하세요. 계좌만 조회하며 이체·주문은 하지 않습니다.
+                      </span>
+                      <input type="number" step={10000} value={cashFlowValuationAmount} disabled={working}
+                        aria-label="오늘 예정 입출금액" placeholder="+입금 / -출금 예정액"
+                        onChange={(event) => setCashFlowValuationAmount(event.target.value)} />
+                      <label className="portfolio-check compact">
+                        <input type="checkbox" checked={cashFlowValuationConfirmed} disabled={working}
+                          onChange={(event) => setCashFlowValuationConfirmed(event.target.checked)} />
+                        <span>평가 직후 오늘 같은 금액을 외부에서 넣거나 뺄 예정이며, 이 버튼이 이체를 실행하지 않음을 이해했어요.</span>
+                      </label>
+                      <button type="button" className="btn btn-secondary"
+                        disabled={working || !cashFlowValuationConfirmed || !cashFlowValuationAmount}
+                        onClick={recordCashFlowValuation}>입·출금 직전 평가액 기록</button>
+                      {plan.account_pilot.pending_cash_flow_valuations.length > 0 && (
+                        <div className="hint">
+                          연결 대기 {plan.account_pilot.pending_cash_flow_valuations.length}건
+                          {plan.account_pilot.superseded_cash_flow_valuation_records > 0
+                            ? ` · 더 최근 평가로 대체된 감사기록 ${plan.account_pilot.superseded_cash_flow_valuation_records}건`
+                            : ""}
+                          {plan.account_pilot.pending_cash_flow_valuations.slice(0, 3).map((item) => (
+                            <span key={item.valuation_id} style={{ display: "block" }}>
+                              {item.expected_occurrence_on} {formatWon(item.expected_amount_krw)} · 직전 계좌 {formatWon(item.total_value_krw)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                   {plan.account_pilot.current_policy_observations > 1 && !correctionOpen && (
                     <div className="account-pilot-correction-trigger">

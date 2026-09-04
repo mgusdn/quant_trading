@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import account_history_store  # noqa: E402
 import app as appmod  # noqa: E402
+import portfolio_cash_flow_valuation_store  # noqa: E402
 import portfolio_evidence_store  # noqa: E402
 import portfolio_observation_store  # noqa: E402
 import portfolio_store  # noqa: E402
@@ -583,6 +584,40 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
     print("✅ portfolio_observation_store: 0600·월 덮어쓰기 방지·입출금 정정 감사이력 OK")
 
 
+def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "portfolio_cash_flow_valuations.json"
+        valuation = {
+            "schema_version": 1,
+            "valuation_id": "valuation-1",
+            "recorded_at": "2026-09-05T09:00:00+09:00",
+            "expected_occurrence_on": "2026-09-05",
+            "expected_amount_krw": 1_000_000,
+            "policy_fingerprint": "p3-current",
+            "total_value_krw": 10_500_000,
+            "data_source": "toss_account_query",
+        }
+        items = portfolio_cash_flow_valuation_store.append(valuation, path=path)
+        assert items == [valuation]
+        assert portfolio_cash_flow_valuation_store.load(path) == [valuation]
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        rechecked = {
+            **valuation,
+            "valuation_id": "valuation-2",
+            "recorded_at": "2026-09-05T09:01:00+09:00",
+            "total_value_krw": 10_510_000,
+        }
+        items = portfolio_cash_flow_valuation_store.append(rechecked, path=path)
+        assert items == [valuation, rechecked]
+        try:
+            portfolio_cash_flow_valuation_store.append(valuation, path=path)
+        except ValueError as exc:
+            assert "이미 있어요" in str(exc)
+        else:
+            raise AssertionError("같은 평가 식별자를 중복 저장하면 안 됩니다.")
+    print("✅ portfolio_cash_flow_valuation_store: 0600·재평가 보존·동일 ID 차단 OK")
+
+
 def test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok():
     """환율 조회(market.get_exchange_rate)는 항상 mock 처리 — 실제 네트워크 호출 금지."""
     store: list[dict] = []
@@ -1140,6 +1175,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
         )
     assert baseline.status_code == 200, baseline.text
     body = baseline.json()
+    assert body["observation"]["schema_version"] == 2
     assert body["observation"]["total_value_krw"] == 10_000_000
     assert body["observation"]["values_krw"] == {
         "equity": 8_000_000, "bond": 1_000_000, "gold": 500_000, "cash": 500_000,
@@ -1160,6 +1196,193 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert "0이 아닌" in zero_flow.json()["detail"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-account-observation: 서버 계좌값 기준점 + 주문 미호출 OK")
+
+
+def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
+    profile = _portfolio_profile(experience_level="over_3y")
+    level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
+    target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
+    baseline_on = date.today() - timedelta(days=30)
+    observations = [{
+        "schema_version": 1,
+        "recorded_at": f"{baseline_on.isoformat()}T09:00:00+09:00",
+        "policy_fingerprint": pilot_fingerprint,
+        "total_value_krw": 10_000_000,
+        "values_krw": {
+            "equity": 8_000_000, "bond": 1_000_000,
+            "gold": 500_000, "cash": 500_000,
+        },
+        "weights_pct": dict(target), "target_weights_pct": dict(target),
+        "max_deviation_pct": 0, "cash_flows_confirmed": True,
+        "external_cash_flows": [], "data_source": "toss_account_query",
+    }]
+    valuations: list[dict] = []
+
+    def append_observation(value):
+        observations.append(value)
+        return list(observations)
+
+    def append_valuation(value):
+        valuations.append(value)
+        return list(valuations)
+
+    initial_snapshot_holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "83.2", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "10.4", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "5.2", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+    ]}
+    snapshot_holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "84", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "10.5", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "5.25", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+    ]}
+    ending_holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "92.4", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "11.55", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "5.775", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+    ]}
+    stage = {"index": -1}
+
+    def get_holdings(_client):
+        stage["index"] += 1
+        return [initial_snapshot_holdings, snapshot_holdings, ending_holdings][stage["index"]]
+
+    def buying_power(_client, currency):
+        if currency == "USD":
+            return 0
+        return [520_000, 525_000, 577_500][stage["index"]]
+
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_observation_store, "load",
+             side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "append", side_effect=append_observation,
+         ), \
+         mock.patch.object(
+             portfolio_cash_flow_valuation_store, "load",
+             side_effect=lambda: list(valuations),
+         ), \
+         mock.patch.object(
+             portfolio_cash_flow_valuation_store, "append", side_effect=append_valuation,
+         ), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", side_effect=get_holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        client = TestClient(appmod.app)
+        before_flow_initial = client.post(
+            "/api/portfolio-account-cash-flow-valuation",
+            json={"expected_amount_krw": 1_000_000, "confirmation": True},
+        )
+        before_flow = client.post(
+            "/api/portfolio-account-cash-flow-valuation",
+            json={"expected_amount_krw": 1_000_000, "confirmation": True},
+        )
+        observed = client.post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{
+                    "occurred_on": date.today().isoformat(),
+                    "amount_krw": 1_000_000,
+                }],
+                "note": "큰 입금 뒤 월 관찰",
+            },
+        )
+        forged = client.post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{
+                    "occurred_on": date.today().isoformat(),
+                    "amount_krw": 1_000_000,
+                    "valuation_before_krw": 99_999_999,
+                    "valuation_source": "toss_account_query",
+                }],
+                "note": "클라이언트 평가액 위조 시도",
+            },
+        )
+        duplicate_flow = client.post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [
+                    {"occurred_on": date.today().isoformat(), "amount_krw": 100_000},
+                    {"occurred_on": date.today().isoformat(), "amount_krw": 100_000},
+                ],
+                "note": "같은 날 같은 금액 중복",
+            },
+        )
+
+    assert before_flow_initial.status_code == 200, before_flow_initial.text
+    assert before_flow.status_code == 200, before_flow.text
+    valuation_body = before_flow.json()
+    assert valuation_body["valuation"]["total_value_krw"] == 10_500_000
+    assert valuation_body["valuation"]["data_source"] == "toss_account_query"
+    assert valuation_body["valuation"]["expected_occurrence_on"] == date.today().isoformat()
+    assert valuation_body["pending_cash_flow_valuations"][0]["expected_amount_krw"] == 1_000_000
+    assert valuation_body["cash_flow_valuation_records"] == 2
+    assert valuation_body["superseded_cash_flow_valuation_records"] == 1
+    assert len(valuation_body["pending_cash_flow_valuations"]) == 1
+    assert observed.status_code == 200, observed.text
+    observed_body = observed.json()
+    flow = observed_body["observation"]["external_cash_flows"][0]
+    assert flow["valuation_id"] == valuation_body["valuation"]["valuation_id"]
+    assert flow["valuation_id"] != before_flow_initial.json()["valuation"]["valuation_id"]
+    assert flow["valuation_before_krw"] == 10_500_000
+    assert flow["valuation_source"] == "toss_account_query"
+    pilot = observed_body["account_pilot"]
+    assert pilot["latest_cash_flow_time_valued"] is True
+    assert pilot["latest_large_cash_flow_requires_revaluation"] is False
+    assert pilot["current_interval_streak"] == 1
+    assert pilot["intervals"][0]["return_method"] == "cash_flow_time_twr"
+    assert pilot["pending_cash_flow_valuations"] == []
+    assert forged.status_code == 422
+    assert "extra_forbidden" in forged.text
+    assert duplicate_flow.status_code == 400
+    assert "시점을 구분할 수 없어요" in duplicate_flow.json()["detail"]
+    create_order.assert_not_called()
+    print("✅ 큰 입출금 직전 서버 평가액: 시간가중 연결·위조/중복사용 방지·무주문 OK")
+
+
+def test_portfolio_cash_flow_valuation_requires_current_baseline():
+    profile = _portfolio_profile(experience_level="over_3y")
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", return_value=[]), \
+         mock.patch.object(appmod, "_load_market_regime", return_value={
+             "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+             "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+         }), \
+         mock.patch.object(appmod, "get_client") as get_client, \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).post(
+            "/api/portfolio-account-cash-flow-valuation",
+            json={"expected_amount_krw": 1_000_000, "confirmation": True},
+        )
+    assert response.status_code == 400
+    assert "첫 기준점" in response.json()["detail"]
+    get_client.assert_not_called()
+    create_order.assert_not_called()
+    print("✅ 큰 입출금 직전 평가: 현재 정책 기준점 전 기록·계좌조회·주문 차단 OK")
 
 
 def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows():
@@ -1215,8 +1438,22 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
         stored[index] = updated
         return list(stored), updated
 
+    later_snapshot = {
+        "valuation_id": "too-late-for-correction",
+        "recorded_at": f"{end_on.isoformat()}T12:00:00+09:00",
+        "expected_occurrence_on": flow_on.isoformat(),
+        "expected_amount_krw": 200_000,
+        "policy_fingerprint": pilot_fingerprint,
+        "total_value_krw": 10_100_000,
+        "data_source": "toss_account_query",
+    }
+
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(
+             portfolio_cash_flow_valuation_store, "load",
+             return_value=[later_snapshot],
+         ), \
          mock.patch.object(
              portfolio_observation_store, "amend_external_cash_flows",
              side_effect=amend_observation,
@@ -1251,6 +1488,7 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
     body = corrected.json()
     assert body["observation"]["total_value_krw"] == 10_200_000
     assert body["observation"]["external_cash_flows"][0]["amount_krw"] == 200_000
+    assert "valuation_id" not in body["observation"]["external_cash_flows"][0]
     assert body["observation"]["amendment_history"][0]["reason"] == "입금액 오기 수정"
     assert body["account_pilot"]["latest_amendment_count"] == 1
     assert invalid.status_code == 400
@@ -1288,10 +1526,24 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
             "replacement_external_cash_flows": [],
         }],
     }]
+    cash_flow_valuations = [{
+        "schema_version": 1,
+        "valuation_id": "valuation-export-1",
+        "recorded_at": f"{date.today().isoformat()}T11:00:00+09:00",
+        "expected_occurrence_on": date.today().isoformat(),
+        "expected_amount_krw": 1_000_000,
+        "policy_fingerprint": pilot_fingerprint,
+        "total_value_krw": 10_000_000,
+        "data_source": "toss_account_query",
+    }]
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(
              portfolio_observation_store, "load", return_value=observations,
+         ), \
+         mock.patch.object(
+             portfolio_cash_flow_valuation_store, "load",
+             return_value=cash_flow_valuations,
          ), \
          mock.patch.object(appmod, "get_client") as get_client, \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -1305,17 +1557,24 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         'filename="portfolio_account_observations_bundle.json"'
         in exported.headers["content-disposition"]
     )
+    assert exported.headers["cache-control"] == "no-store"
+    assert exported.headers["x-content-type-options"] == "nosniff"
     body = exported.json()
-    assert body["schema_version"] == 1
+    assert body["schema_version"] == 2
     assert body["items"] == observations
     assert body["observations_sha256"] == portfolio.account_observations_fingerprint(
         observations,
     )
+    assert body["cash_flow_valuations"] == cash_flow_valuations
+    assert body["cash_flow_valuations_sha256"] == (
+        portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
+    )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm2-")
+    assert body["methodology_fingerprint"].startswith("pm3-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["latest_amendment_count"] == 1
+    assert len(body["account_pilot"]["pending_cash_flow_valuations"]) == 1
     assert body["import_supported"] is False
     assert "다시 가져오거나" in body["boundary"]
     assert "인증" in body["boundary"]
@@ -3029,6 +3288,7 @@ if __name__ == "__main__":
     test_account_history_snapshot_endpoint_accumulates()
     test_account_history_store_round_trips_market_value_krw_converted()
     test_portfolio_observation_store_is_private_and_never_overwrites_same_month()
+    test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
     test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok()
     test_account_history_snapshot_endpoint_survives_exchange_rate_failure()
     test_tax_summary_endpoint_computes_unrealized_gain_and_hint()
@@ -3048,6 +3308,8 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_collects_missing_symbols()
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
+    test_portfolio_cash_flow_valuation_links_large_flow_without_orders()
+    test_portfolio_cash_flow_valuation_requires_current_baseline()
     test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows()
     test_portfolio_account_observations_export_is_read_only_and_reproducible()
     test_portfolio_store_round_trip_and_review_date()

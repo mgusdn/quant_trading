@@ -117,6 +117,21 @@ export const api = {
     putJson<PortfolioProfileResponse>("/api/portfolio-profile", profile),
   portfolioPlan: (includeAccount = true) =>
     getJson<PortfolioPlanResponse>("/api/portfolio-plan", { include_account: includeAccount }),
+  recordPortfolioCashFlowValuation: (expectedAmountKrw: number) =>
+    postJson<{
+      valuation: {
+        valuation_id: string
+        recorded_at: string
+        expected_occurrence_on: string
+        expected_amount_krw: number
+        total_value_krw: number
+        data_source: "toss_account_query"
+      }
+      boundary: string
+    }>("/api/portfolio-account-cash-flow-valuation", {
+      expected_amount_krw: expectedAmountKrw,
+      confirmation: true,
+    }),
   recordPortfolioAccountObservation: (value: {
     cash_flows_confirmed: true
     external_cash_flows: PortfolioAccountCashFlow[]

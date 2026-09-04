@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 2
+ACCOUNT_PILOT_POLICY_VERSION = 3
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -835,7 +835,7 @@ def account_pilot_methodology() -> dict[str, Any]:
     """실계좌 관찰만 재시작시키는 독립 측정 방법을 정규화한다."""
     return {
         "pilot_policy_version": ACCOUNT_PILOT_POLICY_VERSION,
-        "return_method": "modified_dietz_estimate",
+        "return_method": "modified_dietz_or_cash_flow_time_twr",
         "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
@@ -843,7 +843,10 @@ def account_pilot_methodology() -> dict[str, Any]:
         "large_cash_flow_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
         "large_cash_flow_basis": "gross_absolute_flows_divided_by_beginning_value",
         "large_cash_flow_requires_subperiod_valuation": True,
-        "subperiod_valuation_supported": False,
+        "subperiod_valuation_supported": True,
+        "subperiod_valuation_source": "toss_account_query_before_each_external_cash_flow",
+        "subperiod_linking": "geometric",
+        "subperiod_snapshot_selection": "latest_same_policy_date_amount_snapshot",
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         "target_deviation_trigger": "greater_than_or_equal",
@@ -1119,6 +1122,20 @@ def account_observations_fingerprint(observations: list[dict[str, Any]]) -> str:
         raise ValueError("실계좌 관찰 목록 형식이 올바르지 않아요.")
     encoded = json.dumps(
         observations, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def account_cash_flow_valuations_fingerprint(
+    valuations: list[dict[str, Any]],
+) -> str:
+    """현금흐름 직전 서버 평가 기록 전체의 재현 가능한 내용 SHA-256을 반환한다."""
+    if not isinstance(valuations, list) or any(
+        not isinstance(item, dict) for item in valuations
+    ):
+        raise ValueError("현금흐름 시점 평가 목록 형식이 올바르지 않아요.")
+    encoded = json.dumps(
+        valuations, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -1492,6 +1509,113 @@ def _account_pilot_allocation_check(
     }
 
 
+def _account_pilot_cash_flow_time_return(
+    flows: list[dict[str, Any]],
+    beginning_value: float,
+    ending_value: float,
+    start_at: datetime,
+    end_at: datetime,
+    current_policy_fingerprint: str,
+) -> dict[str, Any]:
+    """모든 외부 현금흐름 직전의 서버 평가액으로 하위기간 수익률을 연결한다.
+
+    현금흐름은 평가 직후 발생한다고 가정한다. 각 흐름 직전 평가액까지의 수익률을
+    계산하고, 흐름을 더한 값을 다음 하위기간의 시작값으로 삼아 기하 연결한다.
+    사용자가 임의로 보낸 평가액은 인정하지 않고 토스 계좌 조회에서 붙인 메타데이터를
+    모두 검증한다.
+    """
+    if not flows:
+        return {
+            "qualified": False, "return_pct": None, "valuation_count": 0,
+            "error": "현금흐름 시점 평가에 연결할 외부 입·출금이 없어요.",
+        }
+    valued_flows: list[tuple[datetime, float, float]] = []
+    valuation_ids: set[str] = set()
+    for flow in flows:
+        if not isinstance(flow, dict):
+            return {
+                "qualified": False, "return_pct": None,
+                "valuation_count": len(valued_flows),
+                "error": "외부 입·출금 항목 형식이 올바르지 않아요.",
+            }
+        valuation_id = str(flow.get("valuation_id") or "").strip()
+        valuation_source = str(flow.get("valuation_source") or "").strip()
+        valuation_policy = str(flow.get("valuation_policy_fingerprint") or "").strip()
+        try:
+            amount = float(flow.get("amount_krw"))
+            expected_amount = float(flow.get("valuation_expected_amount_krw"))
+            valuation_before = float(flow.get("valuation_before_krw"))
+            occurred_on = date.fromisoformat(str(flow.get("occurred_on") or ""))
+            valuation_at = _account_pilot_datetime(flow.get("valuation_recorded_at"))
+            valuation_local_date = _account_pilot_local_date(
+                flow.get("valuation_recorded_at"),
+            )
+            if (
+                not math.isfinite(amount) or amount == 0
+                or not math.isfinite(expected_amount)
+                or not math.isfinite(valuation_before) or valuation_before <= 0
+            ):
+                raise ValueError
+        except (TypeError, ValueError):
+            return {
+                "qualified": False, "return_pct": None,
+                "valuation_count": len(valued_flows),
+                "error": "현금흐름 직전 계좌 평가 기록의 날짜·금액을 확인하세요.",
+            }
+        if (
+            not valuation_id
+            or valuation_id in valuation_ids
+            or valuation_source != "toss_account_query"
+            or valuation_policy != current_policy_fingerprint
+            or abs(expected_amount - amount) > 1e-9
+            or occurred_on != valuation_local_date
+            or not start_at < valuation_at <= end_at
+        ):
+            return {
+                "qualified": False, "return_pct": None,
+                "valuation_count": len(valued_flows),
+                "error": (
+                    "모든 외부 입·출금과 같은 날·같은 금액으로 돈을 옮기기 직전에 "
+                    "서버가 조회한 계좌 평가액이 필요해요."
+                ),
+            }
+        valuation_ids.add(valuation_id)
+        valued_flows.append((valuation_at, valuation_before, amount))
+
+    valued_flows.sort(key=lambda item: item[0])
+    wealth_factor = 1.0
+    subperiod_beginning = beginning_value
+    for _valuation_at, valuation_before, amount in valued_flows:
+        if subperiod_beginning <= 0:
+            return {
+                "qualified": False, "return_pct": None,
+                "valuation_count": len(valued_flows),
+                "error": "현금흐름 뒤 하위기간 시작 평가액이 0 이하예요.",
+            }
+        wealth_factor *= valuation_before / subperiod_beginning
+        subperiod_beginning = valuation_before + amount
+        if subperiod_beginning <= 0 or not math.isfinite(wealth_factor):
+            return {
+                "qualified": False, "return_pct": None,
+                "valuation_count": len(valued_flows),
+                "error": "출금 뒤 계좌 평가액이 0 이하이거나 하위기간 수익률이 유효하지 않아요.",
+            }
+    wealth_factor *= ending_value / subperiod_beginning
+    linked_return = wealth_factor - 1
+    if not math.isfinite(linked_return) or linked_return < -1:
+        return {
+            "qualified": False, "return_pct": None,
+            "valuation_count": len(valued_flows),
+            "error": "현금흐름 시점 평가액으로 유효한 시간가중 수익률을 계산할 수 없어요.",
+        }
+    return {
+        "qualified": True,
+        "return_pct": round(linked_return * 100, 6),
+        "valuation_count": len(valued_flows),
+        "error": None,
+    }
+
+
 def analyze_account_pilot(
     observations: list[dict[str, Any]] | None,
     current_policy_fingerprint: str,
@@ -1580,18 +1704,19 @@ def analyze_account_pilot(
             and str(item.get("policy_fingerprint") or "") != current_policy_fingerprint
         ),
         "invalid_records": invalid_records,
-        "return_method": "modified_dietz_estimate",
+        "return_method": "modified_dietz_or_cash_flow_time_twr",
         "research_url": (
             "https://www.gipsstandards.org/standards/gips-standards-for-firms/"
             "gips-standards-handbook-for-firms/"
         ),
         "methodology_note": (
             "외부 입·출금의 금액과 날짜를 분리한 Modified Dietz 월간 추정치예요. "
-            "입·출금 직전·직후마다 계좌를 평가하는 정확한 TWR보다 오차가 클 수 있고, "
+            f"절대액 합계가 시작 평가액의 {large_cash_flow_pct:.1f}% 이상이면 모든 입·출금 "
+            "직전에 서버가 토스 계좌를 조회한 평가액이 있을 때만 하위기간을 기하 연결한 "
+            "시간가중 수익률로 바꿔 계산해요. "
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
-            f"미만이고 외부 입·출금 절대액 합계가 시작 평가액의 {large_cash_flow_pct:.1f}% "
-            "미만일 때만 큰 비중용 연속 관찰로 셉니다."
+            "미만이어야 큰 비중용 연속 관찰로 셉니다."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
@@ -1623,6 +1748,8 @@ def analyze_account_pilot(
             "latest_amendment_count": 0,
             "latest_gross_cash_flow_pct": None,
             "latest_large_cash_flow_requires_revaluation": False,
+            "latest_cash_flow_time_valued": False,
+            "latest_cash_flow_valuation_count": 0,
             "intervals": [],
             "latest_interval_status": "baseline_needed",
             "message": (
@@ -1648,7 +1775,9 @@ def analyze_account_pilot(
     if first_allocation["error"]:
         baseline_errors.append(str(first_allocation["error"]))
 
-    for (_start_at, start_on, start), (_end_at, end_on, end) in zip(matching, matching[1:]):
+    for (start_at, start_on, start), (end_at, end_on, end) in zip(
+        matching, matching[1:],
+    ):
         errors: list[str] = []
         start_allocation = allocation_checks[id(start)]
         end_allocation = allocation_checks[id(end)]
@@ -1725,9 +1854,24 @@ def analyze_account_pilot(
             gross_cash_flow / beginning_value * 100
             if cash_flow_inputs_valid and beginning_value > 0 else None
         )
-        large_cash_flow_requires_revaluation = bool(
+        large_cash_flow_detected = bool(
             gross_cash_flow_pct is not None
             and gross_cash_flow_pct + 1e-9 >= large_cash_flow_pct
+        )
+        cash_flow_time_result = {
+            "qualified": False, "return_pct": None,
+            "valuation_count": 0, "error": None,
+        }
+        if large_cash_flow_detected and not errors:
+            cash_flow_time_result = _account_pilot_cash_flow_time_return(
+                flows, beginning_value, ending_value, start_at, end_at,
+                current_policy_fingerprint,
+            )
+            if cash_flow_time_result["qualified"]:
+                return_pct = cash_flow_time_result["return_pct"]
+        cash_flow_time_valued = bool(cash_flow_time_result["qualified"])
+        large_cash_flow_requires_revaluation = bool(
+            large_cash_flow_detected and not cash_flow_time_valued
         )
         policy_adherent = (
             not start_allocation["error"] and not end_allocation["error"]
@@ -1760,7 +1904,15 @@ def analyze_account_pilot(
                 round(gross_cash_flow_pct, 6)
                 if gross_cash_flow_pct is not None else None
             ),
+            "large_cash_flow_detected": large_cash_flow_detected,
             "large_cash_flow_requires_revaluation": large_cash_flow_requires_revaluation,
+            "cash_flow_time_valued": cash_flow_time_valued,
+            "cash_flow_valuation_count": int(cash_flow_time_result["valuation_count"]),
+            "return_method": (
+                "cash_flow_time_twr"
+                if cash_flow_time_valued else "modified_dietz_estimate"
+            ),
+            "revaluation_error": cash_flow_time_result["error"],
             "error": errors[0] if errors else None,
             "policy_adherent": policy_adherent,
             "start_max_deviation_pct": start_allocation["max_deviation_pct"],
@@ -1829,8 +1981,8 @@ def analyze_account_pilot(
         message = (
             "이번 구간의 외부 입·출금 절대액 합계가 시작 평가액의 "
             f"{latest_interval['gross_cash_flow_pct']:.1f}%로 내부 큰 현금흐름 기준 "
-            f"{large_cash_flow_pct:.1f}% 이상이에요. 현금흐름 시점 재평가가 없어 Modified "
-            "Dietz 추정치는 참고로만 남기고 큰 비중용 연속 관찰은 다시 시작해요."
+            f"{large_cash_flow_pct:.1f}% 이상이에요. 모든 입·출금 직전의 서버 계좌 평가액이 "
+            "없어 Modified Dietz 추정치는 참고로만 남기고 큰 비중용 연속 관찰은 다시 시작해요."
         )
     elif loss_exceeded:
         status = "loss_limit_exceeded"
@@ -1902,6 +2054,12 @@ def analyze_account_pilot(
         ),
         "latest_large_cash_flow_requires_revaluation": bool(
             latest_interval and latest_interval["large_cash_flow_requires_revaluation"]
+        ),
+        "latest_cash_flow_time_valued": bool(
+            latest_interval and latest_interval["cash_flow_time_valued"]
+        ),
+        "latest_cash_flow_valuation_count": int(
+            latest_interval["cash_flow_valuation_count"] if latest_interval else 0
         ),
         "intervals": interval_rows,
         "latest_interval_status": latest_interval_status,
