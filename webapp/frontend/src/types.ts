@@ -558,6 +558,9 @@ export interface PortfolioAccountObservation {
   weights_pct: Record<AssetClass, number>
   target_weights_pct: Record<AssetClass, number>
   max_deviation_pct: number
+  declared_loss_ceiling_pct?: number | null
+  loss_budget_ceiling_pct?: number | null
+  effective_loss_ceiling_pct?: number | null
   cash_flows_confirmed: true
   external_cash_flows: PortfolioAccountCashFlow[]
   note: string
@@ -589,6 +592,9 @@ export interface PortfolioAccountPilotInterval {
   start_max_deviation_pct: number | null
   end_max_deviation_pct: number | null
   adherence_error: string | null
+  recorded_loss_ceiling_pct_start: number | null
+  recorded_loss_ceiling_pct_end: number | null
+  applied_loss_ceiling_pct: number | null
 }
 
 export interface PortfolioAccountPilot {
@@ -618,6 +624,10 @@ export interface PortfolioAccountPilot {
   current_streak_max_drawdown_pct: number | null
   qualified_policy_segments: number
   current_policy_loss_breach: boolean
+  loss_breach_drawdown_pct: number | null
+  loss_breach_ceiling_pct: number | null
+  loss_breach_period_from: string | null
+  loss_breach_period_to: string | null
   max_drawdown_period_from: string | null
   max_drawdown_period_to: string | null
   declared_loss_ceiling_pct: number | null

@@ -751,6 +751,8 @@ class PortfolioExternalCashFlowRequest(BaseModel):
 
 
 class PortfolioAccountObservationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     cash_flows_confirmed: Literal[True]
     external_cash_flows: list[PortfolioExternalCashFlowRequest] = Field(default_factory=list)
     note: str = Field(default="", max_length=200)
@@ -1197,7 +1199,21 @@ def _account_pilot_budget_ceiling(profile: dict[str, Any]) -> float | None:
     loss_budget = float(profile.get("max_loss_budget_krw") or 0)
     if principal <= 0 or loss_budget <= 0:
         return None
-    return loss_budget / principal * 100
+    # 최대낙폭은 100%를 넘을 수 없으므로 그보다 큰 예산은 비율 기준으로는
+    # 제한이 없는 것과 같다. 저장 스냅샷의 유효 범위를 0–100%로 고정한다.
+    return min(loss_budget / principal * 100, 100.0)
+
+
+def _account_pilot_loss_ceiling_snapshot(profile: dict[str, Any]) -> dict[str, float | None]:
+    """클라이언트 입력 없이 현재 프로필의 실계좌 손실 기준을 고정한다."""
+    declared = _account_pilot_loss_ceiling(profile)
+    budget = _account_pilot_budget_ceiling(profile)
+    candidates = [value for value in (declared, budget) if value is not None]
+    return {
+        "declared_loss_ceiling_pct": declared,
+        "loss_budget_ceiling_pct": budget,
+        "effective_loss_ceiling_pct": min(candidates) if candidates else None,
+    }
 
 
 def _used_cash_flow_valuation_ids(
@@ -1651,8 +1667,9 @@ def api_portfolio_account_observation(
             abs(float(current_weights.get(asset) or 0) - float(allocation["final"][asset]))
             for asset in portfolio.ASSET_CLASSES
         )
+        loss_ceiling_snapshot = _account_pilot_loss_ceiling_snapshot(saved)
         observation = {
-            "schema_version": 2,
+            "schema_version": 3,
             "recorded_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "policy_fingerprint": policy_fingerprint,
             "total_value_krw": int(round(total_value)),
@@ -1668,6 +1685,7 @@ def api_portfolio_account_observation(
                 asset: float(allocation["final"][asset]) for asset in portfolio.ASSET_CLASSES
             },
             "max_deviation_pct": round(max_deviation, 6),
+            **loss_ceiling_snapshot,
             "cash_flows_confirmed": True,
             "external_cash_flows": external_cash_flows,
             "note": str(payload.get("note") or "").strip(),

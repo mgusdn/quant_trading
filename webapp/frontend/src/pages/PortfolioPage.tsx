@@ -2138,9 +2138,14 @@ export function PortfolioPage() {
                     <div className="surface-note warning-note" style={{ marginTop: 8 }}>
                       <span className="surface-note-dot" />
                       <span>
-                        같은 정책에서 확인된 손실 기준 초과는 관찰 공백이나 비중 이탈로 지워지지 않습니다.
-                        {plan.account_pilot.max_drawdown_period_from && plan.account_pilot.max_drawdown_period_to
-                          ? ` 최대낙폭 구간 ${plan.account_pilot.max_drawdown_period_from}–${plan.account_pilot.max_drawdown_period_to}.`
+                        같은 정책에서 확인된 손실 기준 초과는 관찰 공백·비중 이탈이나 이후
+                        허용손실·손실예산 상향으로 지워지지 않습니다.
+                        {plan.account_pilot.loss_breach_drawdown_pct !== null
+                          && plan.account_pilot.loss_breach_ceiling_pct !== null
+                          ? ` 확인 낙폭 ${plan.account_pilot.loss_breach_drawdown_pct.toFixed(1)}% · 당시와 현재 중 엄격한 기준 ${plan.account_pilot.loss_breach_ceiling_pct.toFixed(1)}%.`
+                          : ""}
+                        {plan.account_pilot.loss_breach_period_from && plan.account_pilot.loss_breach_period_to
+                          ? ` 위반 구간 ${plan.account_pilot.loss_breach_period_from}–${plan.account_pilot.loss_breach_period_to}.`
                           : ""}
                       </span>
                     </div>

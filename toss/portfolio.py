@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 5
+ACCOUNT_PILOT_POLICY_VERSION = 6
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -853,6 +853,9 @@ def account_pilot_methodology() -> dict[str, Any]:
         "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         "target_deviation_trigger": "greater_than_or_equal",
         "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
+        "loss_ceiling_snapshot_source": "server_profile_at_each_observation",
+        "interval_loss_ceiling": "minimum_of_start_end_and_current",
+        "later_ceiling_increase_erases_breach": False,
         "loss_breach_scope": "maximum_drawdown_across_all_qualified_policy_segments",
         "measurement_breaks_erase_loss_breach": False,
         "cumulative_return_scope": "current_trailing_qualified_segment",
@@ -1469,6 +1472,84 @@ def _account_pilot_local_date(value: Any) -> date:
         raise ValueError("관찰 시각 형식이 올바르지 않아요.") from exc
 
 
+def _account_pilot_loss_ceiling_snapshot(
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    """관찰 당시 서버가 저장한 손실 기준 스냅샷을 검증한다.
+
+    스키마 3부터 세 필드를 모두 요구한다. 이전 스키마로 직접 만든 관찰은
+    현재 기준으로만 재판정하는 호환 경로를 유지하되, 일부만 있거나 값이
+    변조된 스냅샷은 손실 위반을 지우는 데 쓰이지 않도록 오류로 처리한다.
+    """
+    fields = (
+        "declared_loss_ceiling_pct",
+        "loss_budget_ceiling_pct",
+        "effective_loss_ceiling_pct",
+    )
+    try:
+        schema_version = int(observation.get("schema_version") or 1)
+    except (TypeError, ValueError):
+        return {
+            "declared": None, "budget": None, "effective": None,
+            "error": "관찰의 스키마 버전이 올바르지 않아요.",
+        }
+    present = [field in observation for field in fields]
+    if not any(present) and schema_version < 3:
+        return {"declared": None, "budget": None, "effective": None, "error": None}
+    if not all(present):
+        return {
+            "declared": None, "budget": None, "effective": None,
+            "error": "관찰 당시 서버가 저장한 손실 기준 스냅샷이 완전하지 않아요.",
+        }
+
+    normalized: dict[str, float | None] = {}
+    for field in fields:
+        raw = observation.get(field)
+        if raw is None:
+            normalized[field] = None
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return {
+                "declared": None, "budget": None, "effective": None,
+                "error": "관찰 당시 손실 기준은 유한한 0 초과 100 이하 비율이어야 해요.",
+            }
+        if not math.isfinite(value) or value <= 0 or value > 100:
+            return {
+                "declared": None, "budget": None, "effective": None,
+                "error": "관찰 당시 손실 기준은 유한한 0 초과 100 이하 비율이어야 해요.",
+            }
+        normalized[field] = value
+
+    candidates = [
+        value for value in (
+            normalized["declared_loss_ceiling_pct"],
+            normalized["loss_budget_ceiling_pct"],
+        )
+        if value is not None
+    ]
+    expected_effective = min(candidates) if candidates else None
+    effective = normalized["effective_loss_ceiling_pct"]
+    if (
+        (expected_effective is None) != (effective is None)
+        or (
+            expected_effective is not None and effective is not None
+            and abs(expected_effective - effective) > 1e-6
+        )
+    ):
+        return {
+            "declared": None, "budget": None, "effective": None,
+            "error": "관찰 당시 적용 손실 기준이 선언 한도와 원화 예산 기준에 맞지 않아요.",
+        }
+    return {
+        "declared": normalized["declared_loss_ceiling_pct"],
+        "budget": normalized["loss_budget_ceiling_pct"],
+        "effective": effective,
+        "error": None,
+    }
+
+
 def _account_pilot_allocation_check(
     observation: dict[str, Any], maximum_deviation_pct: float,
 ) -> dict[str, Any]:
@@ -1711,6 +1792,16 @@ def analyze_account_pilot(
         id(item): _account_pilot_allocation_check(item, maximum_target_deviation_pct)
         for _recorded_at, _local_date, item in matching
     }
+    loss_ceiling_snapshot_checks = {
+        id(item): _account_pilot_loss_ceiling_snapshot(item)
+        for _recorded_at, _local_date, item in matching
+    }
+    loss_ceiling_snapshot_errors = [
+        str(check["error"])
+        for check in loss_ceiling_snapshot_checks.values()
+        if check["error"]
+    ]
+    invalid_records += len(loss_ceiling_snapshot_errors)
     today = as_of or date.today()
     common = {
         "policy_fingerprint": current_policy_fingerprint,
@@ -1742,7 +1833,9 @@ def analyze_account_pilot(
             f"미만이어야 큰 비중용 연속 관찰로 셉니다. {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
             "넘겨 놓친 구간은 수익률에서 제외하고 새 기준점으로 복구해요. 연결이 끊긴 구간끼리는 "
             "수익률을 합치지 않지만, 같은 정책의 각 유효 구간 묶음에서 확인된 최대낙폭 중 최악값은 "
-            "계속 보존해 손실 위반이 공백으로 사라지지 않게 해요."
+            "계속 보존해 손실 위반이 공백으로 사라지지 않게 해요. 각 구간은 시작·종료 관찰 당시 "
+            "서버가 저장한 손실 기준과 현재 기준 중 가장 엄격한 값으로 판정하므로, 이후 허용손실이나 "
+            "손실예산을 높여도 이미 확인된 위반은 지워지지 않아요."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
@@ -1768,6 +1861,10 @@ def analyze_account_pilot(
             "current_streak_max_drawdown_pct": None,
             "qualified_policy_segments": 0,
             "current_policy_loss_breach": False,
+            "loss_breach_drawdown_pct": None,
+            "loss_breach_ceiling_pct": None,
+            "loss_breach_period_from": None,
+            "loss_breach_period_to": None,
             "max_drawdown_period_from": None,
             "max_drawdown_period_to": None,
             "declared_loss_ceiling_pct": declared_ceiling,
@@ -1805,6 +1902,9 @@ def analyze_account_pilot(
     first_allocation = allocation_checks[id(first_item)]
     if first_allocation["error"]:
         baseline_errors.append(str(first_allocation["error"]))
+    first_ceiling_snapshot = loss_ceiling_snapshot_checks[id(first_item)]
+    if first_ceiling_snapshot["error"]:
+        baseline_errors.append(str(first_ceiling_snapshot["error"]))
 
     for (start_at, start_on, start), (end_at, end_on, end) in zip(
         matching, matching[1:],
@@ -1812,9 +1912,25 @@ def analyze_account_pilot(
         errors: list[str] = []
         start_allocation = allocation_checks[id(start)]
         end_allocation = allocation_checks[id(end)]
+        start_ceiling_snapshot = loss_ceiling_snapshot_checks[id(start)]
+        end_ceiling_snapshot = loss_ceiling_snapshot_checks[id(end)]
         for allocation in (start_allocation, end_allocation):
             if allocation["error"]:
                 errors.append(str(allocation["error"]))
+        for snapshot in (start_ceiling_snapshot, end_ceiling_snapshot):
+            if snapshot["error"]:
+                errors.append(str(snapshot["error"]))
+        interval_ceiling_candidates = [
+            value for value in (
+                ceiling,
+                start_ceiling_snapshot["effective"],
+                end_ceiling_snapshot["effective"],
+            )
+            if value is not None
+        ]
+        applied_interval_ceiling = (
+            min(interval_ceiling_candidates) if interval_ceiling_candidates else None
+        )
         duration_days = (end_on - start_on).days
         gap_restart = duration_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
         if duration_days < ACCOUNT_PILOT_MIN_INTERVAL_DAYS:
@@ -1959,6 +2075,9 @@ def analyze_account_pilot(
             "start_max_deviation_pct": start_allocation["max_deviation_pct"],
             "end_max_deviation_pct": end_allocation["max_deviation_pct"],
             "adherence_error": adherence_error,
+            "recorded_loss_ceiling_pct_start": start_ceiling_snapshot["effective"],
+            "recorded_loss_ceiling_pct_end": end_ceiling_snapshot["effective"],
+            "applied_loss_ceiling_pct": applied_interval_ceiling,
         })
 
     qualified_segments: list[list[dict[str, Any]]] = []
@@ -1988,6 +2107,7 @@ def analyze_account_pilot(
         max_drawdown = 0.0
         drawdown_from = None
         drawdown_to = None
+        worst_loss_breach = None
         for row in rows:
             wealth *= 1 + float(row["return_pct"]) / 100
             if wealth > peak:
@@ -1999,11 +2119,30 @@ def analyze_account_pilot(
                     max_drawdown = drawdown
                     drawdown_from = peak_on
                     drawdown_to = str(row["period_to"])
+                applied_ceiling = row["applied_loss_ceiling_pct"]
+                if (
+                    applied_ceiling is not None
+                    and drawdown > float(applied_ceiling) + 1e-9
+                ):
+                    breach = {
+                        "drawdown_pct": drawdown,
+                        "ceiling_pct": float(applied_ceiling),
+                        "period_from": peak_on,
+                        "period_to": str(row["period_to"]),
+                        "exceedance_pct": drawdown - float(applied_ceiling),
+                    }
+                    if (
+                        worst_loss_breach is None
+                        or breach["exceedance_pct"]
+                        > worst_loss_breach["exceedance_pct"] + 1e-9
+                    ):
+                        worst_loss_breach = breach
         return {
             "ending_wealth": wealth,
             "max_drawdown_pct": max_drawdown,
             "max_drawdown_period_from": drawdown_from,
             "max_drawdown_period_to": drawdown_to,
+            "worst_loss_breach": worst_loss_breach,
         }
 
     segment_results = [segment_metrics(rows) for rows in qualified_segments]
@@ -2013,6 +2152,7 @@ def analyze_account_pilot(
             "max_drawdown_pct": 0.0,
             "max_drawdown_period_from": None,
             "max_drawdown_period_to": None,
+            "worst_loss_breach": None,
         }
     )
     worst_segment_result = (
@@ -2025,6 +2165,17 @@ def analyze_account_pilot(
         float(worst_segment_result["max_drawdown_pct"])
         if worst_segment_result is not None else None
     )
+    policy_loss_breaches = [
+        result["worst_loss_breach"] for result in segment_results
+        if result["worst_loss_breach"] is not None
+    ]
+    worst_loss_breach = (
+        max(
+            policy_loss_breaches,
+            key=lambda row: (row["exceedance_pct"], row["drawdown_pct"]),
+        )
+        if policy_loss_breaches else None
+    )
 
     _latest_at, latest_on, latest_item = matching[-1]
     latest_allocation = allocation_checks[id(latest_item)]
@@ -2035,10 +2186,7 @@ def analyze_account_pilot(
     stale = latest_age_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
     future_dated = latest_age_days < 0
     current_streak = len(trailing_valid)
-    loss_exceeded = (
-        ceiling is not None and policy_max_drawdown_pct is not None
-        and policy_max_drawdown_pct > ceiling + 1e-9
-    )
+    loss_exceeded = worst_loss_breach is not None
     enough = current_streak >= required_intervals and not stale and not future_dated
     latest_interval_status = (
         "baseline" if len(matching) == 1 else str(interval_rows[-1]["status"])
@@ -2047,6 +2195,7 @@ def analyze_account_pilot(
         status = "invalid"
         message = (
             baseline_errors[0] if baseline_errors else
+            loss_ceiling_snapshot_errors[0] if loss_ceiling_snapshot_errors else
             "저장된 관찰에 시각 형식 오류가 있어요." if invalid_records else
             "관찰일이 미래입니다. 시스템 날짜를 확인하세요." if future_dated else
             str(interval_rows[-1].get("error") or "최신 관찰 구간을 재확인하세요.")
@@ -2081,10 +2230,11 @@ def analyze_account_pilot(
     elif loss_exceeded:
         status = "loss_limit_exceeded"
         message = (
-            f"현재 정책의 유효 구간 묶음에서 이미 관찰된 최대낙폭 "
-            f"{policy_max_drawdown_pct:.1f}%가 적용 손실 기준 {ceiling:.1f}%를 넘었어요. "
-            "관찰 공백이나 비중 이탈은 이 위반을 지우지 않아요. 비중 확대를 멈추고 "
-            "프로필과 위험등급을 재평가하세요."
+            f"현재 정책의 유효 구간 묶음에서 이미 관찰된 낙폭 "
+            f"{worst_loss_breach['drawdown_pct']:.1f}%가 당시와 현재 기준 중 더 엄격한 "
+            f"손실 기준 {worst_loss_breach['ceiling_pct']:.1f}%를 넘었어요. 관찰 공백이나 "
+            "비중 이탈은 이 위반을 지우지 않고, 이후 허용손실·손실예산 상향도 마찬가지예요. "
+            "비중 확대를 멈추고 프로필과 위험등급을 재평가하세요."
         )
     elif enough:
         status = "sufficient"
@@ -2144,6 +2294,20 @@ def analyze_account_pilot(
         ),
         "qualified_policy_segments": len(qualified_segments),
         "current_policy_loss_breach": loss_exceeded,
+        "loss_breach_drawdown_pct": (
+            round(float(worst_loss_breach["drawdown_pct"]), 6)
+            if worst_loss_breach is not None else None
+        ),
+        "loss_breach_ceiling_pct": (
+            round(float(worst_loss_breach["ceiling_pct"]), 6)
+            if worst_loss_breach is not None else None
+        ),
+        "loss_breach_period_from": (
+            worst_loss_breach["period_from"] if worst_loss_breach is not None else None
+        ),
+        "loss_breach_period_to": (
+            worst_loss_breach["period_to"] if worst_loss_breach is not None else None
+        ),
         "max_drawdown_period_from": (
             worst_segment_result["max_drawdown_period_from"]
             if worst_segment_result is not None else None

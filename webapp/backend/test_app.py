@@ -593,7 +593,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p5-current",
+            "policy_fingerprint": "p6-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1161,6 +1161,16 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
+        spoofed_ceiling = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [],
+                "declared_loss_ceiling_pct": 99,
+                "loss_budget_ceiling_pct": 99,
+                "effective_loss_ceiling_pct": 99,
+            },
+        )
         baseline = TestClient(appmod.app).post(
             "/api/portfolio-account-observation",
             json={"cash_flows_confirmed": True, "external_cash_flows": [], "note": "시작"},
@@ -1174,14 +1184,18 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
             },
         )
     assert baseline.status_code == 200, baseline.text
+    assert spoofed_ceiling.status_code == 422
     body = baseline.json()
-    assert body["observation"]["schema_version"] == 2
+    assert body["observation"]["schema_version"] == 3
     assert body["observation"]["total_value_krw"] == 10_000_000
     assert body["observation"]["values_krw"] == {
         "equity": 8_000_000, "bond": 1_000_000, "gold": 500_000, "cash": 500_000,
     }
     assert body["observation"]["data_source"] == "toss_account_query"
     assert body["observation"]["external_cash_flows"] == []
+    assert body["observation"]["declared_loss_ceiling_pct"] is None
+    assert body["observation"]["loss_budget_ceiling_pct"] == 20
+    assert body["observation"]["effective_loss_ceiling_pct"] == 20
     confirmed_level = portfolio.assess_profile(profile)["confirmed_risk_level"]
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, confirmed_level)
     assert body["observation"]["policy_fingerprint"] == pilot_fingerprint
@@ -1658,7 +1672,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm5-")
+    assert body["methodology_fingerprint"].startswith("pm6-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["latest_amendment_count"] == 1

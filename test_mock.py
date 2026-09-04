@@ -603,14 +603,19 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["pilot"]["long_gap_return_method"] == "not_calculated"
     assert methodology["account"]["pilot"]["measurement_breaks_erase_loss_breach"] is False
+    assert (
+        methodology["account"]["pilot"]["interval_loss_ceiling"]
+        == "minimum_of_start_end_and_current"
+    )
+    assert methodology["account"]["pilot"]["later_ceiling_increase_erases_breach"] is False
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm5-")
+    assert pilot_methodology_fingerprint.startswith("pm6-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p5-")
+    assert pilot_fingerprint.startswith("p6-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5112,6 +5117,87 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     )
     assert exact_loss_boundary["status"] == "sufficient"
     assert exact_loss_boundary["current_policy_loss_breach"] is False
+
+    historical_ceiling_observations = [
+        {
+            **loss_observations[0],
+            "schema_version": 3,
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 25,
+            "effective_loss_ceiling_pct": 10,
+        },
+        {
+            **loss_observations[1],
+            "schema_version": 3,
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 25,
+            "effective_loss_ceiling_pct": 10,
+        },
+    ]
+    loosened_after_loss = portfolio.analyze_account_pilot(
+        historical_ceiling_observations, policy_id,
+        declared_loss_ceiling_pct=30,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert loosened_after_loss["status"] == "loss_limit_exceeded"
+    assert loosened_after_loss["current_policy_loss_breach"] is True
+    assert loosened_after_loss["loss_breach_drawdown_pct"] == 20
+    assert loosened_after_loss["loss_breach_ceiling_pct"] == 10
+    assert loosened_after_loss["loss_breach_period_from"] == "2025-08-01"
+    assert loosened_after_loss["loss_breach_period_to"] == "2025-09-01"
+    assert loosened_after_loss["intervals"][0]["recorded_loss_ceiling_pct_start"] == 10
+    assert loosened_after_loss["intervals"][0]["recorded_loss_ceiling_pct_end"] == 10
+    assert loosened_after_loss["intervals"][0]["applied_loss_ceiling_pct"] == 10
+    assert "상향도 마찬가지" in loosened_after_loss["message"]
+
+    exact_recorded_boundary = portfolio.analyze_account_pilot(
+        [
+            {
+                **row,
+                "declared_loss_ceiling_pct": 20,
+                "loss_budget_ceiling_pct": 25,
+                "effective_loss_ceiling_pct": 20,
+            }
+            for row in historical_ceiling_observations
+        ],
+        policy_id,
+        declared_loss_ceiling_pct=30,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert exact_recorded_boundary["status"] == "sufficient"
+    assert exact_recorded_boundary["current_policy_loss_breach"] is False
+    assert exact_recorded_boundary["intervals"][0]["applied_loss_ceiling_pct"] == 20
+
+    tightened_after_loss = portfolio.analyze_account_pilot(
+        historical_ceiling_observations, policy_id,
+        declared_loss_ceiling_pct=5,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert tightened_after_loss["status"] == "loss_limit_exceeded"
+    assert tightened_after_loss["loss_breach_ceiling_pct"] == 5
+    assert tightened_after_loss["intervals"][0]["applied_loss_ceiling_pct"] == 5
+
+    incomplete_snapshot = portfolio.analyze_account_pilot(
+        [
+            {
+                **historical_ceiling_observations[0],
+                "effective_loss_ceiling_pct": 10,
+            },
+            {
+                key: value for key, value in historical_ceiling_observations[1].items()
+                if key != "loss_budget_ceiling_pct"
+            },
+        ],
+        policy_id,
+        declared_loss_ceiling_pct=30,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert incomplete_snapshot["status"] == "invalid"
+    assert "스냅샷이 완전하지 않" in incomplete_snapshot["message"]
 
     persistent_loss_observations = [
         {
