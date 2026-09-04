@@ -581,7 +581,7 @@ export interface PortfolioAccountPilotInterval {
   large_cash_flow_requires_revaluation: boolean
   cash_flow_time_valued: boolean
   cash_flow_valuation_count: number
-  return_method: "modified_dietz_estimate" | "cash_flow_time_twr"
+  return_method: "modified_dietz_estimate" | "cash_flow_time_twr" | "not_calculated"
   revaluation_error: string | null
   error: string | null
   measurement_break_reason: string | null
@@ -615,6 +615,11 @@ export interface PortfolioAccountPilot {
   is_stale: boolean
   cumulative_return_pct: number | null
   max_drawdown_pct: number | null
+  current_streak_max_drawdown_pct: number | null
+  qualified_policy_segments: number
+  current_policy_loss_breach: boolean
+  max_drawdown_period_from: string | null
+  max_drawdown_period_to: string | null
   declared_loss_ceiling_pct: number | null
   loss_budget_ceiling_pct: number | null
   effective_loss_ceiling_pct: number | null

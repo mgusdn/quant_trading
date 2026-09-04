@@ -2110,7 +2110,7 @@ export function PortfolioPage() {
                   <div className="account-pilot-metrics">
                     <span><small>연속 유효 구간</small><b>{plan.account_pilot.current_interval_streak}/{plan.account_pilot.required_intervals}</b></span>
                     <span><small>누적 추정 수익률</small><b>{formatReturnPct(plan.account_pilot.cumulative_return_pct)}</b></span>
-                    <span><small>관찰 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
+                    <span><small>정책 전체 구간 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
                     <span><small>최신 목표 차이</small><b>{plan.account_pilot.latest_max_deviation_pct === null
                       ? "—" : `${plan.account_pilot.latest_max_deviation_pct.toFixed(1)}%p`}</b></span>
                   </div>
@@ -2132,6 +2132,24 @@ export function PortfolioPage() {
                       {plan.account_pilot.loss_budget_ceiling_pct !== null
                         ? ` · 원화 손실예산÷투자 가능 자산 ${plan.account_pilot.loss_budget_ceiling_pct.toFixed(1)}%`
                         : ""}
+                    </small>
+                  )}
+                  {plan.account_pilot.current_policy_loss_breach && (
+                    <div className="surface-note warning-note" style={{ marginTop: 8 }}>
+                      <span className="surface-note-dot" />
+                      <span>
+                        같은 정책에서 확인된 손실 기준 초과는 관찰 공백이나 비중 이탈로 지워지지 않습니다.
+                        {plan.account_pilot.max_drawdown_period_from && plan.account_pilot.max_drawdown_period_to
+                          ? ` 최대낙폭 구간 ${plan.account_pilot.max_drawdown_period_from}–${plan.account_pilot.max_drawdown_period_to}.`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+                  {plan.account_pilot.qualified_policy_segments > 1
+                    && plan.account_pilot.current_streak_max_drawdown_pct !== null && (
+                    <small className="hint account-pilot-limit">
+                      현재 연속 구간 최대낙폭 {formatReturnPct(-plan.account_pilot.current_streak_max_drawdown_pct)}
+                      {` · 정책 전체 유효 구간 묶음 ${plan.account_pilot.qualified_policy_segments}개 중 최악값은 위에 표시`}
                     </small>
                   )}
                   {plan.account_pilot.latest_gross_cash_flow_pct !== null && (

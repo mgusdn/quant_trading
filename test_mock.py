@@ -601,14 +601,16 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["pilot"]["long_gap_treatment"]
         == "preserve_as_restart_baseline_without_return"
     )
+    assert methodology["account"]["pilot"]["long_gap_return_method"] == "not_calculated"
+    assert methodology["account"]["pilot"]["measurement_breaks_erase_loss_breach"] is False
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm4-")
+    assert pilot_methodology_fingerprint.startswith("pm5-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p4-")
+    assert pilot_fingerprint.startswith("p5-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2526,6 +2528,17 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_large_flow["status"] == "blocked"
     assert pilot_large_flow["criteria"][-1]["status"] == "blocked"
     assert "재평가" in pilot_large_flow["next_action"]
+
+    pilot_loss_breach = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "loss_limit_exceeded", "meets_large_allocation_standard": False,
+            "message": "같은 정책의 과거 유효 구간에서 손실 기준 초과",
+        },
+    )
+    assert pilot_loss_breach["status"] == "blocked"
+    assert pilot_loss_breach["can_consider_large_allocation"] is False
+    assert pilot_loss_breach["criteria"][-1]["status"] == "blocked"
+    assert "손실 기준 초과" in pilot_loss_breach["next_action"]
 
     pilot_allowed = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean, {
@@ -4840,6 +4853,9 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["excluded_policy_observations"] == 1
     assert abs(result["cumulative_return_pct"] - 12.682503) < 1e-5
     assert result["max_drawdown_pct"] == 0
+    assert result["current_streak_max_drawdown_pct"] == 0
+    assert result["qualified_policy_segments"] == 1
+    assert result["current_policy_loss_breach"] is False
     assert all(abs(row["return_pct"] - 1) < 1e-5 for row in result["intervals"])
     assert result["return_method"] == "modified_dietz_or_cash_flow_time_twr"
     assert "단순 평가액 증감을 성과로 사용하지 않" in result["methodology_note"]
@@ -4983,6 +4999,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert recovered["current_interval_streak"] == 0
     assert recovered["valid_intervals"] == 0
     assert recovered["intervals"][0]["return_pct"] is None
+    assert recovered["intervals"][0]["return_method"] == "not_calculated"
     assert recovered["intervals"][0]["measurement_break_reason"] is not None
     assert "새 기준점" in recovered["message"]
 
@@ -5078,9 +5095,84 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     )
     assert loss["status"] == "loss_limit_exceeded"
     assert loss["max_drawdown_pct"] == 20
+    assert loss["current_streak_max_drawdown_pct"] == 20
+    assert loss["qualified_policy_segments"] == 1
+    assert loss["current_policy_loss_breach"] is True
+    assert loss["max_drawdown_period_from"] == "2025-08-01"
+    assert loss["max_drawdown_period_to"] == "2025-09-01"
     assert loss["declared_loss_ceiling_pct"] == 25
     assert loss["loss_budget_ceiling_pct"] == loss["effective_loss_ceiling_pct"] == 10
     assert loss["meets_large_allocation_standard"] is False
+
+    exact_loss_boundary = portfolio.analyze_account_pilot(
+        loss_observations, policy_id,
+        declared_loss_ceiling_pct=20,
+        required_intervals=1,
+        as_of=date(2025, 9, 2),
+    )
+    assert exact_loss_boundary["status"] == "sufficient"
+    assert exact_loss_boundary["current_policy_loss_breach"] is False
+
+    persistent_loss_observations = [
+        {
+            "schema_version": 2,
+            "recorded_at": "2024-01-01T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 10_000_000,
+            **allocation_snapshot,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+        },
+        {
+            "schema_version": 2,
+            "recorded_at": "2024-01-31T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 8_000_000,
+            **allocation_snapshot,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+        },
+        {
+            "schema_version": 2,
+            "recorded_at": "2024-04-01T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 8_000_000,
+            **allocation_snapshot,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+        },
+    ]
+    resumed_value = 8_000_000.0
+    restart_on = date(2024, 4, 1)
+    for month_index in range(1, 13):
+        resumed_value *= 1.01
+        observed_on = restart_on + timedelta(days=30 * month_index)
+        persistent_loss_observations.append({
+            "schema_version": 2,
+            "recorded_at": f"{observed_on.isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": resumed_value,
+            **allocation_snapshot,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+        })
+    persistent_loss = portfolio.analyze_account_pilot(
+        persistent_loss_observations,
+        policy_id,
+        declared_loss_ceiling_pct=10,
+        required_intervals=12,
+        as_of=restart_on + timedelta(days=360),
+    )
+    assert persistent_loss["status"] == "loss_limit_exceeded"
+    assert persistent_loss["current_interval_streak"] == 12
+    assert persistent_loss["qualified_policy_segments"] == 2
+    assert persistent_loss["max_drawdown_pct"] == 20
+    assert persistent_loss["current_streak_max_drawdown_pct"] == 0
+    assert persistent_loss["current_policy_loss_breach"] is True
+    assert persistent_loss["max_drawdown_period_from"] == "2024-01-01"
+    assert persistent_loss["max_drawdown_period_to"] == "2024-01-31"
+    assert persistent_loss["meets_large_allocation_standard"] is False
+    assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     midnight_kst = portfolio.analyze_account_pilot([
         {

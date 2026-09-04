@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 4
+ACCOUNT_PILOT_POLICY_VERSION = 5
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -840,6 +840,7 @@ def account_pilot_methodology() -> dict[str, Any]:
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
         "long_gap_treatment": "preserve_as_restart_baseline_without_return",
+        "long_gap_return_method": "not_calculated",
         "cash_flow_dates_required": True,
         "large_cash_flow_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
         "large_cash_flow_basis": "gross_absolute_flows_divided_by_beginning_value",
@@ -852,6 +853,9 @@ def account_pilot_methodology() -> dict[str, Any]:
         "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         "target_deviation_trigger": "greater_than_or_equal",
         "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
+        "loss_breach_scope": "maximum_drawdown_across_all_qualified_policy_segments",
+        "measurement_breaks_erase_loss_breach": False,
+        "cumulative_return_scope": "current_trailing_qualified_segment",
     }
 
 
@@ -1736,7 +1740,9 @@ def analyze_account_pilot(
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
             f"미만이어야 큰 비중용 연속 관찰로 셉니다. {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
-            "넘겨 놓친 구간은 수익률에서 제외하고 새 기준점으로 복구해요."
+            "넘겨 놓친 구간은 수익률에서 제외하고 새 기준점으로 복구해요. 연결이 끊긴 구간끼리는 "
+            "수익률을 합치지 않지만, 같은 정책의 각 유효 구간 묶음에서 확인된 최대낙폭 중 최악값은 "
+            "계속 보존해 손실 위반이 공백으로 사라지지 않게 해요."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
@@ -1759,6 +1765,11 @@ def analyze_account_pilot(
             "is_stale": False,
             "cumulative_return_pct": None,
             "max_drawdown_pct": None,
+            "current_streak_max_drawdown_pct": None,
+            "qualified_policy_segments": 0,
+            "current_policy_loss_breach": False,
+            "max_drawdown_period_from": None,
+            "max_drawdown_period_to": None,
             "declared_loss_ceiling_pct": declared_ceiling,
             "loss_budget_ceiling_pct": budget_ceiling,
             "effective_loss_ceiling_pct": ceiling,
@@ -1933,8 +1944,9 @@ def analyze_account_pilot(
             "cash_flow_time_valued": cash_flow_time_valued,
             "cash_flow_valuation_count": int(cash_flow_time_result["valuation_count"]),
             "return_method": (
-                "cash_flow_time_twr"
-                if cash_flow_time_valued else "modified_dietz_estimate"
+                "not_calculated" if gap_restart else
+                "cash_flow_time_twr" if cash_flow_time_valued else
+                "modified_dietz_estimate"
             ),
             "revaluation_error": cash_flow_time_result["error"],
             "error": errors[0] if errors else None,
@@ -1949,23 +1961,70 @@ def analyze_account_pilot(
             "adherence_error": adherence_error,
         })
 
-    trailing_valid: list[dict[str, Any]] = []
+    qualified_segments: list[list[dict[str, Any]]] = []
+    active_segment: list[dict[str, Any]] = []
     for row in interval_rows:
         if (
             row["status"] == "valid" and row["policy_adherent"]
             and not row["large_cash_flow_requires_revaluation"]
         ):
-            trailing_valid.append(row)
+            active_segment.append(row)
         else:
-            trailing_valid = []
-    wealth = 1.0
-    peak = 1.0
-    max_drawdown_pct = 0.0
-    for row in trailing_valid:
-        wealth *= 1 + float(row["return_pct"]) / 100
-        peak = max(peak, wealth)
-        if peak > 0:
-            max_drawdown_pct = max(max_drawdown_pct, (peak - wealth) / peak * 100)
+            if active_segment:
+                qualified_segments.append(active_segment)
+                active_segment = []
+    latest_interval_is_qualified = bool(active_segment)
+    if active_segment:
+        qualified_segments.append(active_segment)
+    trailing_valid = (
+        qualified_segments[-1]
+        if qualified_segments and latest_interval_is_qualified else []
+    )
+
+    def segment_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        wealth = 1.0
+        peak = 1.0
+        peak_on = str(rows[0]["period_from"]) if rows else None
+        max_drawdown = 0.0
+        drawdown_from = None
+        drawdown_to = None
+        for row in rows:
+            wealth *= 1 + float(row["return_pct"]) / 100
+            if wealth > peak:
+                peak = wealth
+                peak_on = str(row["period_to"])
+            elif peak > 0:
+                drawdown = (peak - wealth) / peak * 100
+                if drawdown > max_drawdown:
+                    max_drawdown = drawdown
+                    drawdown_from = peak_on
+                    drawdown_to = str(row["period_to"])
+        return {
+            "ending_wealth": wealth,
+            "max_drawdown_pct": max_drawdown,
+            "max_drawdown_period_from": drawdown_from,
+            "max_drawdown_period_to": drawdown_to,
+        }
+
+    segment_results = [segment_metrics(rows) for rows in qualified_segments]
+    trailing_result = (
+        segment_results[-1] if segment_results and latest_interval_is_qualified else {
+            "ending_wealth": 1.0,
+            "max_drawdown_pct": 0.0,
+            "max_drawdown_period_from": None,
+            "max_drawdown_period_to": None,
+        }
+    )
+    worst_segment_result = (
+        max(segment_results, key=lambda row: row["max_drawdown_pct"])
+        if segment_results else None
+    )
+    wealth = float(trailing_result["ending_wealth"])
+    current_streak_max_drawdown_pct = float(trailing_result["max_drawdown_pct"])
+    policy_max_drawdown_pct = (
+        float(worst_segment_result["max_drawdown_pct"])
+        if worst_segment_result is not None else None
+    )
 
     _latest_at, latest_on, latest_item = matching[-1]
     latest_allocation = allocation_checks[id(latest_item)]
@@ -1977,8 +2036,8 @@ def analyze_account_pilot(
     future_dated = latest_age_days < 0
     current_streak = len(trailing_valid)
     loss_exceeded = (
-        ceiling is not None and current_streak > 0
-        and max_drawdown_pct > ceiling + 1e-9
+        ceiling is not None and policy_max_drawdown_pct is not None
+        and policy_max_drawdown_pct > ceiling + 1e-9
     )
     enough = current_streak >= required_intervals and not stale and not future_dated
     latest_interval_status = (
@@ -2022,8 +2081,10 @@ def analyze_account_pilot(
     elif loss_exceeded:
         status = "loss_limit_exceeded"
         message = (
-            f"현재 정책의 실계좌 관찰 최대낙폭 {max_drawdown_pct:.1f}%가 "
-            f"적용 손실 기준 {ceiling:.1f}%를 넘었어요. 비중 확대를 멈추고 프로필을 재평가하세요."
+            f"현재 정책의 유효 구간 묶음에서 이미 관찰된 최대낙폭 "
+            f"{policy_max_drawdown_pct:.1f}%가 적용 손실 기준 {ceiling:.1f}%를 넘었어요. "
+            "관찰 공백이나 비중 이탈은 이 위반을 지우지 않아요. 비중 확대를 멈추고 "
+            "프로필과 위험등급을 재평가하세요."
         )
     elif enough:
         status = "sufficient"
@@ -2074,7 +2135,23 @@ def analyze_account_pilot(
         "cumulative_return_pct": (
             round((wealth - 1) * 100, 6) if current_streak else None
         ),
-        "max_drawdown_pct": round(max_drawdown_pct, 6) if current_streak else None,
+        "max_drawdown_pct": (
+            round(policy_max_drawdown_pct, 6)
+            if policy_max_drawdown_pct is not None else None
+        ),
+        "current_streak_max_drawdown_pct": (
+            round(current_streak_max_drawdown_pct, 6) if current_streak else None
+        ),
+        "qualified_policy_segments": len(qualified_segments),
+        "current_policy_loss_breach": loss_exceeded,
+        "max_drawdown_period_from": (
+            worst_segment_result["max_drawdown_period_from"]
+            if worst_segment_result is not None else None
+        ),
+        "max_drawdown_period_to": (
+            worst_segment_result["max_drawdown_period_to"]
+            if worst_segment_result is not None else None
+        ),
         "declared_loss_ceiling_pct": declared_ceiling,
         "loss_budget_ceiling_pct": budget_ceiling,
         "effective_loss_ceiling_pct": ceiling,
