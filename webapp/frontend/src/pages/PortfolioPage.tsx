@@ -161,6 +161,9 @@ function formatPortfolioSuggestion(suggestion: PortfolioSuggestion): string {
   if (suggestion.action === "DEPLOY") {
     return `1단계 초과 현금 배분 ${formatWon(suggestion.amount_krw)}${followThrough}`
   }
+  if (suggestion.action === "DEPLOY_OR_REDUCE") {
+    return `매수가능금액 ${formatWon(suggestion.cash_first_amount_krw)} 배분 + 현금성 상품 ${formatWon(suggestion.after_cash_amount_krw)} 축소 검토${followThrough}`
+  }
   if (suggestion.action === "REDUCE") {
     return `2단계 축소 검토 ${formatWon(suggestion.amount_krw)}${followThrough}`
   }
@@ -1124,13 +1127,16 @@ export function PortfolioPage() {
                 <span>신규 투입 검토액 {formatWon(plan.entry_plan_comparison.total_amount_krw)}</span>
                 <span>전체 투자 범위 {formatWon(plan.entry_plan_comparison.portfolio_scope_amount_krw)}</span>
                 {plan.entry_plan_comparison.account_cash_krw !== null && (
-                  <span>계좌 현금 {formatWon(plan.entry_plan_comparison.account_cash_krw)}</span>
+                  <span>현금 자산군 합계 {formatWon(plan.entry_plan_comparison.account_cash_krw)}</span>
+                )}
+                {plan.entry_plan_comparison.account_buying_power_krw !== null && (
+                  <span>실제 매수가능금액 {formatWon(plan.entry_plan_comparison.account_buying_power_krw)}</span>
                 )}
                 {plan.entry_plan_comparison.required_cash_reserve_krw !== null && (
                   <span>목표 현금 유지액 {formatWon(plan.entry_plan_comparison.required_cash_reserve_krw)}</span>
                 )}
                 {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
-                  <span>현재 여유 현금 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
+                  <span>매도 없이 사용 가능 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
                 )}
               </div>
             </div>
@@ -1147,7 +1153,7 @@ export function PortfolioPage() {
                 <span>신규 투입 검토액 {formatWon(plan.entry_plan_comparison.total_amount_krw)}</span>
                 <span>전체 투자 범위 {formatWon(plan.entry_plan_comparison.portfolio_scope_amount_krw)}</span>
                 {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
-                  <span>목표 현금 유지 후 여유 현금 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
+                  <span>매도 없이 사용 가능 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
                 )}
                 {plan.entry_plan_comparison.reference_loss_pct !== null && (
                   <span>비교용 손실비율 {plan.entry_plan_comparison.reference_loss_pct.toFixed(1)}%</span>

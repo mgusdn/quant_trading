@@ -440,7 +440,7 @@ export interface PortfolioSuggestion {
   current_pct: number
   target_pct: number
   diff_pct: number
-  action: "INCREASE" | "REDUCE" | "DEPLOY"
+  action: "INCREASE" | "REDUCE" | "DEPLOY" | "DEPLOY_OR_REDUCE"
   amount_krw: number
   cash_first_amount_krw: number
   after_cash_amount_krw: number
@@ -471,6 +471,8 @@ export interface PortfolioAccountAnalysis {
   actionable: boolean
   account_complete?: boolean
   total_value_krw?: number
+  buying_power_cash_krw?: number
+  cash_equivalent_holdings_krw?: number
   values_krw?: Record<AssetClass, number>
   current_weights?: Record<AssetClass, number>
   target_weights?: Record<AssetClass, number>
@@ -483,6 +485,7 @@ export interface PortfolioAccountAnalysis {
     target_cash_reserve_krw: number
     excess_cash_krw: number
     cash_deployment_krw: number
+    cash_equivalent_reduction_review_krw: number
     noncash_reduction_review_krw: number
     message: string
   }
@@ -817,7 +820,9 @@ export interface PortfolioEntryPlanComparison {
   portfolio_scope_amount_krw: number
   total_amount_krw: number
   account_cash_krw: number | null
+  account_buying_power_krw: number | null
   required_cash_reserve_krw: number | null
+  cash_class_excess_krw: number | null
   available_excess_cash_krw: number | null
   cash_check_status: "not_checked" | "setup_needed" | "account_check_required" | "within_available_excess" | "over_available_excess"
   reference_loss_pct: number | null

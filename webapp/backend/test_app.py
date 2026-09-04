@@ -2952,7 +2952,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m18-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m19-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3673,9 +3673,11 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_entry["status"] == "locked"
     assert cash_entry["cash_check_status"] == "over_available_excess"
     assert cash_entry["account_cash_krw"] == 2_500_000
+    assert cash_entry["account_buying_power_krw"] == 2_500_000
+    assert cash_entry["cash_class_excess_krw"] == 2_000_000
     assert cash_entry["required_cash_reserve_krw"] == 500_000
     assert cash_entry["available_excess_cash_krw"] == 2_000_000
-    assert "여유 현금 2,000,000원보다 커요" in cash_entry["message"]
+    assert "매도 없는 사용 가능액 2,000,000원보다 커요" in cash_entry["message"]
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -3718,6 +3720,46 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert sum(
         row["amount_krw"] for row in verified_entry["options"][1]["steps"]
     ) == 2_000_000
+    create_order.assert_not_called()
+
+    cash_equivalent_only_holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "5.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "0.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "SGOV", "name": "SGOV", "quantity": "3", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+    ]}
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(
+             account, "get_holdings",
+             return_value=_official_holdings(cash_equivalent_only_holdings),
+         ), \
+         mock.patch.object(order, "get_buying_power", return_value=0), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        cash_equivalent_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert cash_equivalent_response.status_code == 200, cash_equivalent_response.text
+    cash_equivalent_body = cash_equivalent_response.json()
+    cash_equivalent_entry = cash_equivalent_body["entry_plan_comparison"]
+    assert cash_equivalent_body["large_allocation_readiness"]["status"] == "eligible_for_review"
+    assert cash_equivalent_entry["account_cash_krw"] == 3_000_000
+    assert cash_equivalent_entry["cash_class_excess_krw"] == 2_500_000
+    assert cash_equivalent_entry["account_buying_power_krw"] == 0
+    assert cash_equivalent_entry["available_excess_cash_krw"] == 0
+    assert cash_equivalent_entry["status"] == "locked"
+    assert "현금성 ETF" in cash_equivalent_entry["message"]
     create_order.assert_not_called()
 
     actual_principal_over_guard = {

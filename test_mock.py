@@ -736,11 +736,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m18-")
+    assert methodology_fingerprint.startswith("m19-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c18-")
+    assert core_methodology_fingerprint.startswith("c19-")
     assert pilot_methodology_fingerprint.startswith("pm18-")
-    assert policy_fingerprint.startswith("v18-")
+    assert policy_fingerprint.startswith("v19-")
     assert pilot_fingerprint.startswith("p18-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -2494,6 +2494,8 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     assert separated["portfolio_scope_amount_krw"] == 10_000_000
     assert separated["total_amount_krw"] == 2_000_000
     assert separated["available_excess_cash_krw"] == 2_500_000
+    assert separated["account_buying_power_krw"] == 3_000_000
+    assert separated["cash_class_excess_krw"] == 2_500_000
     assert separated["cash_check_status"] == "within_available_excess"
     assert separated["options"][0]["steps"][0]["amount_krw"] == 2_000_000
     assert separated["full_account_reference_loss_amount_krw"] == 2_750_000
@@ -2508,7 +2510,20 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     )
     assert over_cash["status"] == "locked" and over_cash["options"] == []
     assert over_cash["cash_check_status"] == "over_available_excess"
-    assert "여유 현금 2,500,000원보다 커요" in over_cash["message"]
+    assert "매도 없는 사용 가능액 2,500,000원보다 커요" in over_cash["message"]
+
+    cash_equivalent_is_not_buying_power = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=1_000_000,
+        account_cash_krw=3_000_000,
+        account_buying_power_krw=400_000,
+        required_cash_reserve_krw=500_000,
+    )
+    assert cash_equivalent_is_not_buying_power["status"] == "locked"
+    assert cash_equivalent_is_not_buying_power["cash_class_excess_krw"] == 2_500_000
+    assert cash_equivalent_is_not_buying_power["account_buying_power_krw"] == 400_000
+    assert cash_equivalent_is_not_buying_power["available_excess_cash_krw"] == 400_000
+    assert "현금성 ETF" in cash_equivalent_is_not_buying_power["message"]
 
     no_new_cash = portfolio.build_entry_plan_comparison(
         readiness, stress, history, 10_000_000, planned_lump_sum_krw=0,
@@ -2600,6 +2615,7 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert cash_plan["triggered_assets"] == ["equity", "bond", "gold", "cash"]
     assert cash_plan["target_cash_reserve_krw"] == 10
     assert cash_plan["cash_deployment_krw"] == 5
+    assert cash_plan["cash_equivalent_reduction_review_krw"] == 0
     assert cash_plan["noncash_reduction_review_krw"] == 10
     by_asset = {row["asset_class"]: row for row in cash_first["suggestions"]}
     assert by_asset["cash"]["action"] == "DEPLOY"
@@ -2646,6 +2662,28 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert within_band["suggestions"] == []
     assert within_band["rebalance_sequence"]["status"] == "within_band"
+
+    cash_equivalent = portfolio.analyze_account(
+        [
+            {"symbol": "VT", "quantity": "40", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "BND", "quantity": "10", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "IAU", "quantity": "5", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "SGOV", "quantity": "35", "lastPrice": "1", "currency": "KRW"},
+        ],
+        10, 0, None, target, threshold_pct=5,
+    )
+    assert cash_equivalent["cash_equivalent_holdings_krw"] == 35
+    assert cash_equivalent["buying_power_cash_krw"] == 10
+    assert cash_equivalent["values_krw"]["cash"] == 45
+    cash_equivalent_plan = cash_equivalent["rebalance_sequence"]
+    assert cash_equivalent_plan["cash_deployment_krw"] == 10
+    assert cash_equivalent_plan["cash_equivalent_reduction_review_krw"] == 25
+    cash_equivalent_suggestion = next(
+        row for row in cash_equivalent["suggestions"] if row["asset_class"] == "cash"
+    )
+    assert cash_equivalent_suggestion["action"] == "DEPLOY_OR_REDUCE"
+    assert cash_equivalent_suggestion["cash_first_amount_krw"] == 10
+    assert cash_equivalent_suggestion["after_cash_amount_krw"] == 25
 
     unknown = portfolio.analyze_account(
         [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],

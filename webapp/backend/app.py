@@ -2157,6 +2157,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 )
             )
         account_cash_krw: float | None = None
+        account_buying_power_krw: float | None = None
         required_cash_reserve_krw: float | None = None
         if (
             account_analysis
@@ -2165,6 +2166,9 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             and isinstance(account_analysis.get("values_krw"), dict)
         ):
             account_cash_krw = float(account_analysis["values_krw"].get("cash") or 0)
+            account_buying_power_krw = float(
+                account_analysis.get("buying_power_cash_krw") or 0
+            )
             required_cash_reserve_krw = (
                 float(account_analysis.get("total_value_krw") or 0)
                 * float(allocation["final"]["cash"])
@@ -2177,6 +2181,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             saved.get("investable_assets_krw", 0),
             planned_lump_sum_krw=saved.get("planned_lump_sum_krw", 0),
             account_cash_krw=account_cash_krw,
+            account_buying_power_krw=account_buying_power_krw,
             required_cash_reserve_krw=required_cash_reserve_krw,
             account_reference_loss_guard=(
                 account_analysis.get("reference_loss_guard")

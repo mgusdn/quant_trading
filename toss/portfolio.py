@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 18
+OPERATING_POLICY_VERSION = 19
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1079,6 +1079,9 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "options": ["immediate", "three_month_equal"],
                 "ranks_or_recommends": False,
                 "each_step_live_recheck_required": True,
+                "spendable_cash_source": (
+                    "buying_power_capped_by_cash_class_excess"
+                ),
                 "future_dates_are_authorizations": False,
                 "schedule": "rolling_example_not_persisted",
                 "loss_disclosure": "incremental_cash_and_full_connected_account",
@@ -3568,6 +3571,7 @@ def build_entry_plan_comparison(
     *,
     planned_lump_sum_krw: float | None = None,
     account_cash_krw: float | None = None,
+    account_buying_power_krw: float | None = None,
     required_cash_reserve_krw: float | None = None,
     account_reference_loss_guard: dict[str, Any] | None = None,
     as_of: date | None = None,
@@ -3576,8 +3580,9 @@ def build_entry_plan_comparison(
 
     `investable_assets_krw`는 전체 투자 범위이고 `planned_lump_sum_krw`는 그중 아직
     투자하지 않은 신규 투입 검토액이다. 후자를 생략하면 전체 투자 범위를 검토액으로
-    해석하지만, 구체적 금액 일정은 연결 계좌에서 목표 현금 비중을 뺀 여유 현금까지
-    확인한 경우에만 제공한다. 제품 API는 두 금액을 항상 분리해 전달한다.
+    해석하지만, 구체적 금액 일정은 연결 계좌의 현금 자산군 초과분과 실제
+    매수가능금액을 모두 확인한 경우에만 제공한다. 제품 API는 두 금액을 항상
+    분리해 전달한다.
     """
     scope_value = float(investable_assets_krw)
     requested_value = (
@@ -3593,18 +3598,32 @@ def build_entry_plan_comparison(
         raise ValueError("신규 투입 검토액은 전체 투자 가능 자산보다 클 수 없어요.")
     if (account_cash_krw is None) != (required_cash_reserve_krw is None):
         raise ValueError("계좌 현금과 목표 현금 유지액은 함께 제공해야 해요.")
+    if account_cash_krw is None and account_buying_power_krw is not None:
+        raise ValueError("매수가능금액은 계좌 현금 자산군과 함께 제공해야 해요.")
 
     account_cash: int | None = None
+    account_buying_power: int | None = None
     cash_reserve: int | None = None
+    cash_class_excess: int | None = None
     available_excess_cash: int | None = None
     if account_cash_krw is not None and required_cash_reserve_krw is not None:
         cash_value = float(account_cash_krw)
+        buying_power_value = float(
+            cash_value
+            if account_buying_power_krw is None else account_buying_power_krw
+        )
         reserve_value = float(required_cash_reserve_krw)
         if not all(math.isfinite(value) and value >= 0 for value in (cash_value, reserve_value)):
             raise ValueError("계좌 현금과 목표 현금 유지액은 유한한 0 이상의 값이어야 해요.")
+        if not math.isfinite(buying_power_value) or buying_power_value < 0:
+            raise ValueError("매수가능금액은 유한한 0 이상의 값이어야 해요.")
+        if buying_power_value > cash_value + 1e-6:
+            raise ValueError("매수가능금액은 계좌 현금 자산군 총액보다 클 수 없어요.")
         account_cash = int(round(cash_value))
+        account_buying_power = int(round(buying_power_value))
         cash_reserve = int(round(reserve_value))
-        available_excess_cash = max(account_cash - cash_reserve, 0)
+        cash_class_excess = max(account_cash - cash_reserve, 0)
+        available_excess_cash = min(cash_class_excess, account_buying_power)
 
     principal = requested
 
@@ -3643,14 +3662,16 @@ def build_entry_plan_comparison(
         "프로필·보호자금·원화 손실예산이 최신 상태인지 다시 확인",
         "VT 최신 완료월 데이터와 현재 목표비중을 다시 계산",
         "연결 계좌 전체 분류·집중도·현재 손실·복합 손실을 다시 검사",
-        "이번 검토액이 그 시점의 목표 현금 유지 후 여유 현금 안인지 다시 확인",
+        "이번 검토액이 목표 현금 유지 후 실제 매수가능금액 안인지 다시 확인",
     ]
     today = as_of or date.today()
     common = {
         "portfolio_scope_amount_krw": portfolio_scope,
         "total_amount_krw": principal,
         "account_cash_krw": account_cash,
+        "account_buying_power_krw": account_buying_power,
         "required_cash_reserve_krw": cash_reserve,
+        "cash_class_excess_krw": cash_class_excess,
         "available_excess_cash_krw": available_excess_cash,
         "reference_loss_pct": reference_loss_pct,
         "reference_inputs": valid_references,
@@ -3715,9 +3736,10 @@ def build_entry_plan_comparison(
             "cash_check_status": "over_available_excess",
             "options": [],
             "message": (
-                f"신규 투입 검토액 {principal:,}원이 계좌 현금에서 목표 현금 유지액 "
-                f"{cash_reserve:,}원을 뺀 여유 현금 {available_excess_cash:,}원보다 커요. 이미 투자된 "
-                "자산을 다시 투입하는 것처럼 계산하지 않도록 검토액을 낮추세요."
+                f"신규 투입 검토액 {principal:,}원이 현금 자산군 초과분 "
+                f"{cash_class_excess:,}원과 실제 매수가능금액 {account_buying_power:,}원 중 작은 값인 "
+                f"매도 없는 사용 가능액 {available_excess_cash:,}원보다 커요. 현금성 ETF를 이미 "
+                "현금처럼 다시 투입하는 것으로 계산하지 않도록 검토액을 낮추세요."
             ),
         }
 
@@ -3787,7 +3809,8 @@ def build_entry_plan_comparison(
             "역사적으로 일시 투입이 평균적으로 더 자주 높은 종료금액을 보였지만, 분할 투입은 "
             "손실회피 성향이 큰 사람이 계획을 지키는 데 도움이 될 수 있어요. 어느 방식도 미래 "
             "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요. 계좌 현금에서 목표 "
-            "현금 유지액을 뺀 여유 범위를 확인했어요. 분할안의 다음 차수도 자동 승인되지 않으며 "
+            "현금 유지액을 뺀 초과분과 실제 매수가능금액 중 더 작은 범위를 확인했어요. 현금성 ETF는 "
+            "매도 전 매수가능금액으로 세지 않아요. 분할안의 다음 차수도 자동 승인되지 않으며 "
             "매번 최신 조건으로 다시 검사해요."
         ),
     }
@@ -7565,14 +7588,15 @@ def analyze_account(
     if buying_power_usd and exchange_rate is None:
         warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
         account_complete = False
-        cash_value = buying_power_krw
     else:
         account_complete = (
             not excluded_symbols
             and not valuation_incomplete_symbols
             and reconciliation_within_tolerance
         )
-        cash_value = buying_power_krw + buying_power_usd * float(exchange_rate or 0.0)
+    cash_value = buying_power_krw + buying_power_usd * float(exchange_rate or 0.0)
+    cash_equivalent_holdings = values["cash"]
+    buying_power_cash = cash_value
     values["cash"] += cash_value
     total_value = total_known + cash_value
 
@@ -7694,8 +7718,13 @@ def analyze_account(
         for asset in ASSET_CLASSES
     }
     excess_cash = max(values["cash"] - target_values["cash"], 0.0)
+    spendable_excess_cash = min(excess_cash, buying_power_cash)
+    cash_equivalent_reduction_review = (
+        max(excess_cash - spendable_excess_cash, 0.0)
+        if actionable and triggered_assets else 0.0
+    )
     cash_allocations = {asset: 0.0 for asset in ASSET_CLASSES}
-    remaining_cash = excess_cash
+    remaining_cash = spendable_excess_cash
     if actionable and triggered_assets:
         deficits = sorted(
             (
@@ -7712,12 +7741,15 @@ def analyze_account(
             if remaining_cash <= 1e-9:
                 break
 
-    cash_deployment = excess_cash - remaining_cash
+    cash_deployment = spendable_excess_cash - remaining_cash
     noncash_reduction_review = sum(
         max(values[asset] - target_values[asset], 0.0)
         for asset in ASSET_CLASSES if asset != "cash"
     ) if actionable and triggered_assets else 0.0
 
+    total_reduction_review = (
+        noncash_reduction_review + cash_equivalent_reduction_review
+    )
     if not actionable:
         sequence_status = "blocked"
         sequence_message = (
@@ -7730,12 +7762,13 @@ def analyze_account(
             f"모든 자산군이 목표에서 {threshold_pct:g}%p 미만이라 이번 분기에는 "
             "자금 이동을 제안하지 않아요."
         )
-    elif cash_deployment > 0 and noncash_reduction_review > 0:
+    elif cash_deployment > 0 and total_reduction_review > 0:
         sequence_status = "review"
         sequence_message = (
-            f"1단계로 목표 현금 {target_values['cash']:,.0f}원을 남기고 초과 현금 "
-            f"{cash_deployment:,.0f}원을 가장 부족한 자산군부터 배분해요. 그래도 남는 목표 차이는 "
-            f"2단계에서 비현금 과다 자산 {noncash_reduction_review:,.0f}원 축소를 검토해요."
+            f"1단계로 실제 매수가능금액 중 목표 현금 자산군을 침범하지 않는 "
+            f"{cash_deployment:,.0f}원을 부족한 자산군부터 배분해요. 그래도 남는 목표 차이는 "
+            f"2단계에서 현금성 상품 {cash_equivalent_reduction_review:,.0f}원과 그 밖의 과다 자산 "
+            f"{noncash_reduction_review:,.0f}원 축소를 검토해요."
         )
     elif cash_deployment > 0:
         sequence_status = "review"
@@ -7746,8 +7779,9 @@ def analyze_account(
     else:
         sequence_status = "review"
         sequence_message = (
-            f"사용할 초과 현금이 없어 비현금 과다 자산 {noncash_reduction_review:,.0f}원 축소를 "
-            "먼저 검토한 뒤 부족 자산군으로 옮겨요."
+            f"매도 없이 사용할 매수가능금액이 없어 현금성 상품 "
+            f"{cash_equivalent_reduction_review:,.0f}원과 그 밖의 과다 자산 "
+            f"{noncash_reduction_review:,.0f}원 축소를 먼저 검토한 뒤 부족 자산군으로 옮겨요."
         )
 
     suggestions: list[dict[str, Any]] = []
@@ -7762,13 +7796,22 @@ def analyze_account(
                 None,
             )
             if asset == "cash" and diff > 0:
-                action = "DEPLOY"
-                cash_first_amount = amount
-                after_cash_amount = 0.0
-                reason = (
-                    f"목표 현금 {target_values['cash']:,.0f}원을 남기고 초과분을 "
-                    "1단계 부족 자산군 재원으로 사용해요."
-                )
+                cash_first_amount = cash_deployment
+                after_cash_amount = cash_equivalent_reduction_review
+                if cash_equivalent_reduction_review > 1e-9:
+                    action = "DEPLOY_OR_REDUCE"
+                    reason = (
+                        f"목표 현금 자산군 {target_values['cash']:,.0f}원을 남겨요. 실제 "
+                        f"매수가능금액 {cash_deployment:,.0f}원은 1단계로 배분하고, 현금성 상품 "
+                        f"{cash_equivalent_reduction_review:,.0f}원은 매도·비용 검토 뒤에만 "
+                        "2단계 재원으로 봐요."
+                    )
+                else:
+                    action = "DEPLOY"
+                    reason = (
+                        f"목표 현금 {target_values['cash']:,.0f}원을 남기고 실제 매수가능금액의 "
+                        "초과분을 1단계 부족 자산군 재원으로 사용해요."
+                    )
             elif diff > 0:
                 action = "REDUCE"
                 cash_first_amount = 0.0
@@ -7814,6 +7857,7 @@ def analyze_account(
         "target_cash_reserve_krw": target_values["cash"],
         "excess_cash_krw": excess_cash,
         "cash_deployment_krw": cash_deployment,
+        "cash_equivalent_reduction_review_krw": cash_equivalent_reduction_review,
         "noncash_reduction_review_krw": noncash_reduction_review,
         "message": sequence_message,
     }
@@ -7822,6 +7866,8 @@ def analyze_account(
         "actionable": actionable,
         "account_complete": account_complete,
         "total_value_krw": total_value,
+        "buying_power_cash_krw": buying_power_cash,
+        "cash_equivalent_holdings_krw": cash_equivalent_holdings,
         "values_krw": values,
         "current_weights": current_weights,
         "target_weights": target_weights,
