@@ -1664,7 +1664,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m6-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m7-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -2023,15 +2023,11 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert response.json()["historical_evidence"]["path_uncertainty"]["goal_guard"]["status"] == "within_resampled_goal"
     assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "source_matched_observed"
     entry = response.json()["entry_plan_comparison"]
-    assert entry["status"] == "review_options"
-    assert [row["id"] for row in entry["options"]] == [
-        "immediate", "three_month_cost_averaging",
-    ]
+    assert entry["status"] == "locked" and entry["options"] == []
     assert entry["portfolio_scope_amount_krw"] == 10_000_000
     assert entry["total_amount_krw"] == 2_000_000
-    assert entry["cash_check_status"] == "self_declared"
-    assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 2_000_000
-    assert all(not ({"recommended", "rank"} & set(row)) for row in entry["options"])
+    assert entry["cash_check_status"] == "account_check_required"
+    assert "토스 계좌를 연결" in entry["message"]
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
 
@@ -2158,6 +2154,31 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_entry["required_cash_reserve_krw"] == 500_000
     assert cash_entry["available_excess_cash_krw"] == 2_000_000
     assert "여유 현금 2,000,000원보다 커요" in cash_entry["message"]
+    create_order.assert_not_called()
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        cash_verified_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert cash_verified_response.status_code == 200, cash_verified_response.text
+    verified_entry = cash_verified_response.json()["entry_plan_comparison"]
+    assert verified_entry["status"] == "review_options"
+    assert verified_entry["cash_check_status"] == "within_available_excess"
+    assert [row["id"] for row in verified_entry["options"]] == [
+        "immediate", "three_month_cost_averaging",
+    ]
+    assert sum(
+        row["amount_krw"] for row in verified_entry["options"][1]["steps"]
+    ) == 2_000_000
     create_order.assert_not_called()
 
     stale_regime = {

@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 6
+OPERATING_POLICY_VERSION = 7
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -736,6 +736,7 @@ def operating_policy_methodology() -> dict[str, Any]:
         "account": {
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+            "connected_cash_required_for_large_entry_amounts": True,
         },
     }
 
@@ -1563,9 +1564,9 @@ def build_entry_plan_comparison(
     """큰 비중 게이트 뒤 신규 현금의 일시·3개월 분할 절충만 비교한다.
 
     `investable_assets_krw`는 전체 투자 범위이고 `planned_lump_sum_krw`는 그중 아직
-    투자하지 않은 신규 투입 검토액이다. 직접 호출의 기존 동작을 깨지 않기 위해
-    후자를 생략하면 전체 투자 범위를 검토액으로 사용한다. 제품 API는 항상
-    둘을 분리해 전달한다.
+    투자하지 않은 신규 투입 검토액이다. 후자를 생략하면 전체 투자 범위를 검토액으로
+    해석하지만, 구체적 금액 일정은 연결 계좌에서 목표 현금 비중을 뺀 여유 현금까지
+    확인한 경우에만 제공한다. 제품 API는 두 금액을 항상 분리해 전달한다.
     """
     scope_value = float(investable_assets_krw)
     requested_value = (
@@ -1673,7 +1674,18 @@ def build_entry_plan_comparison(
                 "프로필에 입력하세요."
             ),
         }
-    if available_excess_cash is not None and principal > available_excess_cash:
+    if available_excess_cash is None:
+        return {
+            **common,
+            "status": "locked",
+            "cash_check_status": "account_check_required",
+            "options": [],
+            "message": (
+                "큰 비중의 구체적인 투입 금액과 일정을 보려면 토스 계좌를 연결해 현재 현금과 "
+                "목표 현금 유지액을 확인하세요. 미연결 상태에서는 목표비중과 상품 예시만 제공해요."
+            ),
+        }
+    if principal > available_excess_cash:
         return {
             **common,
             "status": "locked",
@@ -1721,9 +1733,7 @@ def build_entry_plan_comparison(
     return {
         **common,
         "status": "review_options",
-        "cash_check_status": (
-            "within_available_excess" if available_excess_cash is not None else "self_declared"
-        ),
+        "cash_check_status": "within_available_excess",
         "options": [
             {
                 "id": "immediate",
@@ -1750,11 +1760,7 @@ def build_entry_plan_comparison(
             "역사적으로 일시 투입이 평균적으로 더 자주 높은 종료금액을 보였지만, 분할 투입은 "
             "손실회피 성향이 큰 사람이 계획을 지키는 데 도움이 될 수 있어요. 어느 방식도 미래 "
             "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요. "
-            + (
-                "계좌 현금에서 목표 현금 유지액을 뺀 여유 범위를 확인했어요."
-                if available_excess_cash is not None else
-                "계좌를 연결하지 않았다면 입력액이 이미 투자된 자산이 아닌 실제 신규 현금인지 직접 확인하세요."
-            )
+            + "계좌 현금에서 목표 현금 유지액을 뺀 여유 범위를 확인했어요."
         ),
     }
 

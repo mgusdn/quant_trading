@@ -1219,7 +1219,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     holdings_items, buying_krw, buying_usd, exchange_rate,
                     allocation["final"], security_types=security_types,
                     classification_overrides=saved.get("classification_overrides", {}),
-                    threshold_pct=5.0, can_rebalance=False,
+                    threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+                    can_rebalance=False,
                     blocked_reason="연결 계좌의 분석 범위와 손실예산을 확인하고 있어요.",
                 )
                 scope_guard = portfolio.build_account_scope_guard(
@@ -1261,7 +1262,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     holdings_items, buying_krw, buying_usd, exchange_rate,
                     allocation["final"], security_types=security_types,
                     classification_overrides=saved.get("classification_overrides", {}),
-                    threshold_pct=5.0,
+                    threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
                     can_rebalance=account_safety_ready and review["is_due"],
                     blocked_reason=rebalance_blocked_reason,
                 )

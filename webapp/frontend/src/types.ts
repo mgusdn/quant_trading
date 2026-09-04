@@ -546,7 +546,7 @@ export interface PortfolioEntryPlanComparison {
   account_cash_krw: number | null
   required_cash_reserve_krw: number | null
   available_excess_cash_krw: number | null
-  cash_check_status: "not_checked" | "setup_needed" | "self_declared" | "within_available_excess" | "over_available_excess"
+  cash_check_status: "not_checked" | "setup_needed" | "account_check_required" | "within_available_excess" | "over_available_excess"
   reference_loss_pct: number | null
   reference_inputs: Array<{ label: string; loss_pct: number }>
   research_url: string

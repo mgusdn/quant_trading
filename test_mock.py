@@ -517,9 +517,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
-    assert methodology_fingerprint.startswith("m6-")
+    assert methodology_fingerprint.startswith("m7-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert policy_fingerprint.startswith("v6-")
+    assert policy_fingerprint.startswith("v7-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -2137,7 +2137,9 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
         },
     }
     result = portfolio.build_entry_plan_comparison(
-        readiness, stress, history, 10_000_001, as_of=date(2026, 9, 4),
+        readiness, stress, history, 10_000_001,
+        account_cash_krw=12_000_000, required_cash_reserve_krw=1_999_999,
+        as_of=date(2026, 9, 4),
     )
     assert result["status"] == "review_options"
     assert result["reference_loss_pct"] == 27.5
@@ -2156,6 +2158,14 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     assert phased["steps"][-1]["cumulative_amount_krw"] == 10_000_001
     assert phased["steps"][-1]["cumulative_pct"] == 100.0
     assert "기대" in phased["tradeoff"] and "보장하지 않" in result["message"]
+
+    unconnected = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=2_000_000,
+    )
+    assert unconnected["status"] == "locked" and unconnected["options"] == []
+    assert unconnected["cash_check_status"] == "account_check_required"
+    assert "토스 계좌를 연결" in unconnected["message"]
 
     separated = portfolio.build_entry_plan_comparison(
         readiness, stress, history, 10_000_000,
@@ -2194,7 +2204,7 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     )
     assert locked["status"] == "locked" and locked["options"] == []
     assert locked["message"] == "분기 기록을 쌓으세요."
-    print("✅ portfolio.build_entry_plan_comparison: 일시·3개월 분할 절충 비교 + 순위 없음 OK")
+    print("✅ portfolio.build_entry_plan_comparison: 계좌 현금 확인 후만 일시·3개월 비교 OK")
 
 
 def test_portfolio_account_classification_threshold_and_safety_blocks():

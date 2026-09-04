@@ -867,9 +867,6 @@ export function PortfolioPage() {
                 {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
                   <span>목표 현금 유지 후 여유 현금 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
                 )}
-                {plan.entry_plan_comparison.cash_check_status === "self_declared" && (
-                  <span>계좌 미연결 · 신규 현금 여부 직접 확인</span>
-                )}
                 {plan.entry_plan_comparison.reference_loss_pct !== null && (
                   <span>비교용 손실비율 {plan.entry_plan_comparison.reference_loss_pct.toFixed(1)}%</span>
                 )}
