@@ -791,6 +791,59 @@ export function PortfolioPage() {
             </div>
           </div>
 
+          {plan.entry_plan_comparison.status === "review_options" && (
+            <div className="card">
+              <div className="card-title">
+                <span>큰 비중 진입 방식 비교</span>
+                <span className="badge neutral">순위·자동 선택 없음</span>
+              </div>
+              <p>{plan.entry_plan_comparison.message}</p>
+              <div className="regime-evidence" style={{ marginTop: 10 }}>
+                <span>검토 금액 {formatWon(plan.entry_plan_comparison.total_amount_krw)}</span>
+                {plan.entry_plan_comparison.reference_loss_pct !== null && (
+                  <span>비교용 손실비율 {plan.entry_plan_comparison.reference_loss_pct.toFixed(1)}%</span>
+                )}
+                {plan.entry_plan_comparison.reference_inputs.map((row) => (
+                  <span key={row.label}>{row.label} {row.loss_pct.toFixed(1)}%</span>
+                ))}
+              </div>
+              {plan.entry_plan_comparison.options.map((option) => (
+                <div className="allocation-comparison-section" key={option.id}>
+                  <div className="stability-title">
+                    <strong>{option.label}</strong>
+                    <span>{option.installment_count}회 검토 · 주문 생성 없음</span>
+                  </div>
+                  <div className="table-wrap allocation-comparison-table">
+                    <table>
+                      <thead><tr>
+                        <th>차수</th><th>검토일</th><th>이번 금액</th><th>누적 노출</th><th>참고 손실액</th>
+                      </tr></thead>
+                      <tbody>
+                        {option.steps.map((step) => (
+                          <tr key={`${option.id}-${step.step}`}>
+                            <td data-label="차수">{step.step}</td>
+                            <td data-label="검토일">{step.review_date}</td>
+                            <td data-label="이번 금액">{formatWon(step.amount_krw)}</td>
+                            <td data-label="누적 노출">{formatWon(step.cumulative_amount_krw)} · {step.cumulative_pct.toFixed(0)}%</td>
+                            <td data-label="참고 손실액" className="fall">{formatWon(step.reference_loss_amount_krw)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="hint allocation-comparison-note">{option.tradeoff}</div>
+                </div>
+              ))}
+              <div className="surface-note warning-note" style={{ marginTop: 12 }}>
+                <span className="surface-note-dot" />
+                <span>{plan.entry_plan_comparison.guarantee_boundary} · <a
+                  href={plan.entry_plan_comparison.research_url} target="_blank" rel="noreferrer">
+                  Vanguard 일시·분할 투입 연구
+                </a></span>
+              </div>
+            </div>
+          )}
+
           <div className="card">
             <div className="card-title">
               <span>위험등급 판정</span>

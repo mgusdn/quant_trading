@@ -1189,6 +1189,12 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_analysis,
                 )
             )
+        entry_plan_comparison = portfolio.build_entry_plan_comparison(
+            large_allocation_readiness,
+            stress_test,
+            historical_evidence,
+            saved.get("investable_assets_krw", 0),
+        )
         account_values = None
         if (account_analysis and account_analysis.get("connected")
                 and not account_analysis.get("unclassified")
@@ -1219,6 +1225,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             "review": review,
             "adherence": adherence,
             "large_allocation_readiness": large_allocation_readiness,
+            "entry_plan_comparison": entry_plan_comparison,
             "operating_policy": portfolio.build_operating_policy(
                 saved, assessment["confirmed_risk_level"],
             ),

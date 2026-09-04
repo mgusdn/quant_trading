@@ -1221,6 +1221,146 @@ def add_account_checks_to_large_allocation_readiness(
     return result
 
 
+def build_entry_plan_comparison(
+    readiness: dict[str, Any],
+    stress_test: dict[str, Any],
+    historical_evidence: dict[str, Any],
+    investable_assets_krw: float,
+    *,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """큰 비중 게이트 뒤 일시 투입과 3개월 분할의 행동상 절충만 비교한다."""
+    principal = int(round(float(investable_assets_krw)))
+    if principal < 0:
+        raise ValueError("investable_assets_krw 는 0 이상이어야 해요.")
+
+    capital_guard = stress_test.get("capital_guard")
+    capital_guard = capital_guard if isinstance(capital_guard, dict) else {}
+    metrics = historical_evidence.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    path_uncertainty = historical_evidence.get("path_uncertainty")
+    path_uncertainty = path_uncertainty if isinstance(path_uncertainty, dict) else {}
+    dynamic_cost_stressed = path_uncertainty.get("dynamic_cost_stressed")
+    dynamic_cost_stressed = (
+        dynamic_cost_stressed if isinstance(dynamic_cost_stressed, dict) else {}
+    )
+    path_drawdown = dynamic_cost_stressed.get("max_drawdown_pct")
+    path_drawdown = path_drawdown if isinstance(path_drawdown, dict) else {}
+    reference_candidates = [
+        (
+            "고정 충격",
+            capital_guard.get("worst_loss_pct"),
+        ),
+        (
+            "관측 최대낙폭",
+            metrics.get("max_drawdown_pct"),
+        ),
+        (
+            "재표본 MDD 90백분위",
+            path_drawdown.get("p90"),
+        ),
+    ]
+    valid_references: list[dict[str, Any]] = []
+    for label, raw_value in reference_candidates:
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value >= 0:
+            valid_references.append({"label": label, "loss_pct": round(value, 4)})
+    reference_loss_pct = (
+        max(row["loss_pct"] for row in valid_references)
+        if valid_references else None
+    )
+    common = {
+        "total_amount_krw": principal,
+        "reference_loss_pct": reference_loss_pct,
+        "reference_inputs": valid_references,
+        "research_url": (
+            "https://corporate.vanguard.com/content/dam/corp/research/pdf/"
+            "cost_averaging_invest_now_or_temporarily_hold_your_cash.pdf"
+        ),
+        "guarantee_boundary": (
+            "두 진입 방식은 수익률 순위나 권고가 아니며 실제 주문을 만들지 않아요. 참고 손실은 과거·"
+            "고정 충격을 같은 비율로 단순 환산한 값이지 미래 손실 예측이나 상한이 아니에요."
+        ),
+    }
+    if readiness.get("status") != "eligible_for_review" or principal <= 0:
+        return {
+            **common,
+            "status": "locked",
+            "options": [],
+            "message": str(
+                readiness.get("next_action")
+                or "큰 비중 사전 조건을 모두 확인한 뒤 진입 방식을 비교할 수 있어요."
+            ),
+        }
+
+    today = as_of or date.today()
+
+    def add_months(day: date, months: int) -> date:
+        month_index = day.year * 12 + day.month - 1 + months
+        year, zero_based_month = divmod(month_index, 12)
+        month = zero_based_month + 1
+        return date(year, month, min(day.day, monthrange(year, month)[1]))
+
+    def split_amount(total: int, parts: int) -> list[int]:
+        boundaries = [round(total * index / parts) for index in range(parts + 1)]
+        return [boundaries[index + 1] - boundaries[index] for index in range(parts)]
+
+    def build_steps(amounts: list[int]) -> list[dict[str, Any]]:
+        cumulative = 0
+        steps = []
+        for index, amount in enumerate(amounts):
+            cumulative += amount
+            steps.append({
+                "step": index + 1,
+                "review_date": add_months(today, index).isoformat(),
+                "amount_krw": amount,
+                "cumulative_amount_krw": cumulative,
+                "cumulative_pct": round(cumulative / principal * 100, 4),
+                "reference_loss_amount_krw": (
+                    int(round(cumulative * reference_loss_pct / 100))
+                    if reference_loss_pct is not None else None
+                ),
+            })
+        return steps
+
+    immediate_steps = build_steps([principal])
+    phased_steps = build_steps(split_amount(principal, 3))
+    return {
+        **common,
+        "status": "review_options",
+        "options": [
+            {
+                "id": "immediate",
+                "label": "일시 투입 검토",
+                "installment_count": 1,
+                "steps": immediate_steps,
+                "tradeoff": (
+                    "투자 대기 현금을 줄여 시장에 머무는 시간을 늘리지만, 시작 직후 하락하면 전체 "
+                    "금액이 즉시 영향을 받아요."
+                ),
+            },
+            {
+                "id": "three_month_cost_averaging",
+                "label": "3개월 균등 분할 검토",
+                "installment_count": 3,
+                "steps": phased_steps,
+                "tradeoff": (
+                    "초기 노출과 진입 직후 후회를 나눌 수 있지만, 대기 현금 때문에 상승장에서 기대 "
+                    "종료금액이 낮아질 수 있어요."
+                ),
+            },
+        ],
+        "message": (
+            "역사적으로 일시 투입이 평균적으로 더 자주 높은 종료금액을 보였지만, 분할 투입은 "
+            "손실회피 성향이 큰 사람이 계획을 지키는 데 도움이 될 수 있어요. 어느 방식도 미래 "
+            "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요."
+        ),
+    }
+
+
 def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str, Any]:
     """단기 수익률이 아니라 반복 가능한 행동을 믿도록 개인 운용 규칙을 고정한다."""
     amount = int(round(float(profile.get("monthly_contribution_krw", 0))))

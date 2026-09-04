@@ -1874,6 +1874,48 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     print("✅ portfolio.build_large_allocation_readiness: 준비·충격·과거손실·4분기 게이트 OK")
 
 
+def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking():
+    readiness = {
+        "status": "eligible_for_review",
+        "next_action": "투입 직전 조건을 다시 확인하세요.",
+    }
+    stress = {"capital_guard": {"worst_loss_pct": 22.0}}
+    history = {
+        "metrics": {"max_drawdown_pct": 18.0},
+        "path_uncertainty": {
+            "dynamic_cost_stressed": {"max_drawdown_pct": {"p90": 27.5}},
+        },
+    }
+    result = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_001, as_of=date(2026, 9, 4),
+    )
+    assert result["status"] == "review_options"
+    assert result["reference_loss_pct"] == 27.5
+    assert [row["id"] for row in result["options"]] == [
+        "immediate", "three_month_cost_averaging",
+    ]
+    assert all(not ({"recommended", "rank", "selected"} & set(row)) for row in result["options"])
+    immediate, phased = result["options"]
+    assert immediate["installment_count"] == 1
+    assert immediate["steps"][0]["amount_krw"] == 10_000_001
+    assert phased["installment_count"] == 3
+    assert sum(row["amount_krw"] for row in phased["steps"]) == 10_000_001
+    assert [row["review_date"] for row in phased["steps"]] == [
+        "2026-09-04", "2026-10-04", "2026-11-04",
+    ]
+    assert phased["steps"][-1]["cumulative_amount_krw"] == 10_000_001
+    assert phased["steps"][-1]["cumulative_pct"] == 100.0
+    assert "기대" in phased["tradeoff"] and "보장하지 않" in result["message"]
+
+    locked = portfolio.build_entry_plan_comparison(
+        {"status": "practice_period", "next_action": "분기 기록을 쌓으세요."},
+        stress, history, 10_000_001, as_of=date(2026, 9, 4),
+    )
+    assert locked["status"] == "locked" and locked["options"] == []
+    assert locked["message"] == "분기 기록을 쌓으세요."
+    print("✅ portfolio.build_entry_plan_comparison: 일시·3개월 분할 절충 비교 + 순위 없음 OK")
+
+
 def test_portfolio_account_classification_threshold_and_safety_blocks():
     target = {"equity": 50.0, "bond": 25.0, "gold": 15.0, "cash": 10.0}
     holdings = [
@@ -4160,6 +4202,7 @@ if __name__ == "__main__":
     test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts()
     test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()
+    test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_portfolio_connected_account_gate_requires_classification_and_diversification()
     test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis()

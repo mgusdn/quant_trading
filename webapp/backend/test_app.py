@@ -1504,6 +1504,8 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert body["account"] is None
     assert body["contribution_plan"]["monthly_amount_krw"] == 300000
     assert body["contribution_plan"]["status"] == "blocked"
+    assert body["entry_plan_comparison"]["status"] == "locked"
+    assert body["entry_plan_comparison"]["options"] == []
     assert sum(body["contribution_plan"]["allocations_krw"].values()) == 0
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
@@ -1842,6 +1844,13 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
     assert response.json()["historical_evidence"]["path_uncertainty"]["goal_guard"]["status"] == "within_resampled_goal"
     assert response.json()["historical_evidence"]["evidence_integrity"]["status"] == "source_matched_observed"
+    entry = response.json()["entry_plan_comparison"]
+    assert entry["status"] == "review_options"
+    assert [row["id"] for row in entry["options"]] == [
+        "immediate", "three_month_cost_averaging",
+    ]
+    assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 10_000_000
+    assert all(not ({"recommended", "rank"} & set(row)) for row in entry["options"])
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
 
@@ -1904,6 +1913,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert concentrated_checks["account_classification"] == "passed"
     assert concentrated_checks["account_concentration"] == "blocked"
     assert concentrated_body["account"]["concentration_guard"]["status"] == "over_limit"
+    assert concentrated_body["entry_plan_comparison"]["status"] == "locked"
     assert "AAPL 80.0%" in concentrated_body["account"]["concentration_guard"]["message"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 4회 준수 후에도 개별 종목 10% 초과 시 큰 비중 검토 차단 OK")

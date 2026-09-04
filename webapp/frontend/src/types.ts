@@ -524,6 +524,30 @@ export interface PortfolioLargeAllocationReadiness {
   guarantee_boundary: string
 }
 
+export interface PortfolioEntryPlanComparison {
+  status: "locked" | "review_options"
+  total_amount_krw: number
+  reference_loss_pct: number | null
+  reference_inputs: Array<{ label: string; loss_pct: number }>
+  research_url: string
+  options: Array<{
+    id: "immediate" | "three_month_cost_averaging"
+    label: string
+    installment_count: number
+    steps: Array<{
+      step: number
+      review_date: string
+      amount_krw: number
+      cumulative_amount_krw: number
+      cumulative_pct: number
+      reference_loss_amount_krw: number | null
+    }>
+    tradeoff: string
+  }>
+  message: string
+  guarantee_boundary: string
+}
+
 export interface PortfolioGoalFunding {
   status: "setup_needed" | "no_return_needed" | "funding_source_needed" | "return_required" | "outside_model"
   input_target_amount_krw: number
@@ -930,6 +954,7 @@ export interface PortfolioPlanResponse {
   }
   adherence: PortfolioAdherence
   large_allocation_readiness: PortfolioLargeAllocationReadiness
+  entry_plan_comparison: PortfolioEntryPlanComparison
   operating_policy: PortfolioOperatingPolicy
   goal_funding: PortfolioGoalFunding
   contribution_plan: PortfolioContributionPlan
