@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 14
+ACCOUNT_PILOT_POLICY_VERSION = 15
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -887,6 +887,11 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "prior_policy_loss_experience_effect": (
             "persistent_warning_not_current_policy_performance"
+        ),
+        "cash_flow_correction_scope": "all_policy_observations_by_server_timestamp",
+        "prior_policy_breach_correction_supported": True,
+        "cash_flow_correction_immutable_fields": (
+            "account_value_allocation_loss_ceiling"
         ),
         "cumulative_return_scope": "current_trailing_qualified_segment",
     }
@@ -2506,6 +2511,15 @@ def summarize_prior_account_loss_experience(
             "exceedance_pct": drawdown - ceiling,
             "period_from": analysis["loss_breach_period_from"],
             "period_to": analysis["loss_breach_period_to"],
+            "end_observation": max(
+                (
+                    item for item in items
+                    if str(item.get("recorded_at") or "")[:10]
+                    == analysis["loss_breach_period_to"]
+                ),
+                key=lambda item: str(item.get("recorded_at") or ""),
+                default=None,
+            ),
         })
 
     worst = (
@@ -2549,6 +2563,18 @@ def summarize_prior_account_loss_experience(
         ),
         "prior_policy_worst_breach_fingerprint": (
             worst["policy_fingerprint"] if worst is not None else None
+        ),
+        "prior_policy_worst_breach_recorded_at": (
+            str(worst["end_observation"].get("recorded_at") or "")
+            if worst is not None and isinstance(worst["end_observation"], dict) else None
+        ),
+        "prior_policy_worst_breach_external_cash_flows": (
+            list(worst["end_observation"].get("external_cash_flows") or [])
+            if worst is not None and isinstance(worst["end_observation"], dict) else []
+        ),
+        "prior_policy_worst_breach_amendment_count": (
+            len(worst["end_observation"].get("amendment_history") or [])
+            if worst is not None and isinstance(worst["end_observation"], dict) else 0
         ),
         "prior_policy_returns_linked": False,
         "prior_policy_loss_experience_effect": (

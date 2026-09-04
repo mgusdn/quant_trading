@@ -1735,7 +1735,7 @@ def api_portfolio_account_observation(
 def api_portfolio_account_observation_correction(
     request: PortfolioAccountObservationCorrectionRequest,
 ) -> dict[str, Any]:
-    """서버 평가액은 고정하고 사용자 확인 외부 입·출금만 감사이력과 함께 정정한다."""
+    """현재·이전 정책의 서버 평가액은 고정하고 입·출금만 감사이력과 함께 정정한다."""
     try:
         saved = portfolio_store.load()
         if saved is None:
@@ -1750,17 +1750,24 @@ def api_portfolio_account_observation_correction(
             payload["external_cash_flows"],
         )
         stored = portfolio_observation_store.load()
+        targets = [
+            item for item in stored
+            if isinstance(item, dict)
+            and str(item.get("recorded_at") or "") == target_recorded_at
+        ]
+        if len(targets) != 1:
+            raise ValueError("전체 관찰 기록에서 정정 대상을 하나로 찾을 수 없어요.")
+        target_policy_fingerprint = str(
+            targets[0].get("policy_fingerprint") or ""
+        ).strip()
+        if not target_policy_fingerprint:
+            raise ValueError("정정 대상의 정책 지문이 없어요.")
         matching = [
             item for item in stored
             if isinstance(item, dict)
-            and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+            and str(item.get("policy_fingerprint") or "")
+            == target_policy_fingerprint
         ]
-        targets = [
-            item for item in matching
-            if str(item.get("recorded_at") or "") == target_recorded_at
-        ]
-        if len(targets) != 1:
-            raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
         ordered = sorted(matching, key=lambda item: str(item.get("recorded_at") or ""))
         target_index = ordered.index(targets[0])
         previous_recorded_at = (
@@ -1768,7 +1775,7 @@ def api_portfolio_account_observation_correction(
             if target_index > 0 else None
         )
         external_cash_flows = _attach_cash_flow_valuations(
-            external_cash_flows, policy_fingerprint, stored,
+            external_cash_flows, target_policy_fingerprint, stored,
             exclude_recorded_at=target_recorded_at,
             valuation_recorded_after=previous_recorded_at,
             valuation_recorded_no_later_than=target_recorded_at,
@@ -1786,9 +1793,15 @@ def api_portfolio_account_observation_correction(
             for item in stored
         ]
         candidate_analysis = portfolio.analyze_account_pilot(
-            candidate_items, policy_fingerprint,
-            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
-            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+            candidate_items, target_policy_fingerprint,
+            declared_loss_ceiling_pct=(
+                _account_pilot_loss_ceiling(saved)
+                if target_policy_fingerprint == policy_fingerprint else None
+            ),
+            loss_budget_ceiling_pct=(
+                _account_pilot_budget_ceiling(saved)
+                if target_policy_fingerprint == policy_fingerprint else None
+            ),
         )
         if targets[0] is not ordered[0]:
             target_date = target_recorded_at[:10]
@@ -1799,7 +1812,12 @@ def api_portfolio_account_observation_correction(
                 ),
                 None,
             )
-            if not target_interval or target_interval["status"] != "valid":
+            if (
+                not target_interval
+                or target_interval["status"] not in {
+                    "valid", "gap_restart", "loss_checkpoint",
+                }
+            ):
                 raise ValueError(
                     str((target_interval or {}).get("error") or "정정한 입·출금 구간이 올바르지 않아요.")
                 )
@@ -1807,7 +1825,7 @@ def api_portfolio_account_observation_correction(
         amended_at = datetime.now(timezone.utc).astimezone().isoformat()
         items, observation = portfolio_observation_store.amend_external_cash_flows(
             target_recorded_at,
-            policy_fingerprint,
+            target_policy_fingerprint,
             external_cash_flows,
             str(payload["reason"]).strip(),
             amended_at,

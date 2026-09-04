@@ -646,6 +646,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "analyze_each_policy_separately_without_linking_returns"
     )
     assert (
+        methodology["account"]["pilot"]["cash_flow_correction_scope"]
+        == "all_policy_observations_by_server_timestamp"
+    )
+    assert methodology["account"]["pilot"]["prior_policy_breach_correction_supported"] is True
+    assert (
         methodology["account"]["pilot"]["loss_breach_readiness_precedence"]
         == "blocked_regardless_of_operational_status"
     )
@@ -654,9 +659,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm14-")
+    assert pilot_methodology_fingerprint.startswith("pm15-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p14-")
+    assert pilot_fingerprint.startswith("p15-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5471,8 +5476,8 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert persistent_loss["meets_large_allocation_standard"] is False
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
-    prior_policy_id = "p13-prior-loss-policy"
-    current_policy_id = "p14-current-policy"
+    prior_policy_id = "p14-prior-loss-policy"
+    current_policy_id = "p15-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
@@ -5504,6 +5509,12 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert prior_experience["prior_policy_worst_breach_period_from"] == "2025-08-01"
     assert prior_experience["prior_policy_worst_breach_period_to"] == "2025-09-01"
     assert prior_experience["prior_policy_worst_breach_fingerprint"] == prior_policy_id
+    assert (
+        prior_experience["prior_policy_worst_breach_recorded_at"]
+        == "2025-09-01T09:00:00+09:00"
+    )
+    assert prior_experience["prior_policy_worst_breach_external_cash_flows"] == []
+    assert prior_experience["prior_policy_worst_breach_amendment_count"] == 0
     assert prior_experience["prior_policy_returns_linked"] is False
     assert "현재 정책 성과로 판정하지 않" in prior_experience["prior_policy_loss_experience_note"]
 

@@ -670,7 +670,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p14-current",
+            "policy_fingerprint": "p15-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1795,6 +1795,132 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
     print("✅ /api/portfolio-account-observation-correction: 평가액 불변·입출금 감사정정·주문 미호출 OK")
 
 
+def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
+    profile = _portfolio_profile(experience_level="over_3y")
+    level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    current_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
+    prior_fingerprint = "p14-prior-correction"
+    target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
+    prior_end = date.today() - timedelta(days=30)
+    prior_start = prior_end - timedelta(days=30)
+    stored = [
+        {
+            "schema_version": 3,
+            "recorded_at": f"{prior_start.isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": prior_fingerprint,
+            "total_value_krw": 10_000_000,
+            "weights_pct": dict(target), "target_weights_pct": dict(target),
+            "max_deviation_pct": 0,
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 10,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+            "data_source": "toss_account_query",
+        },
+        {
+            "schema_version": 3,
+            "recorded_at": f"{prior_end.isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": prior_fingerprint,
+            "total_value_krw": 8_000_000,
+            "weights_pct": dict(target), "target_weights_pct": dict(target),
+            "max_deviation_pct": 0,
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 10,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+            "data_source": "toss_account_query",
+            "observation_role": "loss_checkpoint",
+        },
+        {
+            "schema_version": 3,
+            "recorded_at": f"{date.today().isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": current_fingerprint,
+            "total_value_krw": 8_000_000,
+            "weights_pct": dict(target), "target_weights_pct": dict(target),
+            "max_deviation_pct": 0,
+            "declared_loss_ceiling_pct": None,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 20,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+            "data_source": "toss_account_query",
+        },
+    ]
+    before = portfolio.summarize_prior_account_loss_experience(
+        stored, current_fingerprint,
+    )
+    assert before["prior_policy_loss_breach"] is True
+
+    def load_observations():
+        return list(stored)
+
+    def amend_observation(recorded_at, policy_id, flows, reason, amended_at):
+        index = next(
+            i for i, item in enumerate(stored)
+            if item["recorded_at"] == recorded_at
+            and item["policy_fingerprint"] == policy_id
+        )
+        previous = stored[index]
+        updated = {
+            **previous,
+            "external_cash_flows": flows,
+            "amendment_history": [
+                *(previous.get("amendment_history") or []),
+                {
+                    "amended_at": amended_at,
+                    "reason": reason,
+                    "previous_external_cash_flows": previous["external_cash_flows"],
+                    "replacement_external_cash_flows": flows,
+                },
+            ],
+        }
+        stored[index] = updated
+        return list(stored), updated
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(portfolio_cash_flow_valuation_store, "load", return_value=[]), \
+         mock.patch.object(
+             portfolio_observation_store, "amend_external_cash_flows",
+             side_effect=amend_observation,
+         ) as amend, \
+         mock.patch.object(appmod, "get_client") as get_client, \
+         mock.patch.object(order, "create_market_order") as create_order:
+        corrected = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation-correction",
+            json={
+                "recorded_at": stored[1]["recorded_at"],
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{
+                    "occurred_on": prior_end.isoformat(),
+                    "amount_krw": -2_000_000,
+                }],
+                "reason": "누락 출금 복원",
+            },
+        )
+
+    assert corrected.status_code == 200, corrected.text
+    body = corrected.json()
+    assert body["observation"]["policy_fingerprint"] == prior_fingerprint
+    assert body["observation"]["total_value_krw"] == 8_000_000
+    assert body["observation"]["effective_loss_ceiling_pct"] == 10
+    assert body["observation"]["external_cash_flows"][0]["amount_krw"] == -2_000_000
+    audit = body["observation"]["amendment_history"][0]
+    assert audit["previous_external_cash_flows"] == []
+    assert audit["replacement_external_cash_flows"][0]["amount_krw"] == -2_000_000
+    assert audit["reason"] == "누락 출금 복원"
+    assert body["account_pilot"]["policy_fingerprint"] == current_fingerprint
+    assert body["account_pilot"]["current_policy_observations"] == 1
+    assert body["account_pilot"]["prior_policy_loss_breach"] is False
+    assert body["account_pilot"]["prior_policy_returns_linked"] is False
+    assert amend.call_args.args[1] == prior_fingerprint
+    get_client.assert_not_called()
+    create_order.assert_not_called()
+    print("✅ 이전 정책 손실 경고: 입출금 감사정정·평가액/비중/기준 불변·무주문 OK")
+
+
 def test_portfolio_account_observations_export_is_read_only_and_reproducible():
     profile = _portfolio_profile(experience_level="over_3y")
     level = portfolio.assess_profile(profile)["confirmed_risk_level"]
@@ -1822,7 +1948,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
             "replacement_external_cash_flows": [],
         }],
     }
-    prior_fingerprint = "p13-export-prior-loss"
+    prior_fingerprint = "p14-export-prior-loss"
     prior_target = dict(target)
     observations = [
         {
@@ -1901,7 +2027,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm14-")
+    assert body["methodology_fingerprint"].startswith("pm15-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -3714,6 +3840,7 @@ if __name__ == "__main__":
     test_portfolio_cash_flow_valuation_requires_current_baseline()
     test_portfolio_account_observation_recovers_stale_gap_as_new_baseline()
     test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows()
+    test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit()
     test_portfolio_account_observations_export_is_read_only_and_reproducible()
     test_portfolio_store_round_trip_and_review_date()
     test_portfolio_evidence_store_round_trip_clear_and_invalid_file()

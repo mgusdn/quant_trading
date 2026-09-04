@@ -550,6 +550,8 @@ export function PortfolioPage() {
   const [cashFlowValuationAmount, setCashFlowValuationAmount] = useState("")
   const [cashFlowValuationConfirmed, setCashFlowValuationConfirmed] = useState(false)
   const [correctionOpen, setCorrectionOpen] = useState(false)
+  const [correctionTargetRecordedAt, setCorrectionTargetRecordedAt] = useState<string | null>(null)
+  const [correctionTargetLabel, setCorrectionTargetLabel] = useState("관찰")
   const [correctionCashFlows, setCorrectionCashFlows] = useState<Array<{
     occurred_on: string
     amount_krw: string
@@ -731,9 +733,14 @@ export function PortfolioPage() {
     }
   }
 
-  const openLatestObservationCorrection = () => {
-    if (!plan?.account_pilot.latest_recorded_at) return
-    setCorrectionCashFlows(plan.account_pilot.latest_external_cash_flows.map((flow) => ({
+  const openObservationCorrection = (
+    recordedAt: string,
+    externalCashFlows: Array<{ occurred_on: string; amount_krw: number }>,
+    label: string,
+  ) => {
+    setCorrectionTargetRecordedAt(recordedAt)
+    setCorrectionTargetLabel(label)
+    setCorrectionCashFlows(externalCashFlows.map((flow) => ({
       occurred_on: flow.occurred_on,
       amount_krw: String(flow.amount_krw),
     })))
@@ -742,8 +749,26 @@ export function PortfolioPage() {
     setCorrectionOpen(true)
   }
 
-  const correctLatestObservation = async () => {
-    if (!plan?.account_pilot.latest_recorded_at || !correctionConfirmed) {
+  const openLatestObservationCorrection = () => {
+    if (!plan?.account_pilot.latest_recorded_at) return
+    openObservationCorrection(
+      plan.account_pilot.latest_recorded_at,
+      plan.account_pilot.latest_external_cash_flows,
+      "현재 정책의 최근 관찰",
+    )
+  }
+
+  const closeObservationCorrection = () => {
+    setCorrectionOpen(false)
+    setCorrectionTargetRecordedAt(null)
+    setCorrectionTargetLabel("관찰")
+    setCorrectionCashFlows([])
+    setCorrectionReason("")
+    setCorrectionConfirmed(false)
+  }
+
+  const correctObservation = async () => {
+    if (!correctionTargetRecordedAt || !correctionConfirmed) {
       setError("정정할 입·출금과 평가액이 그대로 유지된다는 점을 확인하세요.")
       return
     }
@@ -762,15 +787,12 @@ export function PortfolioPage() {
         throw new Error("정정할 입·출금 날짜와 0이 아닌 금액을 확인하세요.")
       }
       await api.correctPortfolioAccountObservation({
-        recorded_at: plan.account_pilot.latest_recorded_at,
+        recorded_at: correctionTargetRecordedAt,
         cash_flows_confirmed: true,
         external_cash_flows: flows,
         reason: correctionReason.trim(),
       })
-      setCorrectionOpen(false)
-      setCorrectionCashFlows([])
-      setCorrectionReason("")
-      setCorrectionConfirmed(false)
+      closeObservationCorrection()
       await loadPlan(true)
     } catch (e) {
       setError(message(e))
@@ -2162,6 +2184,18 @@ export function PortfolioPage() {
                         {plan.account_pilot.prior_policy_worst_breach_fingerprint
                           ? ` 정책 기록 ${plan.account_pilot.prior_policy_worst_breach_fingerprint.slice(-8)}.`
                           : ""}
+                        {plan.account_pilot.prior_policy_worst_breach_amendment_count > 0
+                          ? ` 입·출금 정정 ${plan.account_pilot.prior_policy_worst_breach_amendment_count}회.`
+                          : ""}
+                        {plan.account_pilot.prior_policy_worst_breach_recorded_at && (
+                          <button type="button" className="btn btn-secondary" disabled={working}
+                            style={{ display: "block", marginTop: 8 }}
+                            onClick={() => openObservationCorrection(
+                              plan.account_pilot.prior_policy_worst_breach_recorded_at as string,
+                              plan.account_pilot.prior_policy_worst_breach_external_cash_flows,
+                              "이전 정책 손실 경고의 종료 관찰",
+                            )}>해당 입·출금 감사정정</button>
+                        )}
                       </span>
                     </div>
                   )}
@@ -2240,17 +2274,17 @@ export function PortfolioPage() {
                         onClick={openLatestObservationCorrection}>최근 입·출금 정정</button>
                     </div>
                   )}
-                  {plan.account_pilot.current_policy_observations > 1 && correctionOpen && (
+                  {correctionOpen && correctionTargetRecordedAt && (
                     <div className="account-pilot-form account-pilot-correction">
                       <div className="account-pilot-form-title">
-                        <strong>최근 관찰의 외부 입·출금 정정</strong>
+                        <strong>{correctionTargetLabel}의 외부 입·출금 정정</strong>
                         <button type="button" className="btn btn-secondary" disabled={working}
                           onClick={() => setCorrectionCashFlows((rows) => [
                             ...rows, { occurred_on: localDateIso(), amount_krw: "" },
                           ])}>입·출금 추가</button>
                       </div>
                       <span className="hint">
-                        {plan.account_pilot.latest_recorded_at?.slice(0, 10)} 계좌 평가액과 자산비중은 바뀌지 않습니다.
+                        {correctionTargetRecordedAt.slice(0, 10)} 계좌 평가액·자산비중·당시 손실기준은 바뀌지 않습니다.
                         정정 전·후 값과 사유는 비공개 감사이력에 남습니다.
                       </span>
                       {correctionCashFlows.length === 0 && (
@@ -2278,13 +2312,13 @@ export function PortfolioPage() {
                       <label className="portfolio-check compact">
                         <input type="checkbox" checked={correctionConfirmed} disabled={working}
                           onChange={(event) => setCorrectionConfirmed(event.target.checked)} />
-                        <span>이전 관찰 후의 모든 외부 입·출금을 다시 확인했고, 계좌 평가액은 수정되지 않음을 이해했어요.</span>
+                        <span>해당 구간의 모든 외부 입·출금을 다시 확인했고, 계좌 평가액·비중·손실기준은 수정되지 않음을 이해했어요.</span>
                       </label>
                       <div className="btn-row">
                         <button className="btn" disabled={working || !correctionConfirmed || !correctionReason.trim()}
-                          onClick={correctLatestObservation}>감사이력과 함께 정정</button>
+                          onClick={correctObservation}>감사이력과 함께 정정</button>
                         <button type="button" className="btn btn-secondary" disabled={working}
-                          onClick={() => setCorrectionOpen(false)}>취소</button>
+                          onClick={closeObservationCorrection}>취소</button>
                       </div>
                     </div>
                   )}

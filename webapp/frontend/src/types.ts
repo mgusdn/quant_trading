@@ -644,6 +644,9 @@ export interface PortfolioAccountPilot {
   prior_policy_worst_breach_period_from: string | null
   prior_policy_worst_breach_period_to: string | null
   prior_policy_worst_breach_fingerprint: string | null
+  prior_policy_worst_breach_recorded_at: string | null
+  prior_policy_worst_breach_external_cash_flows: PortfolioAccountCashFlow[]
+  prior_policy_worst_breach_amendment_count: number
   prior_policy_returns_linked: false
   prior_policy_loss_experience_effect: "warning_only_not_current_policy_performance"
   prior_policy_loss_experience_note: string
