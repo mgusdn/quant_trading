@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 8
+ACCOUNT_PILOT_POLICY_VERSION = 9
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -866,6 +866,9 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "allocation_deviation_erases_loss_breach": False,
         "measurement_breaks_erase_loss_breach": False,
+        "loss_breach_readiness_precedence": (
+            "blocked_regardless_of_operational_status"
+        ),
         "cumulative_return_scope": "current_trailing_qualified_segment",
     }
 
@@ -2937,18 +2940,35 @@ def add_account_checks_to_large_allocation_readiness(
     )
     pilot_required = account_pilot is not None
     pilot_status = str(account_pilot.get("status") or "baseline_needed") if account_pilot else "baseline_needed"
+    pilot_loss_breach = bool(
+        account_pilot and account_pilot.get("current_policy_loss_breach")
+    )
     pilot_ready = bool(
         account_pilot and account_pilot.get("meets_large_allocation_standard")
+        and not pilot_loss_breach
     )
-    pilot_blocked = pilot_status in {
+    pilot_blocked = pilot_loss_breach or pilot_status in {
         "invalid", "allocation_deviation", "large_cash_flow_unvalued",
         "loss_limit_exceeded",
     }
-    pilot_detail = str(
-        account_pilot.get("message")
-        if account_pilot else
-        "실계좌 기준점과 외부 입·출금을 분리한 12개월 관찰이 필요해요."
-    )
+    if pilot_loss_breach and account_pilot is not None:
+        breach_drawdown = account_pilot.get("loss_breach_drawdown_pct")
+        breach_ceiling = account_pilot.get("loss_breach_ceiling_pct")
+        breach_summary = (
+            f"실계좌 손실감시 낙폭 {float(breach_drawdown):.1f}%가 적용 기준 "
+            f"{float(breach_ceiling):.1f}%를 넘었어요. "
+            if breach_drawdown is not None and breach_ceiling is not None else
+            "실계좌 손실감시에서 적용 손실 기준을 이미 넘었어요. "
+        )
+        pilot_detail = breach_summary + str(
+            account_pilot.get("message") or "비중 확대를 멈추고 프로필과 위험등급을 재평가하세요."
+        )
+    else:
+        pilot_detail = str(
+            account_pilot.get("message")
+            if account_pilot else
+            "실계좌 기준점과 외부 입·출금을 분리한 12개월 관찰이 필요해요."
+        )
     account_criteria = [
         {
             "id": "account_scope",

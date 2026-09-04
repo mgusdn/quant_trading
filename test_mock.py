@@ -618,14 +618,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "all_valid_cash_flow_qualified_intervals_regardless_of_allocation_adherence"
     )
     assert methodology["account"]["pilot"]["allocation_deviation_erases_loss_breach"] is False
+    assert (
+        methodology["account"]["pilot"]["loss_breach_readiness_precedence"]
+        == "blocked_regardless_of_operational_status"
+    )
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm8-")
+    assert pilot_methodology_fingerprint.startswith("pm9-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p8-")
+    assert pilot_fingerprint.startswith("p9-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2554,6 +2558,22 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_loss_breach["can_consider_large_allocation"] is False
     assert pilot_loss_breach["criteria"][-1]["status"] == "blocked"
     assert "손실 기준 초과" in pilot_loss_breach["next_action"]
+
+    pilot_gap_with_loss_breach = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "observing",
+            "meets_large_allocation_standard": False,
+            "current_policy_loss_breach": True,
+            "loss_breach_drawdown_pct": 20,
+            "loss_breach_ceiling_pct": 10,
+            "message": "60일 공백을 새 기준점으로 복구 중",
+        },
+    )
+    assert pilot_gap_with_loss_breach["status"] == "blocked"
+    assert pilot_gap_with_loss_breach["can_consider_large_allocation"] is False
+    assert pilot_gap_with_loss_breach["criteria"][-1]["status"] == "blocked"
+    assert "낙폭 20.0%" in pilot_gap_with_loss_breach["next_action"]
+    assert "적용 기준 10.0%" in pilot_gap_with_loss_breach["next_action"]
 
     pilot_allowed = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean, {
