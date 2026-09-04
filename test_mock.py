@@ -717,15 +717,23 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["pilot"]["holdings_reconciliation_tolerance_pct"] == 0.01
     assert methodology["account"]["pilot"]["buying_power_added_after_holdings_reconciliation"] is True
+    assert (
+        methodology["account"]["current_unrealized_loss_guard"]["source"]
+        == "toss_holdings_item_profit_loss_amount_after_cost"
+    )
+    assert (
+        methodology["account"]["current_unrealized_loss_guard"]["budget_basis"]
+        == "negative_of_net_after_cost_profit_loss"
+    )
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m15-")
+    assert methodology_fingerprint.startswith("m16-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c15-")
+    assert core_methodology_fingerprint.startswith("c16-")
     assert pilot_methodology_fingerprint.startswith("pm17-")
-    assert policy_fingerprint.startswith("v15-")
+    assert policy_fingerprint.startswith("v16-")
     assert pilot_fingerprint.startswith("p17-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -2977,6 +2985,72 @@ def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
     assert usd["status"] == "within_limits"
     assert usd["current_unrealized_loss_krw"] == 28_000
 
+    official_after_cost = portfolio.build_current_unrealized_loss_guard(
+        [{
+            "symbol": "VT", "quantity": "2", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "KRW",
+            "profitLoss": {"amount": "-20", "amountAfterCost": "-25"},
+        }],
+        None, 25,
+        reported_profit_loss_values={"krw": "-25"},
+        require_reported_profit_loss=True,
+    )
+    assert official_after_cost["status"] == "within_limits"
+    assert official_after_cost["current_unrealized_loss_krw"] == 25
+    assert official_after_cost["profit_loss_source"] == "toss_profit_loss_amount_after_cost"
+    assert official_after_cost["profit_loss_reconciliation"]["status"] == "matched"
+
+    profit_loss_mismatch = portfolio.build_current_unrealized_loss_guard(
+        [{
+            "symbol": "VT", "quantity": "2", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "KRW",
+            "profitLoss": {"amountAfterCost": "-25"},
+        }],
+        None, 1_000,
+        reported_profit_loss_values={"krw": "-30", "usd": None},
+        require_reported_profit_loss=True,
+    )
+    assert profit_loss_mismatch["status"] == "incomplete"
+    assert profit_loss_mismatch["within_limit"] is False
+    assert profit_loss_mismatch["profit_loss_reconciliation"]["status"] == "mismatch"
+
+    missing_official_profit_loss = portfolio.build_current_unrealized_loss_guard(
+        [{
+            "symbol": "VT", "quantity": "2", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "KRW",
+        }],
+        None, 1_000,
+        reported_profit_loss_values={"krw": "-20"},
+        require_reported_profit_loss=True,
+    )
+    assert missing_official_profit_loss["status"] == "incomplete"
+    assert missing_official_profit_loss["missing_symbols"] == ["VT"]
+
+    invalid_profit_loss_summary = portfolio.build_current_unrealized_loss_guard(
+        [{
+            "symbol": "VT", "quantity": "2", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "KRW",
+            "profitLoss": {"amountAfterCost": "-25"},
+        }],
+        None, 1_000,
+        reported_profit_loss_values={"krw": float("nan")},
+        require_reported_profit_loss=True,
+    )
+    assert invalid_profit_loss_summary["status"] == "incomplete"
+    assert invalid_profit_loss_summary["profit_loss_reconciliation"]["status"] == "invalid"
+
+    missing_profit_loss_summary = portfolio.build_current_unrealized_loss_guard(
+        [{
+            "symbol": "VT", "quantity": "2", "lastPrice": "90",
+            "averagePurchasePrice": "100", "currency": "KRW",
+            "profitLoss": {"amountAfterCost": "-25"},
+        }],
+        None, 1_000,
+        require_reported_profit_loss=True,
+    )
+    assert missing_profit_loss_summary["status"] == "incomplete"
+    assert missing_profit_loss_summary["profit_loss_reconciliation"]["status"] == "missing"
+
     missing_cost = portfolio.build_current_unrealized_loss_guard([
         {"symbol": "AAPL", "quantity": "1", "lastPrice": "100", "currency": "KRW"},
     ], None, 1_000)
@@ -3008,7 +3082,7 @@ def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
         raise AssertionError("0 이하 환율을 거부해야 해요")
     except ValueError as error:
         assert "0보다 큰" in str(error)
-    print("✅ portfolio 현재 미실현 손실 가드: 순손익·정확한 경계·매입단가·환율 누락 차단 OK")
+    print("✅ portfolio 현재 미실현 손실 가드: 공식 비용 후 손익 대조·경계·누락 차단 OK")
 
 
 def test_portfolio_account_scope_guard_requires_same_analysis_principal():

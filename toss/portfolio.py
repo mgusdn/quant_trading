@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 15
+OPERATING_POLICY_VERSION = 16
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1046,6 +1046,15 @@ def operating_policy_methodology() -> dict[str, Any]:
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
+            "current_unrealized_loss_guard": {
+                "source": "toss_holdings_item_profit_loss_amount_after_cost",
+                "summary_reconciliation": "per_currency_before_fx_required",
+                "reconciliation_tolerance_pct": (
+                    ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT
+                ),
+                "budget_basis": "negative_of_net_after_cost_profit_loss",
+                "actual_liquidation_costs_may_differ": True,
+            },
             "reference_loss_recheck": {
                 "principal": "current_connected_account_total",
                 "inputs": [
@@ -6938,11 +6947,14 @@ def build_current_unrealized_loss_guard(
     holdings_items: list[dict[str, Any]],
     exchange_rate: float | None,
     max_loss_budget_krw: float,
+    *,
+    reported_profit_loss_values: dict[str, Any] | None = None,
+    require_reported_profit_loss: bool = False,
 ) -> dict[str, Any]:
-    """매입단가 대비 현재 미실현 손익을 원화로 합쳐 사용자의 손실예산과 비교한다.
+    """토스의 비용 후 미실현 손익을 원화로 합쳐 사용자 손실예산과 비교한다.
 
-    실현손익·입출금·세금·수수료·과거 고점 대비 낙폭은 알 수 없으므로 포함하지 않는다.
-    한 종목이라도 매입단가나 환율이 없으면 부분 합계로 통과시키지 않는다.
+    실현손익·입출금·과거 고점 대비 낙폭은 포함하지 않는다. 한 종목이라도 필수
+    손익 필드나 환율이 없거나 통화별 합계와 맞지 않으면 부분 합계로 통과시키지 않는다.
     """
     budget_value = float(max_loss_budget_krw or 0)
     if not math.isfinite(budget_value) or budget_value < 0:
@@ -6959,6 +6971,8 @@ def build_current_unrealized_loss_guard(
     position_results: list[dict[str, Any]] = []
     total_profit_loss = 0.0
     valued_positions = 0
+    item_profit_loss_totals = {"krw": 0.0, "usd": 0.0}
+    official_positions = 0
     for item in holdings_items:
         symbol = str(item.get("symbol") or "알 수 없음").upper()
         try:
@@ -6989,17 +7003,149 @@ def build_current_unrealized_loss_guard(
             missing_symbols.append(symbol)
             continue
 
-        profit_loss_krw = quantity * (last_price - average_price) * currency_rate
+        profit_loss = item.get("profitLoss")
+        reported_item_profit_loss = (
+            profit_loss.get("amountAfterCost")
+            if isinstance(profit_loss, dict) else None
+        )
+        if reported_item_profit_loss is None:
+            if require_reported_profit_loss:
+                missing_symbols.append(symbol)
+                continue
+            profit_loss_native = quantity * (last_price - average_price)
+            source = "quantity_price_average_fallback"
+        else:
+            try:
+                profit_loss_native = float(reported_item_profit_loss)
+            except (TypeError, ValueError):
+                missing_symbols.append(symbol)
+                continue
+            if not math.isfinite(profit_loss_native):
+                missing_symbols.append(symbol)
+                continue
+            official_positions += 1
+            source = "toss_profit_loss_amount_after_cost"
+
+        item_profit_loss_totals[currency.lower()] += profit_loss_native
+        profit_loss_krw = profit_loss_native * currency_rate
         total_profit_loss += profit_loss_krw
         valued_positions += 1
         position_results.append({
             "symbol": symbol,
+            "profit_loss_native": profit_loss_native,
             "profit_loss_krw": profit_loss_krw,
+            "source": source,
         })
+
+    reconciliation_status = "not_required"
+    reconciliation_reported: dict[str, float] | None = None
+    reconciliation_differences: dict[str, float] | None = None
+    reconciliation_within_tolerance = not require_reported_profit_loss
+    reconciliation_message = (
+        "토스 비용 후 손익 합계 대조를 요청하지 않은 호환 분석이에요."
+    )
+    if reported_profit_loss_values is not None or require_reported_profit_loss:
+        if (
+            not isinstance(reported_profit_loss_values, dict)
+            or "krw" not in reported_profit_loss_values
+        ):
+            reconciliation_status = "missing"
+            reconciliation_within_tolerance = False
+            reconciliation_message = (
+                "토스 비용 후 손익의 필수 KRW 합계가 없어 현재 손실을 확정할 수 없어요."
+            )
+        else:
+            parsed_reported: dict[str, float] = {}
+            invalid_reported = False
+            for currency in ("krw", "usd"):
+                raw_value = reported_profit_loss_values.get(currency)
+                if raw_value is None:
+                    parsed_value = 0.0
+                else:
+                    try:
+                        parsed_value = float(raw_value)
+                    except (TypeError, ValueError):
+                        parsed_value = float("nan")
+                if not math.isfinite(parsed_value):
+                    invalid_reported = True
+                parsed_reported[currency] = parsed_value
+            if invalid_reported:
+                reconciliation_status = "invalid"
+                reconciliation_within_tolerance = False
+                reconciliation_message = (
+                    "토스 비용 후 손익 합계가 유한한 숫자가 아니어서 현재 손실을 확정할 수 없어요."
+                )
+            else:
+                reconciliation_reported = parsed_reported
+                reconciliation_differences = {
+                    currency: item_profit_loss_totals[currency] - parsed_reported[currency]
+                    for currency in ("krw", "usd")
+                }
+                within_by_currency = {
+                    currency: abs(reconciliation_differences[currency]) <= max(
+                        1.0 if currency == "krw" else 0.01,
+                        abs(parsed_reported[currency])
+                        * ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT / 100,
+                    ) + 1e-9
+                    for currency in ("krw", "usd")
+                }
+                reconciliation_within_tolerance = all(within_by_currency.values())
+                if reconciliation_within_tolerance:
+                    reconciliation_status = "matched"
+                    reconciliation_message = (
+                        "토스 종목별 비용 후 손익 합계가 KRW·USD 계좌 합계와 "
+                        "허용 오차 안에서 일치해요."
+                    )
+                else:
+                    reconciliation_status = "mismatch"
+                    mismatch_labels = ", ".join(
+                        f"{currency.upper()} {reconciliation_differences[currency]:+,.2f}"
+                        for currency in ("krw", "usd") if not within_by_currency[currency]
+                    )
+                    reconciliation_message = (
+                        f"토스 종목별 비용 후 손익과 계좌 합계가 일치하지 않아요({mismatch_labels}). "
+                        "새로 조회하기 전에는 신규 투입을 중지해요."
+                    )
+
+    profit_loss_reconciliation = {
+        "status": reconciliation_status,
+        "required": bool(require_reported_profit_loss),
+        "tolerance_pct": ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT,
+        "item_totals": item_profit_loss_totals,
+        "reported_totals": reconciliation_reported,
+        "differences": reconciliation_differences,
+        "within_tolerance": reconciliation_within_tolerance,
+        "message": reconciliation_message,
+    }
 
     budget = int(round(budget_value))
     net_profit_loss = int(round(total_profit_loss))
     current_loss = max(-net_profit_loss, 0)
+    if valued_positions == 0:
+        profit_loss_source = "unavailable"
+        method_boundary = (
+            "평가할 보유분이 없어 현재 미실현 손익을 0으로 표시했어요. "
+            "실현손익·입출금·과거 고점 대비 낙폭은 포함하지 않아요."
+        )
+    elif official_positions == valued_positions:
+        profit_loss_source = "toss_profit_loss_amount_after_cost"
+        method_boundary = (
+            "토스가 계산한 현재 보유분의 세금·수수료 공제 후 미실현 손익을 사용했어요. "
+            "실제 매도 비용은 달라질 수 있고, 실현손익·입출금·과거 고점 대비 낙폭은 포함하지 "
+            "않아 전체 투자손실이나 미래 최대손실을 뜻하지 않아요."
+        )
+    elif official_positions == 0:
+        profit_loss_source = "quantity_price_average_fallback"
+        method_boundary = (
+            "호환 분석으로 현재 보유분의 수량×(현재가-평단가)를 계산했어요. "
+            "세금·수수료·실현손익·입출금·과거 고점 대비 낙폭은 포함하지 않아요."
+        )
+    else:
+        profit_loss_source = "mixed"
+        method_boundary = (
+            "토스 비용 후 손익과 수량×(현재가-평단가) 호환 계산이 섞인 분석이에요. "
+            "실계좌 신규 투입에는 이 혼합 방법을 허용하지 않아요."
+        )
     common = {
         "loss_budget_krw": budget,
         "net_unrealized_profit_loss_krw": net_profit_loss,
@@ -7008,21 +7154,26 @@ def build_current_unrealized_loss_guard(
         "position_results": position_results,
         "missing_symbols": sorted(set(missing_symbols)),
         "excluded_symbols": sorted(set(excluded_symbols)),
-        "coverage_complete": not missing_symbols and not excluded_symbols,
-        "method_boundary": (
-            "현재 보유분의 매입단가 대비 미실현 손익만 계산했어요. 실현손익·입출금·세금·수수료와 "
-            "과거 고점 대비 낙폭은 포함하지 않아 전체 투자손실이나 미래 최대손실을 뜻하지 않아요."
+        "coverage_complete": (
+            not missing_symbols
+            and not excluded_symbols
+            and reconciliation_within_tolerance
         ),
+        "profit_loss_source": profit_loss_source,
+        "profit_loss_reconciliation": profit_loss_reconciliation,
+        "method_boundary": method_boundary,
     }
-    if missing_symbols or excluded_symbols:
+    if missing_symbols or excluded_symbols or not reconciliation_within_tolerance:
         reasons: list[str] = []
         if missing_symbols:
             reasons.append(
-                f"수량·현재가·매입단가·통화 확인 필요: "
+                f"수량·현재가·매입단가·비용 후 손익·통화 확인 필요: "
                 f"{', '.join(sorted(set(missing_symbols)))}"
             )
         if excluded_symbols:
             reasons.append(f"원화 환산 환율 필요: {', '.join(sorted(set(excluded_symbols)))}")
+        if not reconciliation_within_tolerance:
+            reasons.append(reconciliation_message)
         return {
             **common,
             "status": "incomplete",

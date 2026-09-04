@@ -2165,6 +2165,9 @@ export function PortfolioPage() {
                     <span className="surface-note-dot" />
                     <span>
                       <strong>현재 미실현 손실:</strong> {plan.account.current_loss_guard.message}
+                      <small style={{ display: "block", marginTop: 4 }}>
+                        손익 대조: {plan.account.current_loss_guard.profit_loss_reconciliation.message}
+                      </small>
                       <small style={{ display: "block", marginTop: 4 }}>{plan.account.current_loss_guard.method_boundary}</small>
                     </span>
                   </div>

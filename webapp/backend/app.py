@@ -1423,6 +1423,16 @@ def _holdings_reported_market_values(
     return amount if isinstance(amount, dict) else None
 
 
+def _holdings_reported_profit_loss_values(
+    holdings: dict[str, Any],
+) -> dict[str, Any] | None:
+    profit_loss = holdings.get("profitLoss")
+    if not isinstance(profit_loss, dict):
+        return None
+    amount_after_cost = profit_loss.get("amountAfterCost")
+    return amount_after_cost if isinstance(amount_after_cost, dict) else None
+
+
 def _read_complete_portfolio_account(
     saved: dict[str, Any], target_weights: dict[str, float], *, blocked_reason: str,
 ) -> dict[str, Any]:
@@ -2030,6 +2040,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 current_loss_guard = portfolio.build_current_unrealized_loss_guard(
                     holdings_items, exchange_rate,
                     saved.get("max_loss_budget_krw", 0),
+                    reported_profit_loss_values=(
+                        _holdings_reported_profit_loss_values(holdings)
+                    ),
+                    require_reported_profit_loss=True,
                 )
                 security_types = _load_security_types()
                 preliminary_account = portfolio.analyze_account(

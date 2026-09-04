@@ -522,6 +522,17 @@ export interface PortfolioAccountAnalysis {
     missing_symbols: string[]
     excluded_symbols: string[]
     coverage_complete: boolean
+    profit_loss_source: "toss_profit_loss_amount_after_cost" | "quantity_price_average_fallback" | "mixed" | "unavailable"
+    profit_loss_reconciliation: {
+      status: "matched" | "mismatch" | "missing" | "invalid" | "not_required"
+      required: boolean
+      tolerance_pct: number
+      item_totals: { krw: number; usd: number }
+      reported_totals: { krw: number; usd: number } | null
+      differences: { krw: number; usd: number } | null
+      within_tolerance: boolean
+      message: string
+    }
     message: string
     method_boundary: string
   }

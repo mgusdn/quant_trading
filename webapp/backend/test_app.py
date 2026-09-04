@@ -1222,8 +1222,9 @@ def _portfolio_market_signal_source(rows):
 
 
 def _official_holdings(payload):
-    """테스트 보유자산을 토스 공식 시장평가액·통화별 합계 형식으로 보강한다."""
+    """테스트 보유자산을 토스 공식 평가액·손익 합계 형식으로 보강한다."""
     totals = {"krw": 0.0, "usd": 0.0}
+    profit_loss_totals = {"krw": 0.0, "usd": 0.0}
     items = []
     for source in payload.get("items", []):
         item = dict(source)
@@ -1233,9 +1234,18 @@ def _official_holdings(payload):
             amount = float(item["quantity"]) * float(item["lastPrice"])
         market_value["amount"] = str(amount)
         item["marketValue"] = market_value
+        profit_loss = dict(item.get("profitLoss") or {})
+        gross_profit_loss = (
+            float(item["quantity"])
+            * (float(item["lastPrice"]) - float(item["averagePurchasePrice"]))
+        )
+        profit_loss.setdefault("amount", str(gross_profit_loss))
+        profit_loss.setdefault("amountAfterCost", profit_loss["amount"])
+        item["profitLoss"] = profit_loss
         currency = str(item.get("currency") or "").lower()
         if currency in totals:
             totals[currency] += float(amount)
+            profit_loss_totals[currency] += float(profit_loss["amountAfterCost"])
         items.append(item)
     return {
         **payload,
@@ -1245,6 +1255,16 @@ def _official_holdings(payload):
             "amount": {
                 "krw": str(totals["krw"]),
                 "usd": str(totals["usd"]) if totals["usd"] else None,
+            },
+        },
+        "profitLoss": {
+            **dict(payload.get("profitLoss") or {}),
+            "amountAfterCost": {
+                "krw": str(profit_loss_totals["krw"]),
+                "usd": (
+                    str(profit_loss_totals["usd"])
+                    if profit_loss_totals["usd"] else None
+                ),
             },
         },
     }
@@ -2910,7 +2930,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m15-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m16-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3246,6 +3266,7 @@ def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
         {
             "symbol": "VT", "name": "VT", "quantity": "8", "lastPrice": "1000000",
             "averagePurchasePrice": "1600000", "currency": "KRW",
+            "profitLoss": {"amount": "-4800000", "amountAfterCost": "-5000000"},
         },
         {
             "symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "1000000",
@@ -3275,8 +3296,10 @@ def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
     assert body["stress_test"]["capital_guard"]["status"] == "within_limits"
     assert body["account"]["loss_guard"]["status"] == "within_limits"
     assert current_loss["status"] == "over_limits"
-    assert current_loss["current_unrealized_loss_krw"] == 4_800_000
+    assert current_loss["current_unrealized_loss_krw"] == 5_000_000
     assert current_loss["loss_budget_krw"] == 4_000_000
+    assert current_loss["profit_loss_source"] == "toss_profit_loss_amount_after_cost"
+    assert current_loss["profit_loss_reconciliation"]["status"] == "matched"
     assert body["account"]["actionable"] is False
     assert body["account"]["suggestions"] == []
     assert body["contribution_plan"]["status"] == "blocked"
@@ -3285,9 +3308,29 @@ def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
     checks = {row["id"]: row["status"] for row in gate["criteria"]}
     assert gate["status"] == "blocked" and gate["can_consider_large_allocation"] is False
     assert checks["account_current_loss"] == "blocked"
-    assert "4,800,000원" in body["account"]["note"]
+    assert "5,000,000원" in body["account"]["note"]
     create_order.assert_not_called()
-    print("✅ /api/portfolio-plan: 현재 미실현 손실예산 초과 시 신규 금액·큰 비중 검토 차단 OK")
+
+    mismatched_holdings = _official_holdings(holdings)
+    mismatched_holdings["profitLoss"]["amountAfterCost"]["krw"] = "-4900000"
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=mismatched_holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as mismatch_order:
+        mismatch_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert mismatch_response.status_code == 200, mismatch_response.text
+    mismatch_body = mismatch_response.json()
+    mismatch_guard = mismatch_body["account"]["current_loss_guard"]
+    assert mismatch_guard["status"] == "incomplete"
+    assert mismatch_guard["profit_loss_reconciliation"]["status"] == "mismatch"
+    assert mismatch_body["account"]["actionable"] is False
+    assert mismatch_body["account"]["suggestions"] == []
+    mismatch_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 공식 비용 후 손실 초과·합계 불일치 시 신규 금액·주문 차단 OK")
 
 
 def test_portfolio_plan_preparation_blockers_suppress_suggestions():
