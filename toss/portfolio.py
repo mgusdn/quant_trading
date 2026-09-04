@@ -7227,12 +7227,13 @@ def analyze_account(
     reconciliation_differences: dict[str, float] | None = None
     reconciliation_within_tolerance = not require_reported_market_values
     if reported_market_values is not None or require_reported_market_values:
-        if not isinstance(reported_market_values, dict) or any(
-            currency not in reported_market_values for currency in ("krw", "usd")
+        if (
+            not isinstance(reported_market_values, dict)
+            or "krw" not in reported_market_values
         ):
             reconciliation_status = "missing"
             reconciliation_message = (
-                "토스 보유자산의 KRW·USD 통화별 합계가 없어 계좌 평가액을 확정할 수 없어요."
+                "토스 보유자산의 필수 KRW 합계가 없어 계좌 평가액을 확정할 수 없어요."
             )
             reconciliation_within_tolerance = False
         else:

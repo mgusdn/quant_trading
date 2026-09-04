@@ -2700,6 +2700,19 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert official_values["account_complete"] is True
     assert official_values["suggestions"] == []
 
+    krw_only_summary = portfolio.analyze_account(
+        [{
+            "symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "KRW",
+            "marketValue": {"amount": "100"},
+        }],
+        100, 0, None,
+        {"equity": 50.0, "bond": 0.0, "gold": 0.0, "cash": 50.0},
+        reported_market_values={"krw": "100"},
+        require_reported_market_values=True,
+    )
+    assert krw_only_summary["valuation_reconciliation"]["status"] == "matched"
+    assert krw_only_summary["account_complete"] is True
+
     mismatch = portfolio.analyze_account(
         [{
             "symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "KRW",
