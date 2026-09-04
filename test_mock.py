@@ -319,6 +319,7 @@ def _portfolio_profile(**overrides):
         "primary_goal": "장기 자산 형성",
         "horizon_years": 25,
         "near_term_funds_separated": True,
+        "toss_holdings_scope_confirmed": True,
         "emergency_fund_months": 6,
         "income_stability": "stable",
         "debt_status": "none",
@@ -719,9 +720,17 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["pilot"]["exchange_rate_validation"]
         == "official_base_quote_match_positive_finite_rate"
     )
+    assert methodology["account"]["pilot"]["holdings_api_scope_confirmation_required"] is True
     assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["response_pair_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["reference_rate_not_execution_rate"] is True
+    assert methodology["account"]["holdings_api_scope"]["user_confirmation_required"] is True
+    assert (
+        methodology["account"]["holdings_api_scope"][
+            "unconfirmed_blocks_amounts_and_large_allocation"
+        ]
+        is True
+    )
     assert (
         methodology["account"]["current_unrealized_loss_guard"]["source"]
         == "toss_holdings_item_profit_loss_amount_after_cost"
@@ -745,12 +754,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m21-")
+    assert methodology_fingerprint.startswith("m22-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c21-")
-    assert pilot_methodology_fingerprint.startswith("pm20-")
-    assert policy_fingerprint.startswith("v21-")
-    assert pilot_fingerprint.startswith("p20-")
+    assert core_methodology_fingerprint.startswith("c22-")
+    assert pilot_methodology_fingerprint.startswith("pm21-")
+    assert policy_fingerprint.startswith("v22-")
+    assert pilot_fingerprint.startswith("p21-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2909,18 +2918,34 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         ],
         5, 0, None, target,
     )
-    allowed = portfolio.add_account_checks_to_large_allocation_readiness(
+    unconfirmed_scope = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean,
+    )
+    unconfirmed_checks = {row["id"]: row for row in unconfirmed_scope["criteria"]}
+    assert unconfirmed_scope["status"] == "blocked"
+    assert unconfirmed_scope["can_consider_large_allocation"] is False
+    assert unconfirmed_checks["account_product_scope"]["status"] == "blocked"
+    assert "해외 옵션·직접 채권" in unconfirmed_scope["next_action"]
+
+    def add_account_checks(*args, **kwargs):
+        kwargs.setdefault("holdings_api_scope_confirmed", True)
+        return portfolio.add_account_checks_to_large_allocation_readiness(
+            *args, **kwargs,
+        )
+
+    allowed = add_account_checks(
         readiness, scope, loss, current_loss, clean,
     )
     assert allowed["status"] == "evidence_needed"
     assert allowed["can_consider_large_allocation"] is False
-    assert allowed["checks_passed"] == 7
-    assert allowed["checks_total"] == 8
+    assert allowed["checks_passed"] == 8
+    assert allowed["checks_total"] == 9
     allowed_checks = {row["id"]: row for row in allowed["criteria"]}
     assert allowed_checks["account_connection"]["status"] == "passed"
+    assert allowed_checks["account_product_scope"]["status"] == "passed"
     assert allowed_checks["account_pilot"]["status"] == "pending"
 
-    pilot_pending = portfolio.add_account_checks_to_large_allocation_readiness(
+    pilot_pending = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "observing", "meets_large_allocation_standard": False,
             "message": "연속 2/12개월 관찰 중",
@@ -2928,11 +2953,11 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pilot_pending["status"] == "evidence_needed"
     assert pilot_pending["can_consider_large_allocation"] is False
-    assert pilot_pending["checks_total"] == 8
+    assert pilot_pending["checks_total"] == 9
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
-    pilot_deviated = portfolio.add_account_checks_to_large_allocation_readiness(
+    pilot_deviated = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "allocation_deviation", "meets_large_allocation_standard": False,
             "message": "현재 계좌가 목표에서 5.0%p 벗어남",
@@ -2943,7 +2968,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_deviated["criteria"][-1]["status"] == "blocked"
     assert "5.0%p" in pilot_deviated["next_action"]
 
-    pilot_large_flow = portfolio.add_account_checks_to_large_allocation_readiness(
+    pilot_large_flow = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "large_cash_flow_unvalued", "meets_large_allocation_standard": False,
             "message": "큰 외부 현금흐름 시점 재평가 필요",
@@ -2953,7 +2978,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_large_flow["criteria"][-1]["status"] == "blocked"
     assert "재평가" in pilot_large_flow["next_action"]
 
-    pilot_loss_breach = portfolio.add_account_checks_to_large_allocation_readiness(
+    pilot_loss_breach = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "loss_limit_exceeded", "meets_large_allocation_standard": False,
             "message": "같은 정책의 과거 유효 구간에서 손실 기준 초과",
@@ -2964,7 +2989,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_loss_breach["criteria"][-1]["status"] == "blocked"
     assert "손실 기준 초과" in pilot_loss_breach["next_action"]
 
-    pilot_gap_with_loss_breach = portfolio.add_account_checks_to_large_allocation_readiness(
+    pilot_gap_with_loss_breach = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "observing",
             "meets_large_allocation_standard": False,
@@ -2980,14 +3005,14 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert "낙폭 20.0%" in pilot_gap_with_loss_breach["next_action"]
     assert "적용 기준 10.0%" in pilot_gap_with_loss_breach["next_action"]
 
-    pilot_allowed = portfolio.add_account_checks_to_large_allocation_readiness(
+    pilot_allowed = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "sufficient", "meets_large_allocation_standard": True,
             "message": "12개월 관찰 완료",
         },
     )
     assert pilot_allowed["status"] == "eligible_for_review"
-    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 8
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 9
 
     disconnected = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
         readiness, {
@@ -3028,7 +3053,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert disconnected_practice["can_consider_large_allocation"] is False
     assert disconnected_practice["next_action"] == "분기 점검을 이어가세요."
 
-    reference_over = portfolio.add_account_checks_to_large_allocation_readiness(
+    reference_over = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "sufficient", "meets_large_allocation_standard": True,
             "message": "12개월 관찰 완료",
@@ -3043,7 +3068,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert reference_checks["account_reference_loss"]["status"] == "blocked"
     assert "262만원" in reference_over["next_action"]
 
-    reference_pending = portfolio.add_account_checks_to_large_allocation_readiness(
+    reference_pending = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
             "status": "sufficient", "meets_large_allocation_standard": True,
             "message": "12개월 관찰 완료",
@@ -3063,7 +3088,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         ],
         10, 0, None, target, security_types={"AAPL": "STOCK"},
     )
-    blocked = portfolio.add_account_checks_to_large_allocation_readiness(
+    blocked = add_account_checks(
         readiness, scope, loss, current_loss, concentrated,
     )
     statuses = {row["id"]: row["status"] for row in blocked["criteria"]}
@@ -3076,7 +3101,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
         0, 0, None, target, security_types={"MYSTERY": "ETF"},
     )
-    unclassified = portfolio.add_account_checks_to_large_allocation_readiness(
+    unclassified = add_account_checks(
         readiness, scope, loss, current_loss, unknown,
     )
     statuses = {row["id"]: row["status"] for row in unclassified["criteria"]}
@@ -3084,7 +3109,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert statuses["account_classification"] == "blocked"
     assert statuses["account_concentration"] == "blocked"
     assert "MYSTERY" in unclassified["next_action"]
-    print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·집중도·목표비중 준수·실계좌 파일럿 강제 OK")
+    print("✅ portfolio 큰 비중 계좌 게이트: API 미포함 상품·분류·집중도·실계좌 파일럿 강제 OK")
 
 
 def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
@@ -6071,7 +6096,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p20-current-policy"
+    current_policy_id = "p21-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

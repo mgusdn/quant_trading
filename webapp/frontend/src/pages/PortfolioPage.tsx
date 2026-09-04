@@ -110,6 +110,7 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   primary_goal: "장기 자산 형성",
   horizon_years: 20,
   near_term_funds_separated: false,
+  toss_holdings_scope_confirmed: false,
   emergency_fund_months: 0,
   income_stability: "variable",
   debt_status: "none",
@@ -288,7 +289,11 @@ function ProfileForm({
 }) {
   const set = <K extends keyof PortfolioProfile>(key: K, next: PortfolioProfile[K]) => {
     const changed = { ...value, [key]: next }
-    if (key !== "confirmed_risk_level" && key !== "classification_overrides") {
+    if (
+      key !== "confirmed_risk_level"
+      && key !== "classification_overrides"
+      && key !== "toss_holdings_scope_confirmed"
+    ) {
       changed.confirmed_risk_level = null
     }
     onChange(changed)
@@ -524,6 +529,14 @@ function ProfileForm({
         <input type="checkbox" checked={value.near_term_funds_separated}
           onChange={(e) => set("near_term_funds_separated", e.target.checked)} />
         <span>비상금과 3년 안에 사용할 돈을 투자자금에서 분리했습니다.</span>
+      </label>
+      <label className="portfolio-check">
+        <input type="checkbox" checked={value.toss_holdings_scope_confirmed}
+          onChange={(e) => set("toss_holdings_scope_confirmed", e.target.checked)} />
+        <span>
+          토스 연결 계좌에 보유자산 API에서 빠지는 해외 옵션·직접 채권이 없고,
+          다른 계좌와 투자 대기자금도 위의 투자 가능 자산에 반영했습니다.
+        </span>
       </label>
       <div className="btn-row" style={{ marginTop: 18 }}>
         <button className="btn" onClick={onSave} disabled={saving || !value.primary_goal.trim()}>
@@ -2129,6 +2142,20 @@ export function PortfolioPage() {
                     <span><strong>현금 우선 순서:</strong> {plan.account.rebalance_sequence.message}</span>
                   </div>
                 )}
+                {plan.account.holdings_api_scope_note && (
+                  <div className={`surface-note ${plan.account.holdings_api_scope_confirmed ? "" : "warning-note"}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>토스 보유자산 API 범위:</strong> {plan.account.holdings_api_scope_note}
+                      {!plan.account.holdings_api_scope_confirmed && (
+                        <small style={{ display: "block", marginTop: 4 }}>
+                          프로필 다시 평가에서 계좌 상품 범위를 확인하기 전에는 참고금액과 실계좌 관찰을 중지합니다.
+                        </small>
+                      )}
+                    </span>
+                  </div>
+                )}
                 {plan.account.scope_guard && (
                   <div className={`surface-note ${plan.account.scope_guard.can_use_account_amounts ? "" : "warning-note"}`}
                     style={{ marginBottom: 8 }}>
@@ -2322,7 +2349,8 @@ export function PortfolioPage() {
                         <span>평가 직후 오늘 같은 금액을 외부에서 넣거나 뺄 예정이며, 이 버튼이 이체를 실행하지 않음을 이해했어요.</span>
                       </label>
                       <button type="button" className="btn btn-secondary"
-                        disabled={working || !cashFlowValuationConfirmed || !cashFlowValuationAmount}
+                        disabled={working || !cashFlowValuationConfirmed || !cashFlowValuationAmount
+                          || !(plan.account?.holdings_api_scope_confirmed ?? false)}
                         onClick={recordCashFlowValuation}>입·출금 직전 평가액 기록</button>
                       {plan.account_pilot.pending_cash_flow_valuations.length > 0 && (
                         <div className="hint">
@@ -2440,7 +2468,8 @@ export function PortfolioPage() {
                       placeholder="선택 메모 · 이번 달의 특이사항"
                       onChange={(event) => setObservationNote(event.target.value)} />
                     <div className="btn-row">
-                      <button className="btn" disabled={working || !observationFlowsConfirmed}
+                      <button className="btn" disabled={working || !observationFlowsConfirmed
+                        || !(plan.account?.holdings_api_scope_confirmed ?? false)}
                         onClick={() => recordAccountObservation("scheduled")}>
                         {plan.account_pilot.status === "baseline_needed"
                           ? "오늘 계좌 기준점 기록"
@@ -2450,7 +2479,8 @@ export function PortfolioPage() {
                       </button>
                       {plan.account_pilot.current_policy_observations > 0 && (
                         <button type="button" className="btn btn-secondary"
-                          disabled={working || !observationFlowsConfirmed}
+                          disabled={working || !observationFlowsConfirmed
+                            || !(plan.account?.holdings_api_scope_confirmed ?? false)}
                           onClick={() => recordAccountObservation("loss_checkpoint")}>
                           지금 손실 체크포인트 기록
                         </button>
@@ -2525,6 +2555,7 @@ export function PortfolioPage() {
                   </div>
                 )}
                 {plan.account.connected && !plan.account.actionable
+                  && (plan.account.holdings_api_scope_confirmed ?? false)
                   && (plan.account.unclassified?.length ?? 0) === 0
                   && (plan.account.scope_guard?.can_use_account_amounts ?? true)
                   && (!plan.account.loss_guard || plan.account.loss_guard.status === "within_limits")

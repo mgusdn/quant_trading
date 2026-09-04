@@ -709,6 +709,7 @@ class PortfolioProfileRequest(BaseModel):
     primary_goal: str = Field(min_length=1, max_length=80)
     horizon_years: int
     near_term_funds_separated: bool
+    toss_holdings_scope_confirmed: StrictBool = False
     emergency_fund_months: float
     income_stability: Literal["unstable", "variable", "stable"]
     debt_status: Literal["none", "manageable", "high_interest"]
@@ -1440,6 +1441,8 @@ def _read_complete_portfolio_account(
     saved: dict[str, Any], target_weights: dict[str, float], *, blocked_reason: str,
 ) -> dict[str, Any]:
     """주문 없이 토스 보유자산·현금·환율을 같은 시점의 원화 평가액으로 집계한다."""
+    if saved.get("toss_holdings_scope_confirmed") is not True:
+        raise ValueError(portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE)
     client = get_client()
     holdings = account.get_holdings(client)
     buying_krw = order.get_buying_power(client, "KRW")
@@ -2029,6 +2032,9 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         account_analysis: dict[str, Any] | None = None
         account_safety_ready: bool | None = None
         account_safety_reason: str | None = None
+        holdings_api_scope_confirmed = (
+            saved.get("toss_holdings_scope_confirmed") is True
+        )
         if include_account:
             try:
                 client = get_client()
@@ -2079,12 +2085,15 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 )
                 account_safety_ready = bool(
                     capital_ready
+                    and holdings_api_scope_confirmed
                     and scope_guard["can_use_account_amounts"]
                     and account_loss_guard["status"] == "within_limits"
                     and current_loss_guard["status"] == "within_limits"
                     and account_reference_loss_guard["status"] != "over_limits"
                 )
-                if not capital_ready:
+                if not holdings_api_scope_confirmed:
+                    account_safety_reason = portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE
+                elif not capital_ready:
                     account_safety_reason = capital_pause_reason
                 elif not scope_guard["can_use_account_amounts"]:
                     account_safety_reason = scope_guard["message"]
@@ -2116,6 +2125,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 account_analysis = {
                     "connected": True,
                     **final_account,
+                    "holdings_api_scope_confirmed": holdings_api_scope_confirmed,
+                    "holdings_api_scope_note": portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE,
                     "scope_guard": scope_guard,
                     "loss_guard": account_loss_guard,
                     "reference_loss_guard": account_reference_loss_guard,
@@ -2138,6 +2149,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_analysis,
                     account_pilot,
                     account_reference_loss_guard=account_analysis["reference_loss_guard"],
+                    holdings_api_scope_confirmed=holdings_api_scope_confirmed,
                 )
             )
         else:

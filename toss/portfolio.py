@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 21
+OPERATING_POLICY_VERSION = 22
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,12 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 20
+ACCOUNT_PILOT_POLICY_VERSION = 21
+TOSS_HOLDINGS_API_SCOPE_NOTE = (
+    "토스 보유자산 API는 국내·미국 주식을 반환하고 해외 옵션·직접 채권은 "
+    "제외해요. 큰 비중 투자 검토와 실계좌 관찰 전에 연결 계좌에 이런 미포함 "
+    "상품이 없는지 직접 확인해야 해요."
+)
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -926,6 +931,8 @@ def account_pilot_methodology() -> dict[str, Any]:
         "exchange_rate_validation": (
             "official_base_quote_match_positive_finite_rate"
         ),
+        "holdings_api_scope": "kr_us_stocks_excludes_overseas_options_and_bonds",
+        "holdings_api_scope_confirmation_required": True,
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
         "known_stock_classification": "equity_even_when_override_conflicts",
@@ -1068,6 +1075,12 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "source": "rate",
                 "positive_finite_required": True,
                 "reference_rate_not_execution_rate": True,
+            },
+            "holdings_api_scope": {
+                "included": "kr_and_us_stocks",
+                "excluded": ["overseas_options", "direct_bonds"],
+                "user_confirmation_required": True,
+                "unconfirmed_blocks_amounts_and_large_allocation": True,
             },
             "classification": {
                 "registered_instrument_precedence": True,
@@ -3423,6 +3436,7 @@ def add_account_checks_to_large_allocation_readiness(
     account_pilot: dict[str, Any] | None = None,
     *,
     account_reference_loss_guard: dict[str, Any] | None = None,
+    holdings_api_scope_confirmed: bool = False,
 ) -> dict[str, Any]:
     """계좌를 조회한 경우 큰 비중 게이트에 실제 보유구조 검사를 붙인다."""
     scope_ready = bool(scope_guard.get("can_use_account_amounts"))
@@ -3476,12 +3490,24 @@ def add_account_checks_to_large_allocation_readiness(
         or "개별 종목이 전체 투자 가능 자산의 10%를 넘는지 확인해야 해요."
     )
     pilot_ready, pilot_blocked, pilot_detail = _account_pilot_gate_state(account_pilot)
+    holdings_scope_ready = holdings_api_scope_confirmed is True
+    holdings_scope_detail = (
+        "토스 API에서 제외되는 해외 옵션·직접 채권이 연결 계좌에 없음을 "
+        "최근 프로필에서 확인했어요."
+        if holdings_scope_ready else TOSS_HOLDINGS_API_SCOPE_NOTE
+    )
     account_criteria = [
         {
             "id": "account_connection",
             "label": "현재 토스 계좌 검증",
             "status": "passed",
             "detail": "이 응답에서 토스 계좌를 새로 조회했어요.",
+        },
+        {
+            "id": "account_product_scope",
+            "label": "API 미포함 상품 확인",
+            "status": "passed" if holdings_scope_ready else "blocked",
+            "detail": holdings_scope_detail,
         },
         {
             "id": "account_scope",
@@ -3543,7 +3569,7 @@ def add_account_checks_to_large_allocation_readiness(
         "checks_total": len(criteria),
     }
     if (
-        not scope_ready or not loss_ready or not current_loss_ready
+        not holdings_scope_ready or not scope_ready or not loss_ready or not current_loss_ready
         or reference_loss_blocked or not classification_ready or not concentration_ready
     ):
         result.update({

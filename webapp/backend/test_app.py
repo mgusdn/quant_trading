@@ -1095,6 +1095,7 @@ def _portfolio_profile(**overrides):
         "primary_goal": "장기 자산 형성",
         "horizon_years": 25,
         "near_term_funds_separated": True,
+        "toss_holdings_scope_confirmed": True,
         "emergency_fund_months": 6,
         "income_stability": "stable",
         "debt_status": "none",
@@ -1368,6 +1369,30 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert "0이 아닌" in zero_flow.json()["detail"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-account-observation: 서버 계좌값 기준점 + 주문 미호출 OK")
+
+
+def test_portfolio_account_observation_requires_holdings_api_scope_confirmation():
+    profile = _portfolio_profile(
+        experience_level="over_3y", toss_holdings_scope_confirmed=False,
+    )
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", return_value=[]), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "get_client") as get_client, \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={"cash_flows_confirmed": True, "external_cash_flows": []},
+        )
+    assert response.status_code == 400
+    assert "해외 옵션·직접 채권" in response.json()["detail"]
+    get_client.assert_not_called()
+    create_order.assert_not_called()
+    print("✅ 실계좌 관찰: 보유자산 API 미포함 상품 미확인 시 기준점 차단 OK")
 
 
 def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders():
@@ -2091,7 +2116,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm20-")
+    assert body["methodology_fingerprint"].startswith("pm21-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2779,6 +2804,13 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_contribution)
     assert rejected.status_code == 422
 
+    invalid_scope_confirmation = _portfolio_profile(toss_holdings_scope_confirmed="yes")
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put(
+            "/api/portfolio-profile", json=invalid_scope_confirmation,
+        )
+    assert rejected.status_code == 422
+
     invalid_assets = _portfolio_profile(investable_assets_krw=-1)
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_assets)
@@ -2954,7 +2986,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m21-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m22-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3105,7 +3137,8 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
         if row["id"].startswith("account_")
     }
     assert set(account_checks) == {
-        "account_connection", "account_scope", "account_loss", "account_reference_loss",
+        "account_connection", "account_product_scope", "account_scope", "account_loss",
+        "account_reference_loss",
         "account_current_loss", "account_classification", "account_concentration",
         "account_pilot",
     }
@@ -3126,6 +3159,32 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert account_body["rebalance_sequence"]["status"] == "review"
     assert account_body["rebalance_sequence"]["full_target_rebalance_after_trigger"] is True
     create_order.assert_not_called()
+
+    unconfirmed_profile = {**profile, "toss_holdings_scope_confirmed": False}
+    with mock.patch.object(portfolio_store, "load", return_value=unconfirmed_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as unconfirmed_order:
+        unconfirmed_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert unconfirmed_response.status_code == 200, unconfirmed_response.text
+    unconfirmed_body = unconfirmed_response.json()
+    unconfirmed_checks = {
+        row["id"]: row for row in unconfirmed_body["large_allocation_readiness"]["criteria"]
+    }
+    assert unconfirmed_body["account"]["connected"] is True
+    assert unconfirmed_body["account"]["holdings_api_scope_confirmed"] is False
+    assert unconfirmed_body["account"]["actionable"] is False
+    assert unconfirmed_body["account"]["suggestions"] == []
+    assert unconfirmed_checks["account_product_scope"]["status"] == "blocked"
+    assert unconfirmed_body["large_allocation_readiness"]["status"] == "blocked"
+    assert unconfirmed_body["entry_plan_comparison"]["status"] == "locked"
+    assert "해외 옵션·직접 채권" in unconfirmed_body["account"]["holdings_api_scope_note"]
+    unconfirmed_order.assert_not_called()
 
     stale_profile = {**profile, "updated_at": "2025-01-01T09:00:00+09:00"}
     with mock.patch.object(portfolio_store, "load", return_value=stale_profile), \
@@ -3666,7 +3725,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 21
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 22
     assert any(
         row["id"] == "account_pilot" and row["status"] == "passed"
         for row in cash_limited_body["large_allocation_readiness"]["criteria"]
@@ -3882,8 +3941,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 19
-    assert concentrated_gate["checks_total"] == 21
+    assert concentrated_gate["checks_passed"] == 20
+    assert concentrated_gate["checks_total"] == 22
     assert concentrated_checks["account_connection"] == "passed"
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
@@ -4287,6 +4346,7 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_collects_missing_symbols()
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
+    test_portfolio_account_observation_requires_holdings_api_scope_confirmation()
     test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders()
     test_portfolio_cash_flow_valuation_links_large_flow_without_orders()
     test_portfolio_cash_flow_valuation_requires_current_baseline()

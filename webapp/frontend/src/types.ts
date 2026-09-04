@@ -291,6 +291,7 @@ export interface PortfolioProfile {
   primary_goal: string
   horizon_years: number
   near_term_funds_separated: boolean
+  toss_holdings_scope_confirmed: boolean
   emergency_fund_months: number
   income_stability: "unstable" | "variable" | "stable"
   debt_status: "none" | "manageable" | "high_interest"
@@ -469,6 +470,8 @@ export interface PortfolioAccountAnalysis {
   connected: boolean
   error?: string
   actionable: boolean
+  holdings_api_scope_confirmed?: boolean
+  holdings_api_scope_note?: string
   account_complete?: boolean
   total_value_krw?: number
   buying_power_cash_krw?: number
