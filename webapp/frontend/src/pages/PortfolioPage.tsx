@@ -449,6 +449,7 @@ export function PortfolioPage() {
   const [loading, setLoading] = useState(true)
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [policyNotice, setPolicyNotice] = useState<string | null>(null)
   const [reviewChecks, setReviewChecks] = useState<PortfolioReviewChecks>({
     no_impulse_trades: false,
     protected_funds_untouched: false,
@@ -529,6 +530,7 @@ export function PortfolioPage() {
   const saveProfile = async () => {
     setWorking(true)
     setError(null)
+    setPolicyNotice(null)
     try {
       const saved = await api.savePortfolioProfile(profile)
       if (saved.profile) setProfile(saved.profile)
@@ -607,6 +609,7 @@ export function PortfolioPage() {
     }
     setWorking(true)
     setError(null)
+    setPolicyNotice(null)
     try {
       const rows = parseTotalReturnCsv(await evidenceFile.text())
       const assetSources: Partial<Record<AssetClass, {
@@ -633,7 +636,7 @@ export function PortfolioPage() {
             rows: parseMarketSignalCsv(await evidenceMarketSignalFile.text()),
           }
         : null
-      await api.savePortfolioEvidence({
+      const savedEvidence = await api.savePortfolioEvidence({
         source_name: evidenceSource.trim(),
         source_url: evidenceSourceUrl.trim(),
         evidence_kind: evidenceKind,
@@ -643,6 +646,14 @@ export function PortfolioPage() {
         includes_distributions: true,
         rows,
       })
+      const update = savedEvidence.evidence.evidence_update
+      if (update) {
+        setPolicyNotice(
+          update.requires_policy_reset
+            ? `${update.reason} 이전 기준점과 분기 기록은 보존되지만 현재 큰 비중 판단에는 포함되지 않습니다. 새 시작 기준점을 기록하세요.`
+            : update.reason,
+        )
+      }
       setEvidenceFile(null)
       setEvidenceAssetFiles({})
       setEvidenceMarketSignalFile(null)
@@ -661,8 +672,14 @@ export function PortfolioPage() {
     if (!window.confirm("저장된 총수익 검증 데이터를 지울까요?")) return
     setWorking(true)
     setError(null)
+    setPolicyNotice(null)
     try {
-      await api.clearPortfolioEvidence()
+      const cleared = await api.clearPortfolioEvidence()
+      setPolicyNotice(
+        cleared.policy_reset
+          ? "검증 자료를 삭제해 현재 정책의 기준점과 분기 기록을 새 판단에 포함하지 않습니다. 새 자료를 저장한 뒤 시작 기준점을 다시 기록하세요."
+          : "저장된 검증 자료를 삭제했습니다.",
+      )
       setEvidenceFile(null)
       setEvidenceAssetFiles({})
       setEvidenceMarketSignalFile(null)
@@ -736,6 +753,11 @@ export function PortfolioPage() {
       </div>
 
       {error && <div className="error-box" style={{ marginBottom: 16 }}>{error}</div>}
+      {policyNotice && (
+        <div className="surface-note warning-note" style={{ marginBottom: 16 }}>
+          <span className="surface-note-dot" /><span>{policyNotice}</span>
+        </div>
+      )}
 
       {editing && (
         <ProfileForm value={profile} assessment={assessment} saving={working}

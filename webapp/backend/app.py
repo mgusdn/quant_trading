@@ -911,6 +911,7 @@ def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
         payload["confirmed_risk_level"] = assessment["confirmed_risk_level"]
         previous = portfolio_store.load()
         if previous:
+            payload["evidence_revision"] = previous.get("evidence_revision", 0)
             if previous.get("last_reviewed_at"):
                 payload["last_reviewed_at"] = previous["last_reviewed_at"]
             if previous.get("review_history"):
@@ -962,10 +963,36 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         adherence = portfolio.summarize_adherence(
             saved.get("review_history"), policy_fingerprint,
         )
+        payload = _model_dict(req)
+        evidence_update = {
+            "mode": "pre_baseline",
+            "requires_policy_reset": False,
+            "reason": "현재 정책의 시작 기준점 전이라 검증 자료를 자유롭게 확인할 수 있어요.",
+        }
+        profile_to_save: dict[str, Any] | None = None
+        if adherence["policy_records"] > 0:
+            try:
+                previous_evidence = portfolio_evidence_store.load()
+            except (ValueError, TypeError, OSError):
+                previous_evidence = {}
+            evidence_update = portfolio.assess_total_return_evidence_update(
+                previous_evidence, payload,
+            )
+            if evidence_update["requires_policy_reset"]:
+                profile_to_save = {
+                    **saved,
+                    "evidence_revision": int(saved.get("evidence_revision", 0)) + 1,
+                }
+                saved = profile_to_save
+                policy_fingerprint = portfolio.operating_policy_fingerprint(
+                    saved, assessment["confirmed_risk_level"],
+                )
+                adherence = portfolio.summarize_adherence(
+                    saved.get("review_history"), policy_fingerprint,
+                )
         weights = portfolio.target_allocation(
             assessment["confirmed_risk_level"], _load_market_regime()["regime"],
         )["final"]
-        payload = _model_dict(req)
         goal_target = portfolio.resolve_goal_target(saved)
         analysis = portfolio.analyze_total_return_history(
             payload["rows"], weights,
@@ -1044,7 +1071,13 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             declared_loss_tolerance=saved.get("max_loss_tolerance"),
         )
         analysis["comparison_note"] = portfolio.ALLOCATION_COMPARISON_NOTE
+        analysis["evidence_update"] = {
+            **evidence_update,
+            "evidence_revision": int(saved.get("evidence_revision", 0)),
+        }
         payload["saved_at"] = datetime.now(timezone.utc).astimezone().isoformat()
+        if profile_to_save is not None:
+            portfolio_store.save(profile_to_save)
         portfolio_evidence_store.save(payload)
         analysis["saved_at"] = payload["saved_at"]
         return {"evidence": analysis}
@@ -1077,8 +1110,31 @@ def api_portfolio_evidence_export() -> Response:
 @app.delete("/api/portfolio-evidence")
 def api_portfolio_evidence_clear() -> dict[str, Any]:
     try:
-        portfolio_evidence_store.clear()
-        return {"evidence": portfolio.missing_total_return_evidence()}
+        saved = portfolio_store.load()
+        reset_policy = False
+        if saved is not None:
+            assessment = portfolio.assess_profile(saved)
+            policy_fingerprint = portfolio.operating_policy_fingerprint(
+                saved, assessment["confirmed_risk_level"],
+            )
+            adherence = portfolio.summarize_adherence(
+                saved.get("review_history"), policy_fingerprint,
+            )
+            reset_policy = adherence["policy_records"] > 0
+        removed = portfolio_evidence_store.clear()
+        if removed and reset_policy and saved is not None:
+            saved = {
+                **saved,
+                "evidence_revision": int(saved.get("evidence_revision", 0)) + 1,
+            }
+            portfolio_store.save(saved)
+        return {
+            "evidence": portfolio.missing_total_return_evidence(),
+            "policy_reset": bool(removed and reset_policy),
+            "evidence_revision": (
+                int(saved.get("evidence_revision", 0)) if saved is not None else None
+            ),
+        }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 

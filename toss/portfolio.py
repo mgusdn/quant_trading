@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 5
+OPERATING_POLICY_VERSION = 6
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -46,6 +46,7 @@ PATH_DOMINANCE_BLOCK_PCT = 50.0
 MIN_FORWARD_OBSERVATION_MONTHS = 12
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
+EVIDENCE_REVISION_SCHEMA_VERSION = 1
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -701,6 +702,9 @@ def operating_policy_methodology() -> dict[str, Any]:
             "requires_negative_bond_12m": True,
             "requires_joint_equity_bond_down_month": True,
             "provenance_schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+            "revision_schema_version": EVIDENCE_REVISION_SCHEMA_VERSION,
+            "append_only_updates_keep_policy": True,
+            "replacement_resets_policy_records": True,
         },
         "path_resampling": {
             "count": PATH_RESAMPLE_COUNT,
@@ -758,6 +762,9 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
     overrides = profile.get("classification_overrides") or {}
     if not isinstance(overrides, dict):
         raise ValueError("자산군 분류 수정값이 올바르지 않아요.")
+    evidence_revision = profile.get("evidence_revision", 0)
+    if type(evidence_revision) is not int or evidence_revision < 0:
+        raise ValueError("총수익 증거 개정 번호가 올바르지 않아요.")
     canonical = {
         "version": OPERATING_POLICY_VERSION,
         "risk_level": risk_level,
@@ -801,6 +808,7 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
                 float(profile.get("max_loss_budget_krw") or 0),
             )),
             "cost_assumptions": resolve_cost_assumptions(profile),
+            "evidence_revision": evidence_revision,
             "classification_overrides": {
                 str(symbol).upper(): str(asset)
                 for symbol, asset in sorted(overrides.items(), key=lambda row: str(row[0]).upper())
@@ -2651,6 +2659,163 @@ def build_total_return_provenance_manifest(evidence: dict[str, Any]) -> dict[str
         asset_sources=evidence.get("asset_sources"),
         market_signal_source=evidence.get("market_signal_source"),
     )
+
+
+def _normalized_evidence_revision_payload(evidence: dict[str, Any]) -> dict[str, Any]:
+    """증거 교체와 월별 단순 추가를 구분할 비교용 정규형을 만든다."""
+    if not isinstance(evidence, dict):
+        raise ValueError("총수익 증거 형식이 올바르지 않아요.")
+    manifest = build_total_return_provenance_manifest(evidence)
+
+    rows: list[tuple[str, tuple[float, ...]]] = []
+    raw_rows = evidence.get("rows")
+    if not isinstance(raw_rows, list):
+        raise ValueError("총수익 증거 rows가 필요해요.")
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            raise ValueError("총수익 증거의 월별 행 형식이 올바르지 않아요.")
+        month_key = _parse_month(row.get("month"))
+        values = tuple(float(row[asset]) for asset in ASSET_CLASSES)
+        if any(not math.isfinite(value) or value <= -100.0 for value in values):
+            raise ValueError("총수익 증거에 올바르지 않은 월수익률이 있어요.")
+        rows.append((f"{month_key[0]:04d}-{month_key[1]:02d}", values))
+    rows.sort(key=lambda row: row[0])
+
+    raw_sources = evidence.get("asset_sources")
+    sources = raw_sources if isinstance(raw_sources, dict) else {}
+    asset_identity: dict[str, dict[str, str]] = {}
+    asset_rows: dict[str, list[tuple[str, float]]] = {}
+    for asset in ASSET_CLASSES:
+        raw_source = sources.get(asset)
+        source = raw_source if isinstance(raw_source, dict) else {}
+        asset_identity[asset] = {
+            "series_name": str(source.get("series_name") or "").strip(),
+            "source_url": str(source.get("source_url") or "").strip(),
+        }
+        normalized_rows: list[tuple[str, float]] = []
+        source_rows = source.get("rows")
+        if isinstance(source_rows, list):
+            for row in source_rows:
+                if not isinstance(row, dict):
+                    raise ValueError("자산군 원본 스냅샷 행 형식이 올바르지 않아요.")
+                month_key = _parse_month(row.get("month"))
+                value = float(row["total_return"])
+                if not math.isfinite(value) or value <= -100.0:
+                    raise ValueError("자산군 원본 스냅샷 수익률이 올바르지 않아요.")
+                normalized_rows.append((f"{month_key[0]:04d}-{month_key[1]:02d}", value))
+        normalized_rows.sort(key=lambda row: row[0])
+        asset_rows[asset] = normalized_rows
+
+    raw_signal = evidence.get("market_signal_source")
+    signal = raw_signal if isinstance(raw_signal, dict) else {}
+    signal_rows: list[tuple[str, float]] = []
+    raw_signal_rows = signal.get("rows")
+    if isinstance(raw_signal_rows, list):
+        for row in raw_signal_rows:
+            if not isinstance(row, dict):
+                raise ValueError("VT 월말 가격 신호 행 형식이 올바르지 않아요.")
+            month_key = _parse_month(row.get("month"))
+            value = float(row["close"])
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("VT 월말 가격 신호는 0보다 큰 유한한 값이어야 해요.")
+            signal_rows.append((f"{month_key[0]:04d}-{month_key[1]:02d}", value))
+    signal_rows.sort(key=lambda row: row[0])
+
+    return {
+        "source_identity": {
+            "source_name": str(evidence.get("source_name") or "").strip(),
+            "source_url": str(evidence.get("source_url") or "").strip(),
+            "evidence_kind": str(evidence.get("evidence_kind") or "unverified").strip().lower(),
+            "return_currency": str(evidence.get("return_currency") or "").strip().upper(),
+            "includes_distributions": evidence.get("includes_distributions") is True,
+            "asset_sources": asset_identity,
+            "market_signal_source": {
+                "symbol": str(signal.get("symbol") or "").strip().upper(),
+                "series_name": str(signal.get("series_name") or "").strip(),
+                "source_url": str(signal.get("source_url") or "").strip(),
+            },
+        },
+        "rows": rows,
+        "asset_rows": asset_rows,
+        "signal_rows": signal_rows,
+        "manifest": manifest,
+    }
+
+
+def assess_total_return_evidence_update(
+    previous: dict[str, Any] | None,
+    candidate: dict[str, Any],
+) -> dict[str, Any]:
+    """저장 증거가 그대로인지, 월말 행만 추가됐는지, 교체됐는지 판정한다.
+
+    시작 기준점 이후에도 같은 원자료를 관찰했다는 의미를 지키기 위해 기존 행과 출처가
+    보존된 단순 후행 월 추가만 같은 정책으로 인정한다. 교체는 허용하되 정책 기록을 새로
+    시작해야 한다고 표시한다.
+    """
+    current = _normalized_evidence_revision_payload(candidate)
+    if previous is None:
+        return {
+            "mode": "initial",
+            "requires_policy_reset": True,
+            "reason": "처음 총수익 증거를 연결해 현재 정책의 검증 자료가 바뀌었어요.",
+        }
+    try:
+        prior = _normalized_evidence_revision_payload(previous)
+    except (KeyError, TypeError, ValueError):
+        return {
+            "mode": "replacement",
+            "requires_policy_reset": True,
+            "reason": "이전 저장 증거를 재현할 수 없어 새 검증 자료로 취급해요.",
+        }
+
+    stored_dataset = str(previous.get("dataset_sha256") or "").strip().lower()
+    stored_manifest = previous.get("provenance_manifest")
+    previous_was_sealed = (
+        stored_dataset == prior["manifest"]["dataset_sha256"]
+        and isinstance(stored_manifest, dict)
+        and stored_manifest == prior["manifest"]
+    )
+    if not previous_was_sealed:
+        return {
+            "mode": "replacement",
+            "requires_policy_reset": True,
+            "reason": "이전 저장 증거의 데이터·출처 지문을 확인할 수 없어 새 자료로 취급해요.",
+        }
+    if prior["source_identity"] != current["source_identity"]:
+        return {
+            "mode": "replacement",
+            "requires_policy_reset": True,
+            "reason": "총수익 자료의 출처·통화·시계열 정의가 바뀌어 새 검증 자료로 취급해요.",
+        }
+
+    def is_prefix(old: list[Any], new: list[Any]) -> bool:
+        return len(new) >= len(old) and new[:len(old)] == old
+
+    preserves_history = (
+        is_prefix(prior["rows"], current["rows"])
+        and all(
+            is_prefix(prior["asset_rows"][asset], current["asset_rows"][asset])
+            for asset in ASSET_CLASSES
+        )
+        and is_prefix(prior["signal_rows"], current["signal_rows"])
+    )
+    if not preserves_history:
+        return {
+            "mode": "replacement",
+            "requires_policy_reset": True,
+            "reason": "기존 월별 수익률·원본 스냅샷·VT 신호가 수정되거나 삭제돼 새 자료로 취급해요.",
+        }
+    if len(current["rows"]) == len(prior["rows"]):
+        return {
+            "mode": "unchanged",
+            "requires_policy_reset": False,
+            "reason": "기존 총수익 증거와 같은 자료예요.",
+        }
+    return {
+        "mode": "append_only",
+        "requires_policy_reset": False,
+        "reason": "기존 행과 출처를 유지한 채 뒤의 완료 월만 추가했어요.",
+    }
 
 
 def _assess_evidence_integrity(

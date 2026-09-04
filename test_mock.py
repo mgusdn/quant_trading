@@ -517,9 +517,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
-    assert methodology_fingerprint.startswith("m5-")
+    assert methodology_fingerprint.startswith("m6-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert policy_fingerprint.startswith("v5-")
+    assert policy_fingerprint.startswith("v6-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -552,6 +552,17 @@ def test_portfolio_contribution_policy_and_adherence_history():
         {**profile, "rebalance_cost_bps": 30}, "moderate",
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "evidence_revision": 1}, "moderate",
+    ) != policy_fingerprint
+    for invalid_revision in (-1, True, "1"):
+        try:
+            portfolio.operating_policy_fingerprint(
+                {**profile, "evidence_revision": invalid_revision}, "moderate",
+            )
+            raise AssertionError("잘못된 증거 개정 번호는 거부해야 해요")
+        except ValueError as error:
+            assert "증거 개정 번호" in str(error)
     with mock.patch.object(
         portfolio, "PATH_RESAMPLE_COUNT", portfolio.PATH_RESAMPLE_COUNT + 1,
     ):
@@ -1530,6 +1541,54 @@ def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     )
     assert changed["dataset_sha256"] != observed["dataset_sha256"]
     print("✅ portfolio evidence integrity: 자산군별 공개 출처·자료 형태·데이터 지문 검증 OK")
+
+
+def test_portfolio_evidence_revision_allows_only_append_only_continuation():
+    def payload(rows):
+        value = {
+            "source_name": "전진 관찰 월별 총수익률",
+            "source_url": "https://www.portfoliovisualizer.com/",
+            "evidence_kind": "observed",
+            "return_currency": "KRW",
+            "includes_distributions": True,
+            "asset_sources": _portfolio_asset_sources(rows),
+            "market_signal_source": _portfolio_market_signal_source(rows),
+            "rows": rows,
+        }
+        return value
+
+    prior = payload(_portfolio_observed_like_rows(119, start_year=2016, start_month=9))
+    prior["dataset_sha256"] = portfolio.total_return_dataset_sha256(prior["rows"])
+    prior["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(prior)
+    same = json.loads(json.dumps(prior))
+    appended = payload(_portfolio_observed_like_rows(120, start_year=2016, start_month=9))
+
+    assert portfolio.assess_total_return_evidence_update(None, appended)["mode"] == "initial"
+    unchanged = portfolio.assess_total_return_evidence_update(prior, same)
+    assert unchanged["mode"] == "unchanged" and unchanged["requires_policy_reset"] is False
+    continuation = portfolio.assess_total_return_evidence_update(prior, appended)
+    assert continuation["mode"] == "append_only"
+    assert continuation["requires_policy_reset"] is False
+
+    corrected = payload(json.loads(json.dumps(appended["rows"])))
+    corrected["rows"][0]["equity"] += 0.01
+    corrected["asset_sources"] = _portfolio_asset_sources(corrected["rows"])
+    corrected["market_signal_source"] = _portfolio_market_signal_source(corrected["rows"])
+    replacement = portfolio.assess_total_return_evidence_update(prior, corrected)
+    assert replacement["mode"] == "replacement"
+    assert replacement["requires_policy_reset"] is True
+
+    renamed = json.loads(json.dumps(appended))
+    renamed["asset_sources"]["equity"]["series_name"] += " 수정"
+    assert portfolio.assess_total_return_evidence_update(
+        prior, renamed,
+    )["requires_policy_reset"] is True
+    unsealed = json.loads(json.dumps(prior))
+    unsealed.pop("provenance_manifest")
+    assert portfolio.assess_total_return_evidence_update(
+        unsealed, appended,
+    )["requires_policy_reset"] is True
+    print("✅ portfolio evidence revision: 기존 행·출처 보존 후 완료 월 추가만 같은 정책으로 인정 OK")
 
 
 def test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts():
@@ -4423,6 +4482,7 @@ if __name__ == "__main__":
     test_portfolio_forward_observation_uses_only_post_baseline_completed_months()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
     test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
+    test_portfolio_evidence_revision_allows_only_append_only_continuation()
     test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts()
     test_portfolio_base_allocation_comparison_is_fixed_and_does_not_rank_results()
     test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior()

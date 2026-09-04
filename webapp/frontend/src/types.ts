@@ -309,6 +309,7 @@ export interface PortfolioProfile {
   rebalance_cost_bps: number
   confirmed_risk_level: RiskLevel | null
   classification_overrides: Record<string, AssetClass>
+  evidence_revision?: number
   last_reviewed_at?: string
   review_history?: PortfolioReviewRecord[]
   updated_at?: string
@@ -1001,6 +1002,12 @@ export interface PortfolioHistoricalEvidence {
   }>
   comparison_note: string
   methodology_note: string
+  evidence_update?: {
+    mode: "pre_baseline" | "initial" | "unchanged" | "append_only" | "replacement"
+    requires_policy_reset: boolean
+    reason: string
+    evidence_revision: number
+  }
 }
 
 export interface PortfolioPlanResponse {

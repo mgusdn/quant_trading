@@ -1387,12 +1387,97 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 200
     assert response.json()["evidence"]["status"] == "invalid"
 
-    with mock.patch.object(portfolio_evidence_store, "clear", return_value=True) as clear:
+    with mock.patch.object(portfolio_store, "load", return_value=None), \
+         mock.patch.object(portfolio_evidence_store, "clear", return_value=True) as clear:
         response = TestClient(appmod.app).delete("/api/portfolio-evidence")
     assert response.status_code == 200
     assert response.json()["evidence"]["status"] == "missing"
     clear.assert_called_once()
     print("✅ /api/portfolio-evidence: 총수익 확인·120개월·최신성·오프라인 저장 API OK")
+
+
+def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
+    candidate_rows = _portfolio_observed_like_evidence_rows(120)
+
+    def evidence(rows):
+        value = {
+            "source_name": "전진 관찰 증거",
+            "source_url": "https://www.portfoliovisualizer.com/",
+            "evidence_kind": "observed",
+            "asset_sources": _portfolio_asset_sources(rows),
+            "market_signal_source": _portfolio_market_signal_source(rows),
+            "return_currency": "KRW",
+            "includes_distributions": True,
+            "rows": rows,
+        }
+        return value
+
+    previous = evidence(candidate_rows[:-1])
+    previous["dataset_sha256"] = portfolio.total_return_dataset_sha256(previous["rows"])
+    previous["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(previous)
+    profile = _portfolio_profile(evidence_revision=0)
+    policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
+    profile["review_history"] = [{
+        "reviewed_at": "2026-07-01",
+        "no_impulse_trades": True,
+        "protected_funds_untouched": True,
+        "allocation_based_decisions": True,
+        "rules_followed": False,
+        "baseline_only": True,
+        "policy_fingerprint": policy_fingerprint,
+    }]
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_store, "save") as save_profile, \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=previous), \
+         mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime):
+        appended = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=evidence(candidate_rows),
+        )
+    assert appended.status_code == 200, appended.text
+    append_update = appended.json()["evidence"]["evidence_update"]
+    assert append_update["mode"] == "append_only"
+    assert append_update["requires_policy_reset"] is False
+    assert append_update["evidence_revision"] == 0
+    assert appended.json()["evidence"]["forward_observation"]["baseline_recorded_at"] == "2026-07-01"
+    save_profile.assert_not_called()
+
+    corrected_rows = json.loads(json.dumps(candidate_rows))
+    corrected_rows[0]["equity"] += 0.01
+    reset_profile = {}
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_store, "save",
+                           side_effect=lambda value: reset_profile.update(value) or value), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=previous), \
+         mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime):
+        replaced = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=evidence(corrected_rows),
+        )
+    assert replaced.status_code == 200, replaced.text
+    replace_update = replaced.json()["evidence"]["evidence_update"]
+    assert replace_update["mode"] == "replacement"
+    assert replace_update["requires_policy_reset"] is True
+    assert replace_update["evidence_revision"] == 1
+    assert reset_profile["evidence_revision"] == 1
+    assert replaced.json()["evidence"]["forward_observation"]["status"] == "baseline_needed"
+
+    cleared_profile = {}
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_store, "save",
+                           side_effect=lambda value: cleared_profile.update(value) or value), \
+         mock.patch.object(portfolio_evidence_store, "clear", return_value=True):
+        cleared = TestClient(appmod.app).delete("/api/portfolio-evidence")
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["policy_reset"] is True
+    assert cleared.json()["evidence_revision"] == 1
+    assert cleared_profile["evidence_revision"] == 1
+    print("✅ /api/portfolio-evidence: 완료 월 추가는 연속, 교체·삭제는 정책 기록 재시작 OK")
 
 
 def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
@@ -1412,6 +1497,17 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     assert response.json()["profile_freshness"]["status"] == "current"
     assert captured["schema_version"] == 1 and "updated_at" in captured
     assert captured["confirmed_risk_level"] == "moderate"
+
+    preserved = {}
+    existing = _portfolio_profile(evidence_revision=3)
+    with mock.patch.object(portfolio_store, "load", return_value=existing), \
+         mock.patch.object(portfolio_store, "save",
+                           side_effect=lambda value: preserved.update(value) or value):
+        response = TestClient(appmod.app).put(
+            "/api/portfolio-profile", json=_portfolio_profile(),
+        )
+    assert response.status_code == 200, response.text
+    assert preserved["evidence_revision"] == 3
 
     stale_profile = _portfolio_profile(updated_at="2025-01-01T09:00:00+09:00")
     with mock.patch.object(portfolio_store, "load", return_value=stale_profile):
@@ -1568,7 +1664,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m5-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m6-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -2484,6 +2580,7 @@ if __name__ == "__main__":
     test_portfolio_store_round_trip_and_review_date()
     test_portfolio_evidence_store_round_trip_clear_and_invalid_file()
     test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data()
+    test_portfolio_evidence_revision_resets_policy_only_for_replacement()
     test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level()
     test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal()
     test_portfolio_plan_without_account_returns_target_and_no_orders()

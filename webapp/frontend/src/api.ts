@@ -140,7 +140,11 @@ export const api = {
   exportPortfolioEvidence: () =>
     fetch("/api/portfolio-evidence/export").then(handleBlobResponse),
   clearPortfolioEvidence: () =>
-    deleteJson<{ evidence: PortfolioHistoricalEvidence }>("/api/portfolio-evidence"),
+    deleteJson<{
+      evidence: PortfolioHistoricalEvidence
+      policy_reset: boolean
+      evidence_revision: number | null
+    }>("/api/portfolio-evidence"),
   completePortfolioReview: (checks: PortfolioReviewChecks) =>
     postJson<{
       profile: PortfolioProfile
