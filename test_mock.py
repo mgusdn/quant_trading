@@ -602,11 +602,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "preserve_as_restart_baseline_without_return"
     )
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
-    assert methodology_fingerprint.startswith("m12-")
+    assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
+    assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c12-")
+    assert core_methodology_fingerprint.startswith("c13-")
     assert pilot_methodology_fingerprint.startswith("pm4-")
-    assert policy_fingerprint.startswith("v12-")
+    assert policy_fingerprint.startswith("v13-")
     assert pilot_fingerprint.startswith("p4-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -2319,6 +2320,20 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     ]
     assert phased["steps"][-1]["cumulative_amount_krw"] == 10_000_001
     assert phased["steps"][-1]["cumulative_pct"] == 100.0
+    assert result["step_recheck_required"] is True
+    assert len(result["step_recheck_items"]) == 4
+    assert all(row["requires_live_recheck"] for row in phased["steps"])
+    assert all(row["automatic"] is False for row in phased["steps"])
+    assert all(
+        row["incremental_reference_loss_amount_krw"]
+        == row["reference_loss_amount_krw"]
+        for row in phased["steps"]
+    )
+    assert result["schedule_as_of"] == "2026-09-04"
+    assert result["schedule_kind"] == "rolling_example"
+    assert [row["review_offset_months"] for row in phased["steps"]] == [0, 1, 2]
+    assert "저장된 계획" in result["schedule_boundary"]
+    assert "자동 실행일" in result["schedule_boundary"]
     assert "기대" in phased["tradeoff"] and "보장하지 않" in result["message"]
 
     unconnected = portfolio.build_entry_plan_comparison(
@@ -2334,6 +2349,12 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
         planned_lump_sum_krw=2_000_000,
         account_cash_krw=3_000_000,
         required_cash_reserve_krw=500_000,
+        account_reference_loss_guard={
+            "status": "within_limits",
+            "reference_loss_amount_krw": 2_750_000,
+            "loss_budget_krw": 4_000_000,
+            "reference_loss_source": "재표본 MDD 90백분위",
+        },
         as_of=date(2026, 9, 4),
     )
     assert separated["status"] == "review_options"
@@ -2342,6 +2363,9 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     assert separated["available_excess_cash_krw"] == 2_500_000
     assert separated["cash_check_status"] == "within_available_excess"
     assert separated["options"][0]["steps"][0]["amount_krw"] == 2_000_000
+    assert separated["full_account_reference_loss_amount_krw"] == 2_750_000
+    assert separated["full_account_loss_budget_krw"] == 4_000_000
+    assert separated["full_account_reference_loss_source"] == "재표본 MDD 90백분위"
 
     over_cash = portfolio.build_entry_plan_comparison(
         readiness, stress, history, 10_000_000,

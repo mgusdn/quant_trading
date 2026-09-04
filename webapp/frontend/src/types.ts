@@ -721,6 +721,14 @@ export interface PortfolioEntryPlanComparison {
     label: string
     loss_pct: number
   }>
+  full_account_reference_loss_amount_krw: number | null
+  full_account_loss_budget_krw: number | null
+  full_account_reference_loss_source: string | null
+  step_recheck_required: boolean
+  step_recheck_items: string[]
+  schedule_as_of: string
+  schedule_kind: "rolling_example"
+  schedule_boundary: string
   research_url: string
   options: Array<{
     id: "immediate" | "three_month_cost_averaging"
@@ -729,10 +737,14 @@ export interface PortfolioEntryPlanComparison {
     steps: Array<{
       step: number
       review_date: string
+      review_offset_months: number
       amount_krw: number
       cumulative_amount_krw: number
       cumulative_pct: number
+      incremental_reference_loss_amount_krw: number | null
       reference_loss_amount_krw: number | null
+      requires_live_recheck: boolean
+      automatic: boolean
     }>
     tradeoff: string
   }>

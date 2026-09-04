@@ -1107,9 +1107,26 @@ export function PortfolioPage() {
                 {plan.entry_plan_comparison.reference_loss_pct !== null && (
                   <span>비교용 손실비율 {plan.entry_plan_comparison.reference_loss_pct.toFixed(1)}%</span>
                 )}
+                {plan.entry_plan_comparison.full_account_reference_loss_amount_krw !== null && (
+                  <span>
+                    전체 연결 계좌 동일비율 환산손실 {formatWon(plan.entry_plan_comparison.full_account_reference_loss_amount_krw)}
+                    {plan.entry_plan_comparison.full_account_loss_budget_krw !== null
+                      ? ` / 손실예산 ${formatWon(plan.entry_plan_comparison.full_account_loss_budget_krw)}` : ""}
+                  </span>
+                )}
                 {plan.entry_plan_comparison.reference_inputs.map((row) => (
                   <span key={row.label}>{row.label} {row.loss_pct.toFixed(1)}%</span>
                 ))}
+              </div>
+              <div className="surface-note warning-note" style={{ marginTop: 12 }}>
+                <span className="surface-note-dot" />
+                <span>
+                  <strong>각 차수 전 다시 검사</strong>
+                  {plan.entry_plan_comparison.step_recheck_items.map((item) => (
+                    <small key={item} style={{ display: "block", marginTop: 4 }}>· {item}</small>
+                  ))}
+                  <small style={{ display: "block", marginTop: 6 }}>{plan.entry_plan_comparison.schedule_boundary}</small>
+                </span>
               </div>
               {plan.entry_plan_comparison.options.map((option) => (
                 <div className="allocation-comparison-section" key={option.id}>
@@ -1120,16 +1137,18 @@ export function PortfolioPage() {
                   <div className="table-wrap allocation-comparison-table">
                     <table>
                       <thead><tr>
-                        <th>차수</th><th>검토일</th><th>이번 금액</th><th>누적 노출</th><th>참고 손실액</th>
+                        <th>차수</th><th>오늘 기준 예시일</th><th>이번 금액</th><th>신규 누적액</th><th>신규 누적분 참고손실</th>
                       </tr></thead>
                       <tbody>
                         {option.steps.map((step) => (
                           <tr key={`${option.id}-${step.step}`}>
                             <td data-label="차수">{step.step}</td>
-                            <td data-label="검토일">{step.review_date}</td>
+                            <td data-label="오늘 기준 예시일">
+                              {step.review_date}{step.review_offset_months > 0 ? ` · +${step.review_offset_months}개월` : " · 오늘"}
+                            </td>
                             <td data-label="이번 금액">{formatWon(step.amount_krw)}</td>
-                            <td data-label="누적 노출">{formatWon(step.cumulative_amount_krw)} · {step.cumulative_pct.toFixed(0)}%</td>
-                            <td data-label="참고 손실액" className="fall">{formatWon(step.reference_loss_amount_krw)}</td>
+                            <td data-label="신규 누적액">{formatWon(step.cumulative_amount_krw)} · {step.cumulative_pct.toFixed(0)}%</td>
+                            <td data-label="신규 누적분 참고손실" className="fall">{formatWon(step.incremental_reference_loss_amount_krw)}</td>
                           </tr>
                         ))}
                       </tbody>

@@ -1985,6 +1985,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             planned_lump_sum_krw=saved.get("planned_lump_sum_krw", 0),
             account_cash_krw=account_cash_krw,
             required_cash_reserve_krw=required_cash_reserve_krw,
+            account_reference_loss_guard=(
+                account_analysis.get("reference_loss_guard")
+                if account_analysis and account_analysis.get("connected") else None
+            ),
         )
         account_values = None
         if (account_analysis and account_analysis.get("connected")

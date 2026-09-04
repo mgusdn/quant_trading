@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 12
+OPERATING_POLICY_VERSION = 13
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -949,6 +949,14 @@ def operating_policy_methodology() -> dict[str, Any]:
                 ],
                 "aggregation": "maximum_loss_pct",
                 "threshold": "less_than_or_equal_to_krw_loss_budget",
+            },
+            "entry_comparison": {
+                "options": ["immediate", "three_month_equal"],
+                "ranks_or_recommends": False,
+                "each_step_live_recheck_required": True,
+                "future_dates_are_authorizations": False,
+                "schedule": "rolling_example_not_persisted",
+                "loss_disclosure": "incremental_cash_and_full_connected_account",
             },
             "pilot": account_pilot_methodology(),
         },
@@ -2753,6 +2761,7 @@ def build_entry_plan_comparison(
     planned_lump_sum_krw: float | None = None,
     account_cash_krw: float | None = None,
     required_cash_reserve_krw: float | None = None,
+    account_reference_loss_guard: dict[str, Any] | None = None,
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """큰 비중 게이트 뒤 신규 현금의 일시·3개월 분할 절충만 비교한다.
@@ -2798,6 +2807,37 @@ def build_entry_plan_comparison(
         max(row["loss_pct"] for row in valid_references)
         if valid_references else None
     )
+    full_account_reference_loss_amount: int | None = None
+    full_account_loss_budget: int | None = None
+    full_account_reference_loss_source: str | None = None
+    if (
+        account_reference_loss_guard is not None
+        and account_reference_loss_guard.get("status") == "within_limits"
+    ):
+        try:
+            guard_loss = float(
+                account_reference_loss_guard.get("reference_loss_amount_krw")
+            )
+            guard_budget = float(account_reference_loss_guard.get("loss_budget_krw"))
+            if not all(
+                math.isfinite(value) and value >= 0
+                for value in (guard_loss, guard_budget)
+            ):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError("연결 계좌 복합 손실 재검사 금액을 확인하세요.") from None
+        full_account_reference_loss_amount = int(round(guard_loss))
+        full_account_loss_budget = int(round(guard_budget))
+        full_account_reference_loss_source = str(
+            account_reference_loss_guard.get("reference_loss_source") or ""
+        ).strip() or None
+    step_recheck_items = [
+        "프로필·보호자금·원화 손실예산이 최신 상태인지 다시 확인",
+        "VT 최신 완료월 데이터와 현재 목표비중을 다시 계산",
+        "연결 계좌 전체 분류·집중도·현재 손실·복합 손실을 다시 검사",
+        "이번 검토액이 그 시점의 목표 현금 유지 후 여유 현금 안인지 다시 확인",
+    ]
+    today = as_of or date.today()
     common = {
         "portfolio_scope_amount_krw": portfolio_scope,
         "total_amount_krw": principal,
@@ -2806,6 +2846,18 @@ def build_entry_plan_comparison(
         "available_excess_cash_krw": available_excess_cash,
         "reference_loss_pct": reference_loss_pct,
         "reference_inputs": valid_references,
+        "full_account_reference_loss_amount_krw": full_account_reference_loss_amount,
+        "full_account_loss_budget_krw": full_account_loss_budget,
+        "full_account_reference_loss_source": full_account_reference_loss_source,
+        "step_recheck_required": True,
+        "step_recheck_items": step_recheck_items,
+        "schedule_as_of": today.isoformat(),
+        "schedule_kind": "rolling_example",
+        "schedule_boundary": (
+            f"표의 날짜는 {today.isoformat()} 기준 비교 예시이며 저장된 계획·자동 실행일·사전 승인이 "
+            "아니에요. 화면을 다시 불러오면 기준일도 바뀝니다. 실제 각 차수 직전에 모든 게이트와 "
+            "여유 현금을 새로 확인하세요."
+        ),
         "research_url": (
             "https://corporate.vanguard.com/content/dam/corp/research/pdf/"
             "cost_averaging_invest_now_or_temporarily_hold_your_cash.pdf"
@@ -2861,8 +2913,6 @@ def build_entry_plan_comparison(
             ),
         }
 
-    today = as_of or date.today()
-
     def add_months(day: date, months: int) -> date:
         month_index = day.year * 12 + day.month - 1 + months
         year, zero_based_month = divmod(month_index, 12)
@@ -2878,16 +2928,22 @@ def build_entry_plan_comparison(
         steps = []
         for index, amount in enumerate(amounts):
             cumulative += amount
+            incremental_loss = (
+                int(round(cumulative * reference_loss_pct / 100))
+                if reference_loss_pct is not None else None
+            )
             steps.append({
                 "step": index + 1,
                 "review_date": add_months(today, index).isoformat(),
+                "review_offset_months": index,
                 "amount_krw": amount,
                 "cumulative_amount_krw": cumulative,
                 "cumulative_pct": round(cumulative / principal * 100, 4),
-                "reference_loss_amount_krw": (
-                    int(round(cumulative * reference_loss_pct / 100))
-                    if reference_loss_pct is not None else None
-                ),
+                "incremental_reference_loss_amount_krw": incremental_loss,
+                # 기존 API 소비자를 위해 같은 신규 투입분 값을 유지한다.
+                "reference_loss_amount_krw": incremental_loss,
+                "requires_live_recheck": True,
+                "automatic": False,
             })
         return steps
 
@@ -2922,8 +2978,9 @@ def build_entry_plan_comparison(
         "message": (
             "역사적으로 일시 투입이 평균적으로 더 자주 높은 종료금액을 보였지만, 분할 투입은 "
             "손실회피 성향이 큰 사람이 계획을 지키는 데 도움이 될 수 있어요. 어느 방식도 미래 "
-            "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요. "
-            + "계좌 현금에서 목표 현금 유지액을 뺀 여유 범위를 확인했어요."
+            "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요. 계좌 현금에서 목표 "
+            "현금 유지액을 뺀 여유 범위를 확인했어요. 분할안의 다음 차수도 자동 승인되지 않으며 "
+            "매번 최신 조건으로 다시 검사해요."
         ),
     }
 

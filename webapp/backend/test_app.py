@@ -2359,7 +2359,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m12-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m13-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -2975,6 +2975,16 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     verified_entry = cash_verified_body["entry_plan_comparison"]
     assert verified_entry["status"] == "review_options"
     assert verified_entry["cash_check_status"] == "within_available_excess"
+    assert verified_entry["full_account_reference_loss_amount_krw"] == (
+        cash_verified_body["account"]["reference_loss_guard"]["reference_loss_amount_krw"]
+    )
+    assert verified_entry["full_account_loss_budget_krw"] == 4_000_000
+    assert verified_entry["step_recheck_required"] is True
+    assert verified_entry["schedule_kind"] == "rolling_example"
+    assert all(
+        step["requires_live_recheck"] and step["automatic"] is False
+        for option in verified_entry["options"] for step in option["steps"]
+    )
     assert [row["id"] for row in verified_entry["options"]] == [
         "immediate", "three_month_cost_averaging",
     ]
