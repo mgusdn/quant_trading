@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 17
+OPERATING_POLICY_VERSION = 18
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 17
+ACCOUNT_PILOT_POLICY_VERSION = 18
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -921,6 +921,9 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "buying_power_added_after_holdings_reconciliation": True,
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
+        "registered_instrument_classification_precedence": True,
+        "known_stock_classification": "equity_even_when_override_conflicts",
+        "classification_override_scope": "unregistered_non_stock_or_unknown_only",
         "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         "target_deviation_trigger": "greater_than_or_equal",
         "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
@@ -1047,6 +1050,12 @@ def operating_policy_methodology() -> dict[str, Any]:
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
             "current_connected_account_required_for_large_allocation": True,
+            "classification": {
+                "registered_instrument_precedence": True,
+                "known_stock_forced_to_equity": True,
+                "override_scope": "unregistered_non_stock_or_unknown_only",
+                "conflicting_override_disclosed": True,
+            },
             "current_unrealized_loss_guard": {
                 "source": "toss_holdings_item_profit_loss_amount_after_cost",
                 "summary_reconciliation": "per_currency_before_fx_required",
@@ -7339,6 +7348,7 @@ def analyze_account(
     fx_missing_symbols: list[str] = []
     unsupported_currency_symbols: list[str] = []
     positions_by_symbol: dict[str, dict[str, Any]] = {}
+    ignored_overrides_by_symbol: dict[str, dict[str, str]] = {}
     warnings: list[str] = []
     total_known = 0.0
     item_market_value_totals = {"krw": 0.0, "usd": 0.0}
@@ -7412,10 +7422,29 @@ def analyze_account(
             unsupported_currency_symbols.append(display_symbol)
             continue
         total_known += value_krw
-        asset_class = overrides.get(symbol) or INSTRUMENT_ASSET_CLASS.get(symbol)
-        security_type = security_types.get(symbol, "")
-        if asset_class is None and security_type == "STOCK":
+        registered_asset_class = INSTRUMENT_ASSET_CLASS.get(symbol)
+        requested_override = overrides.get(symbol)
+        security_type = str(security_types.get(symbol, "") or "").upper()
+        if registered_asset_class is not None:
+            asset_class = registered_asset_class
+            if requested_override and requested_override != registered_asset_class:
+                ignored_overrides_by_symbol[symbol] = {
+                    "symbol": symbol,
+                    "requested_asset_class": requested_override,
+                    "effective_asset_class": registered_asset_class,
+                    "reason": "registered_instrument",
+                }
+        elif security_type == "STOCK":
             asset_class = "equity"
+            if requested_override and requested_override != "equity":
+                ignored_overrides_by_symbol[symbol] = {
+                    "symbol": symbol,
+                    "requested_asset_class": requested_override,
+                    "effective_asset_class": "equity",
+                    "reason": "known_stock",
+                }
+        else:
+            asset_class = requested_override
         if asset_class is None:
             unclassified.append({
                 "symbol": symbol, "name": item.get("name"), "value_krw": value_krw,
@@ -7436,6 +7465,20 @@ def analyze_account(
             position["name"] = item.get("name")
         if not position.get("security_type") and security_type:
             position["security_type"] = security_type
+
+    ignored_classification_overrides = sorted(
+        ignored_overrides_by_symbol.values(), key=lambda row: row["symbol"],
+    )
+    if ignored_classification_overrides:
+        ignored_summary = ", ".join(
+            f"{row['symbol']}({ASSET_LABELS[row['requested_asset_class']]}→"
+            f"{ASSET_LABELS[row['effective_asset_class']]})"
+            for row in ignored_classification_overrides
+        )
+        warnings.append(
+            f"공식 분류와 충돌한 사용자 분류를 무시했어요: {ignored_summary}. "
+            "분류 수정은 미등록 상품에만 적용해요."
+        )
 
     reconciliation_status = "not_required"
     reconciliation_message = (
@@ -7785,6 +7828,7 @@ def analyze_account(
         "suggestions": suggestions,
         "rebalance_sequence": rebalance_sequence,
         "unclassified": unclassified,
+        "ignored_classification_overrides": ignored_classification_overrides,
         "excluded_symbols": sorted(set(excluded_symbols)),
         "valuation_incomplete_symbols": sorted(set(valuation_incomplete_symbols)),
         "valuation_reconciliation": valuation_reconciliation,

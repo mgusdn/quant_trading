@@ -487,6 +487,12 @@ export interface PortfolioAccountAnalysis {
     message: string
   }
   unclassified?: UnclassifiedHolding[]
+  ignored_classification_overrides?: Array<{
+    symbol: string
+    requested_asset_class: AssetClass
+    effective_asset_class: AssetClass
+    reason: "registered_instrument" | "known_stock"
+  }>
   excluded_symbols?: string[]
   valuation_incomplete_symbols?: string[]
   valuation_reconciliation?: {
@@ -797,7 +803,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_concentration" | "account_pilot"
+    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_scope" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_concentration" | "account_pilot"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string

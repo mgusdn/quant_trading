@@ -1011,9 +1011,13 @@ def api_portfolio_profile() -> dict[str, Any]:
 def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
     try:
         payload = _model_dict(req)
-        payload["classification_overrides"] = {
-            str(symbol).upper(): asset for symbol, asset in payload["classification_overrides"].items()
-        }
+        normalized_overrides: dict[str, str] = {}
+        for symbol, asset in payload["classification_overrides"].items():
+            normalized_symbol = str(symbol).strip().upper()
+            if not normalized_symbol:
+                raise ValueError("자산군 분류 수정의 종목 코드는 비어 있을 수 없어요.")
+            normalized_overrides[normalized_symbol] = asset
+        payload["classification_overrides"] = normalized_overrides
         assessment = portfolio.assess_profile(payload)
         # "추천 결과 그대로"로 저장해도 실제로 확인한 등급을 프로필에 명시적으로 남긴다.
         payload["confirmed_risk_level"] = assessment["confirmed_risk_level"]

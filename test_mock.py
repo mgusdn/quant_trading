@@ -728,14 +728,20 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
+    assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
+    assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
+    assert (
+        methodology["account"]["pilot"]["classification_override_scope"]
+        == "unregistered_non_stock_or_unknown_only"
+    )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m17-")
+    assert methodology_fingerprint.startswith("m18-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c17-")
-    assert pilot_methodology_fingerprint.startswith("pm17-")
-    assert policy_fingerprint.startswith("v17-")
-    assert pilot_fingerprint.startswith("p17-")
+    assert core_methodology_fingerprint.startswith("c18-")
+    assert pilot_methodology_fingerprint.startswith("pm18-")
+    assert policy_fingerprint.startswith("v18-")
+    assert pilot_fingerprint.startswith("p18-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2648,6 +2654,41 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert unknown["actionable"] is False
     assert unknown["suggestions"] == [] and unknown["unclassified"][0]["symbol"] == "MYSTERY"
     assert unknown["concentration_guard"]["status"] == "incomplete"
+
+    user_classified_etf = portfolio.analyze_account(
+        [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None, target, security_types={"MYSTERY": "ETF"},
+        classification_overrides={"MYSTERY": "gold"},
+    )
+    assert user_classified_etf["unclassified"] == []
+    assert user_classified_etf["values_krw"]["gold"] == 100
+    assert user_classified_etf["ignored_classification_overrides"] == []
+
+    conflicting_overrides = portfolio.analyze_account(
+        [
+            {"symbol": "VT", "quantity": "80", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "AAPL", "quantity": "20", "lastPrice": "1", "currency": "KRW"},
+        ],
+        0, 0, None, target, security_types={"VT": "ETF", "AAPL": "STOCK"},
+        classification_overrides={"VT": "cash", "AAPL": "bond"},
+    )
+    assert conflicting_overrides["values_krw"]["equity"] == 100
+    assert conflicting_overrides["values_krw"]["bond"] == 0
+    assert conflicting_overrides["values_krw"]["cash"] == 0
+    assert conflicting_overrides["concentration_guard"]["status"] == "over_limit"
+    assert conflicting_overrides["concentration_guard"]["positions"][0]["symbol"] == "AAPL"
+    assert conflicting_overrides["ignored_classification_overrides"] == [
+        {
+            "symbol": "AAPL", "requested_asset_class": "bond",
+            "effective_asset_class": "equity", "reason": "known_stock",
+        },
+        {
+            "symbol": "VT", "requested_asset_class": "cash",
+            "effective_asset_class": "equity", "reason": "registered_instrument",
+        },
+    ]
+    assert any("AAPL(채권→주식)" in row for row in conflicting_overrides["warnings"])
+    assert any("VT(현금→주식)" in row for row in conflicting_overrides["warnings"])
 
     fx_failed = portfolio.analyze_account(
         [{"symbol": "AAPL", "quantity": "1", "lastPrice": "100", "currency": "USD"}],
@@ -5933,7 +5974,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p17-current-policy"
+    current_policy_id = "p18-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
