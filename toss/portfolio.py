@@ -6970,7 +6970,7 @@ def build_current_unrealized_loss_guard(
         if quantity == 0:
             continue
 
-        currency = str(item.get("currency") or "KRW").upper()
+        currency = str(item.get("currency") or "").upper()
         if currency == "KRW":
             currency_rate = 1.0
         elif currency == "USD" and rate is not None:
@@ -7010,7 +7010,10 @@ def build_current_unrealized_loss_guard(
     if missing_symbols or excluded_symbols:
         reasons: list[str] = []
         if missing_symbols:
-            reasons.append(f"매입단가 또는 가격 확인 필요: {', '.join(sorted(set(missing_symbols)))}")
+            reasons.append(
+                f"수량·현재가·매입단가·통화 확인 필요: "
+                f"{', '.join(sorted(set(missing_symbols)))}"
+            )
         if excluded_symbols:
             reasons.append(f"원화 환산 환율 필요: {', '.join(sorted(set(excluded_symbols)))}")
         return {
@@ -7064,10 +7067,37 @@ def analyze_account(
     blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """보유자산을 자산군으로 합치고 목표 대비 차이와 참고금액을 계산한다."""
-    if set(target_weights) != set(ASSET_CLASSES) or abs(sum(target_weights.values()) - 100.0) > 1e-6:
+    if set(target_weights) != set(ASSET_CLASSES):
         raise ValueError("target_weights 는 주식·채권·금·현금 합이 100이어야 해요.")
-    if threshold_pct < 0:
+    try:
+        target_weights = {
+            asset: float(target_weights[asset]) for asset in ASSET_CLASSES
+        }
+        threshold_pct = float(threshold_pct)
+        buying_power_krw = float(buying_power_krw)
+        buying_power_usd = float(buying_power_usd)
+        normalized_exchange_rate = (
+            float(exchange_rate) if exchange_rate is not None else None
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("계좌 분석의 비중·현금·환율 값은 숫자여야 해요.") from exc
+    if (
+        any(not math.isfinite(value) or value < 0 for value in target_weights.values())
+        or abs(sum(target_weights.values()) - 100.0) > 1e-6
+    ):
+        raise ValueError("target_weights 는 유한한 0 이상이며 합이 100이어야 해요.")
+    if not math.isfinite(threshold_pct) or threshold_pct < 0:
         raise ValueError("threshold_pct 는 0 이상이어야 해요.")
+    if (
+        not math.isfinite(buying_power_krw) or buying_power_krw < 0
+        or not math.isfinite(buying_power_usd) or buying_power_usd < 0
+    ):
+        raise ValueError("원화·달러 매수가능금액은 유한한 0 이상이어야 해요.")
+    if normalized_exchange_rate is not None and (
+        not math.isfinite(normalized_exchange_rate) or normalized_exchange_rate <= 0
+    ):
+        raise ValueError("달러 환율은 유한한 0보다 큰 값이어야 해요.")
+    exchange_rate = normalized_exchange_rate
     security_types = security_types or {}
     overrides = classification_overrides or {}
     invalid = {symbol: value for symbol, value in overrides.items() if value not in ASSET_CLASSES}
@@ -7077,24 +7107,53 @@ def analyze_account(
     values = {asset: 0.0 for asset in ASSET_CLASSES}
     unclassified: list[dict[str, Any]] = []
     excluded_symbols: list[str] = []
-    positions: list[dict[str, Any]] = []
+    valuation_incomplete_symbols: list[str] = []
+    currency_missing_symbols: list[str] = []
+    fx_missing_symbols: list[str] = []
+    unsupported_currency_symbols: list[str] = []
+    positions_by_symbol: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     total_known = 0.0
 
     for item in holdings_items:
         symbol = str(item.get("symbol") or "").upper()
+        display_symbol = symbol or "알 수 없음"
         try:
-            native_value = float(item.get("quantity")) * float(item.get("lastPrice"))
+            quantity = float(item.get("quantity"))
+            last_price = float(item.get("lastPrice"))
         except (TypeError, ValueError):
-            unclassified.append({"symbol": symbol or "알 수 없음", "name": item.get("name"), "reason": "평가금액 계산 불가"})
+            valuation_incomplete_symbols.append(display_symbol)
+            unclassified.append({
+                "symbol": display_symbol, "name": item.get("name"),
+                "reason": "보유수량 또는 현재가를 숫자로 확인할 수 없어요.",
+            })
             continue
-        currency = str(item.get("currency") or "KRW").upper()
+        if not all(math.isfinite(value) and value >= 0 for value in (quantity, last_price)):
+            valuation_incomplete_symbols.append(display_symbol)
+            unclassified.append({
+                "symbol": display_symbol, "name": item.get("name"),
+                "reason": "보유수량과 현재가는 유한한 0 이상이어야 해요.",
+            })
+            continue
+        if quantity == 0:
+            continue
+        native_value = quantity * last_price
+        currency = str(item.get("currency") or "").upper()
         if currency == "KRW":
             value_krw = native_value
-        elif exchange_rate is not None:
+        elif currency == "USD" and exchange_rate is not None:
             value_krw = native_value * exchange_rate
+        elif currency == "USD":
+            excluded_symbols.append(display_symbol)
+            fx_missing_symbols.append(display_symbol)
+            continue
+        elif not currency:
+            excluded_symbols.append(display_symbol)
+            currency_missing_symbols.append(display_symbol)
+            continue
         else:
-            excluded_symbols.append(symbol)
+            excluded_symbols.append(display_symbol)
+            unsupported_currency_symbols.append(display_symbol)
             continue
         total_known += value_krw
         asset_class = overrides.get(symbol) or INSTRUMENT_ASSET_CLASS.get(symbol)
@@ -7109,23 +7168,31 @@ def analyze_account(
             })
         else:
             values[asset_class] += value_krw
-        positions.append({
-            "symbol": symbol, "name": item.get("name"), "value_krw": value_krw,
-            "asset_class": asset_class, "security_type": security_type,
+        position = positions_by_symbol.setdefault(symbol, {
+            "symbol": symbol,
+            "name": item.get("name"),
+            "value_krw": 0.0,
+            "asset_class": asset_class,
+            "security_type": security_type,
         })
+        position["value_krw"] += value_krw
+        if not position.get("name") and item.get("name"):
+            position["name"] = item.get("name")
+        if not position.get("security_type") and security_type:
+            position["security_type"] = security_type
 
     if buying_power_usd and exchange_rate is None:
         warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
         account_complete = False
-        cash_value = max(float(buying_power_krw), 0.0)
+        cash_value = buying_power_krw
     else:
-        account_complete = not excluded_symbols
-        cash_value = max(float(buying_power_krw), 0.0) + max(float(buying_power_usd), 0.0) * float(exchange_rate or 0.0)
+        account_complete = not excluded_symbols and not valuation_incomplete_symbols
+        cash_value = buying_power_krw + buying_power_usd * float(exchange_rate or 0.0)
     values["cash"] += cash_value
     total_value = total_known + cash_value
 
     concentrated_positions: list[dict[str, Any]] = []
-    for position in positions:
+    for position in positions_by_symbol.values():
         security_type = str(position["security_type"] or "").upper()
         is_known_fund = (
             position["symbol"] in INSTRUMENT_ASSET_CLASS
@@ -7182,7 +7249,7 @@ def analyze_account(
             "limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "positions": [],
             "message": (
-                "미분류 자산이나 환율 누락이 있어 개별 종목 집중도를 완전하게 확인할 수 없어요. "
+                "미분류 자산이나 평가·환율 누락이 있어 개별 종목 집중도를 완전하게 확인할 수 없어요. "
                 "전체 계좌 분류를 먼저 완료하세요."
             ),
         }
@@ -7205,8 +7272,26 @@ def analyze_account(
     actionable = bool(can_rebalance and account_complete and not unclassified and total_value > 0)
     if unclassified:
         warnings.append("미분류 보유자산의 자산군을 지정하기 전에는 리밸런싱 금액을 제안하지 않아요.")
-    if excluded_symbols:
-        warnings.append(f"환율을 알 수 없어 {', '.join(excluded_symbols)} 평가금액을 제외했어요.")
+    if valuation_incomplete_symbols:
+        warnings.append(
+            f"보유수량 또는 현재가가 올바르지 않아 "
+            f"{', '.join(sorted(set(valuation_incomplete_symbols)))} 평가금액을 제외했어요."
+        )
+    if fx_missing_symbols:
+        warnings.append(
+            f"달러 환율을 알 수 없어 {', '.join(sorted(set(fx_missing_symbols)))} "
+            "평가금액을 제외했어요."
+        )
+    if currency_missing_symbols:
+        warnings.append(
+            f"통화 정보가 없어 {', '.join(sorted(set(currency_missing_symbols)))} "
+            "평가금액을 제외했어요."
+        )
+    if unsupported_currency_symbols:
+        warnings.append(
+            f"KRW·USD 외 통화는 지원하지 않아 "
+            f"{', '.join(sorted(set(unsupported_currency_symbols)))} 평가금액을 제외했어요."
+        )
 
     differences = {
         asset: current_weights[asset] - target_weights[asset]
@@ -7356,7 +7441,10 @@ def analyze_account(
         "suggestions": suggestions,
         "rebalance_sequence": rebalance_sequence,
         "unclassified": unclassified,
-        "excluded_symbols": excluded_symbols,
+        "excluded_symbols": sorted(set(excluded_symbols)),
+        "valuation_incomplete_symbols": sorted(set(valuation_incomplete_symbols)),
+        "currency_missing_symbols": sorted(set(currency_missing_symbols)),
+        "unsupported_currency_symbols": sorted(set(unsupported_currency_symbols)),
         "concentration_guard": concentration_guard,
         "warnings": warnings,
         "note": (

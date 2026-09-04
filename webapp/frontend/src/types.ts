@@ -488,6 +488,9 @@ export interface PortfolioAccountAnalysis {
   }
   unclassified?: UnclassifiedHolding[]
   excluded_symbols?: string[]
+  valuation_incomplete_symbols?: string[]
+  currency_missing_symbols?: string[]
+  unsupported_currency_symbols?: string[]
   concentration_guard?: {
     status: "within_limit" | "over_limit" | "incomplete" | "unavailable"
     within_limit: boolean

@@ -2536,6 +2536,21 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert boundary["concentration_guard"]["status"] == "within_limit"
 
+    duplicate_stock_rows = portfolio.analyze_account(
+        [
+            {"symbol": "AAPL", "quantity": "6", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "AAPL", "quantity": "6", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "VT", "quantity": "78", "lastPrice": "1", "currency": "KRW"},
+        ],
+        10, 0, None,
+        {"equity": 90.0, "bond": 0.0, "gold": 0.0, "cash": 10.0},
+        security_types={"AAPL": "STOCK"},
+    )
+    assert duplicate_stock_rows["concentration_guard"]["status"] == "over_limit"
+    assert len(duplicate_stock_rows["concentration_guard"]["positions"]) == 1
+    assert duplicate_stock_rows["concentration_guard"]["positions"][0]["value_krw"] == 12
+    assert duplicate_stock_rows["concentration_guard"]["positions"][0]["portfolio_pct"] == 12
+
     drift_holdings = [{"symbol": "AAPL", "quantity": "55", "lastPrice": "1", "currency": "KRW"}]
     drift = portfolio.analyze_account(
         drift_holdings, 45, 0, None,
@@ -2623,6 +2638,52 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert any("환율" in warning for warning in fx_failed["warnings"])
     assert fx_failed["concentration_guard"]["status"] == "incomplete"
 
+    unsupported_currency = portfolio.analyze_account(
+        [{"symbol": "SAP", "quantity": "1", "lastPrice": "100", "currency": "EUR"}],
+        1000, 0, 1400, target, security_types={"SAP": "STOCK"},
+    )
+    assert unsupported_currency["actionable"] is False
+    assert unsupported_currency["excluded_symbols"] == ["SAP"]
+    assert unsupported_currency["unsupported_currency_symbols"] == ["SAP"]
+    assert unsupported_currency["total_value_krw"] == 1000
+    assert any("KRW·USD 외 통화" in warning for warning in unsupported_currency["warnings"])
+
+    missing_currency = portfolio.analyze_account(
+        [{"symbol": "AAPL", "quantity": "1", "lastPrice": "100"}],
+        1000, 0, 1400, target, security_types={"AAPL": "STOCK"},
+    )
+    assert missing_currency["actionable"] is False
+    assert missing_currency["currency_missing_symbols"] == ["AAPL"]
+    assert missing_currency["total_value_krw"] == 1000
+    assert any("통화 정보가 없어" in warning for warning in missing_currency["warnings"])
+
+    invalid_valuation = portfolio.analyze_account(
+        [{"symbol": "AAPL", "quantity": "-1", "lastPrice": "100", "currency": "USD"}],
+        1000, 0, 1400, target, security_types={"AAPL": "STOCK"},
+    )
+    assert invalid_valuation["actionable"] is False
+    assert invalid_valuation["account_complete"] is False
+    assert invalid_valuation["valuation_incomplete_symbols"] == ["AAPL"]
+    assert invalid_valuation["suggestions"] == []
+    for field, value in (
+        ("buying_power_krw", float("nan")),
+        ("buying_power_usd", -1),
+        ("exchange_rate", 0),
+    ):
+        kwargs = {
+            "holdings_items": [],
+            "buying_power_krw": 0,
+            "buying_power_usd": 0,
+            "exchange_rate": None,
+            "target_weights": target,
+        }
+        kwargs[field] = value
+        try:
+            portfolio.analyze_account(**kwargs)
+            raise AssertionError(f"유효하지 않은 계좌 입력을 거부해야 해요: {field}")
+        except ValueError:
+            pass
+
     empty = portfolio.analyze_account([], 0, 0, None, target)
     assert empty["total_value_krw"] == 0 and empty["suggestions"] == []
     assert empty["actionable"] is False
@@ -2635,7 +2696,7 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert paused["suggestions"] == [] and paused["actionable"] is False
     assert paused["note"] == "손실 가드 통과 전 금액 제안 중지"
-    print("✅ portfolio.analyze_account: 일반주/ETF/현금/환율 실패/빈 계좌/제안 차단 OK")
+    print("✅ portfolio.analyze_account: 통화·평가값·중복종목 집중도·현금 우선 제안 검증 OK")
 
 
 def test_portfolio_connected_account_gate_requires_classification_and_diversification():
@@ -2836,6 +2897,15 @@ def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
     ], None, 1_000)
     assert missing_fx["status"] == "incomplete"
     assert missing_fx["excluded_symbols"] == ["VT"]
+
+    missing_currency = portfolio.build_current_unrealized_loss_guard([
+        {
+            "symbol": "AAPL", "quantity": "1", "lastPrice": "90",
+            "averagePurchasePrice": "100",
+        },
+    ], 1400, 1_000)
+    assert missing_currency["status"] == "incomplete"
+    assert missing_currency["missing_symbols"] == ["AAPL"]
 
     no_budget = portfolio.build_current_unrealized_loss_guard([], None, 0)
     assert no_budget["status"] == "needs_inputs"
