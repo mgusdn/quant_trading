@@ -2879,7 +2879,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m14-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m15-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3047,6 +3047,8 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert account_body["concentration_guard"]["status"] == "within_limit"
     assert account_body["current_weights"]["equity"] == 80.0
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
+    assert account_body["rebalance_sequence"]["status"] == "review"
+    assert account_body["rebalance_sequence"]["full_target_rebalance_after_trigger"] is True
     create_order.assert_not_called()
 
     stale_profile = {**profile, "updated_at": "2025-01-01T09:00:00+09:00"}

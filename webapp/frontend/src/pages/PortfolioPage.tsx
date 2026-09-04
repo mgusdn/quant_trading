@@ -7,6 +7,7 @@ import type {
   PortfolioProfile,
   PortfolioProfileResponse,
   PortfolioReviewChecks,
+  PortfolioSuggestion,
   PortfolioTotalReturnRow,
   RiskLevel,
 } from "../types"
@@ -153,6 +154,24 @@ function formatReturnPct(value: number | null): string {
 function formatCostHeadroom(value: number | null, capped: boolean): string {
   if (value === null) return "—"
   return `${capped ? "≥" : ""}${value.toFixed(1)}%/년`
+}
+
+function formatPortfolioSuggestion(suggestion: PortfolioSuggestion): string {
+  const followThrough = suggestion.threshold_triggered ? "" : " · 임계값 발동 후 목표복귀"
+  if (suggestion.action === "DEPLOY") {
+    return `1단계 초과 현금 배분 ${formatWon(suggestion.amount_krw)}${followThrough}`
+  }
+  if (suggestion.action === "REDUCE") {
+    return `2단계 축소 검토 ${formatWon(suggestion.amount_krw)}${followThrough}`
+  }
+  const sources: string[] = []
+  if (suggestion.cash_first_amount_krw > 0) {
+    sources.push(`1단계 현금 ${formatWon(suggestion.cash_first_amount_krw)}`)
+  }
+  if (suggestion.after_cash_amount_krw > 0) {
+    sources.push(`2단계 축소재원 ${formatWon(suggestion.after_cash_amount_krw)}`)
+  }
+  return `늘리기 ${formatWon(suggestion.amount_krw)}${sources.length ? ` · ${sources.join(" + ")}` : ""}${suggestion.preferred_symbol ? ` · ${suggestion.preferred_symbol} 예시` : ""}${followThrough}`
 }
 
 function localDateIso(): string {
@@ -2095,8 +2114,15 @@ export function PortfolioPage() {
             {plan.account?.connected && (
               <>
                 <div className="hint" style={{ marginBottom: 10 }}>
-                  분석 대상 총액 {formatWon(plan.account.total_value_krw)} · 목표에서 5%p 이상 벗어난 자산군만 표시
+                  분석 대상 총액 {formatWon(plan.account.total_value_krw)} · 한 자산군이라도 5%p 이상 벗어나면 전체 목표 차이를 계산
                 </div>
+                {plan.account.rebalance_sequence && (
+                  <div className={`surface-note ${plan.account.rebalance_sequence.status === "blocked" ? "warning-note" : ""}`}
+                    style={{ marginBottom: 10 }}>
+                    <span className="surface-note-dot" />
+                    <span><strong>현금 우선 순서:</strong> {plan.account.rebalance_sequence.message}</span>
+                  </div>
+                )}
                 {plan.account.scope_guard && (
                   <div className={`surface-note ${plan.account.scope_guard.can_use_account_amounts ? "" : "warning-note"}`}
                     style={{ marginBottom: 8 }}>
@@ -2445,7 +2471,7 @@ export function PortfolioPage() {
                             </td>
                             <td data-label="참고 행동">
                               {suggestion
-                                ? `${suggestion.action === "INCREASE" ? "늘리기" : "줄이기"} ${formatWon(suggestion.amount_krw)}${suggestion.preferred_symbol ? ` · ${suggestion.preferred_symbol} 예시` : ""}`
+                                ? formatPortfolioSuggestion(suggestion)
                                 : <span className="hint">{plan.account?.actionable ? "허용 범위" : "금액 제안 중지"}</span>}
                             </td>
                           </tr>

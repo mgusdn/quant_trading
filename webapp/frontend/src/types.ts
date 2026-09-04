@@ -440,8 +440,11 @@ export interface PortfolioSuggestion {
   current_pct: number
   target_pct: number
   diff_pct: number
-  action: "INCREASE" | "REDUCE"
+  action: "INCREASE" | "REDUCE" | "DEPLOY"
   amount_krw: number
+  cash_first_amount_krw: number
+  after_cash_amount_krw: number
+  threshold_triggered: boolean
   preferred_symbol: string | null
   reason: string
 }
@@ -472,6 +475,17 @@ export interface PortfolioAccountAnalysis {
   current_weights?: Record<AssetClass, number>
   target_weights?: Record<AssetClass, number>
   suggestions?: PortfolioSuggestion[]
+  rebalance_sequence?: {
+    status: "blocked" | "within_band" | "review"
+    threshold_pct: number
+    triggered_assets: AssetClass[]
+    full_target_rebalance_after_trigger: boolean
+    target_cash_reserve_krw: number
+    excess_cash_krw: number
+    cash_deployment_krw: number
+    noncash_reduction_review_krw: number
+    message: string
+  }
   unclassified?: UnclassifiedHolding[]
   excluded_symbols?: string[]
   concentration_guard?: {

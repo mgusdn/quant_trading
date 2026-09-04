@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 14
+OPERATING_POLICY_VERSION = 15
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -975,7 +975,11 @@ def operating_policy_methodology() -> dict[str, Any]:
         "rebalancing": {
             "cadence": "quarterly",
             "threshold_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+            "trigger_scope": "any_asset_at_or_above_threshold",
+            "rebalance_scope_after_trigger": "all_nonzero_target_gaps",
             "cash_first": True,
+            "cash_allocation_order": "largest_asset_class_deficit_first",
+            "noncash_reduction_only_after_excess_cash": True,
         },
         "fixed_stress_scenarios": [
             {
@@ -7204,27 +7208,143 @@ def analyze_account(
     if excluded_symbols:
         warnings.append(f"환율을 알 수 없어 {', '.join(excluded_symbols)} 평가금액을 제외했어요.")
 
+    differences = {
+        asset: current_weights[asset] - target_weights[asset]
+        for asset in ASSET_CLASSES
+    }
+    triggered_assets = [
+        asset for asset in ASSET_CLASSES
+        if abs(differences[asset]) > 1e-9
+        and abs(differences[asset]) + 1e-9 >= threshold_pct
+    ] if total_value > 0 else []
+    target_values = {
+        asset: total_value * target_weights[asset] / 100
+        for asset in ASSET_CLASSES
+    }
+    excess_cash = max(values["cash"] - target_values["cash"], 0.0)
+    cash_allocations = {asset: 0.0 for asset in ASSET_CLASSES}
+    remaining_cash = excess_cash
+    if actionable and triggered_assets:
+        deficits = sorted(
+            (
+                (asset, target_values[asset] - values[asset])
+                for asset in ASSET_CLASSES if asset != "cash"
+                and target_values[asset] - values[asset] > 1e-9
+            ),
+            key=lambda row: (-row[1], ASSET_CLASSES.index(row[0])),
+        )
+        for asset, deficit in deficits:
+            allocated = min(deficit, remaining_cash)
+            cash_allocations[asset] = allocated
+            remaining_cash -= allocated
+            if remaining_cash <= 1e-9:
+                break
+
+    cash_deployment = excess_cash - remaining_cash
+    noncash_reduction_review = sum(
+        max(values[asset] - target_values[asset], 0.0)
+        for asset in ASSET_CLASSES if asset != "cash"
+    ) if actionable and triggered_assets else 0.0
+
+    if not actionable:
+        sequence_status = "blocked"
+        sequence_message = (
+            blocked_reason
+            or "분류·환율·점검 조건을 모두 확인하기 전에는 자금 이동 순서를 만들지 않아요."
+        )
+    elif not triggered_assets:
+        sequence_status = "within_band"
+        sequence_message = (
+            f"모든 자산군이 목표에서 {threshold_pct:g}%p 미만이라 이번 분기에는 "
+            "자금 이동을 제안하지 않아요."
+        )
+    elif cash_deployment > 0 and noncash_reduction_review > 0:
+        sequence_status = "review"
+        sequence_message = (
+            f"1단계로 목표 현금 {target_values['cash']:,.0f}원을 남기고 초과 현금 "
+            f"{cash_deployment:,.0f}원을 가장 부족한 자산군부터 배분해요. 그래도 남는 목표 차이는 "
+            f"2단계에서 비현금 과다 자산 {noncash_reduction_review:,.0f}원 축소를 검토해요."
+        )
+    elif cash_deployment > 0:
+        sequence_status = "review"
+        sequence_message = (
+            f"목표 현금 {target_values['cash']:,.0f}원을 남긴 초과 현금 "
+            f"{cash_deployment:,.0f}원만 부족 자산군에 배분하면 돼요. 비현금 자산 매도 검토는 없어요."
+        )
+    else:
+        sequence_status = "review"
+        sequence_message = (
+            f"사용할 초과 현금이 없어 비현금 과다 자산 {noncash_reduction_review:,.0f}원 축소를 "
+            "먼저 검토한 뒤 부족 자산군으로 옮겨요."
+        )
+
     suggestions: list[dict[str, Any]] = []
-    if actionable:
+    if actionable and triggered_assets:
         for asset in ASSET_CLASSES:
-            diff = current_weights[asset] - target_weights[asset]
-            if abs(diff) + 1e-9 < threshold_pct:
+            diff = differences[asset]
+            amount = abs(values[asset] - target_values[asset])
+            if amount <= 1e-9:
                 continue
-            primary = next((i for i in INSTRUMENTS if i["asset_class"] == asset and i["primary"]), None)
+            primary = next(
+                (i for i in INSTRUMENTS if i["asset_class"] == asset and i["primary"]),
+                None,
+            )
+            if asset == "cash" and diff > 0:
+                action = "DEPLOY"
+                cash_first_amount = amount
+                after_cash_amount = 0.0
+                reason = (
+                    f"목표 현금 {target_values['cash']:,.0f}원을 남기고 초과분을 "
+                    "1단계 부족 자산군 재원으로 사용해요."
+                )
+            elif diff > 0:
+                action = "REDUCE"
+                cash_first_amount = 0.0
+                after_cash_amount = amount
+                reason = (
+                    f"{ASSET_LABELS[asset]} 비중이 목표보다 {abs(diff):.1f}%p 높아요. "
+                    "초과 현금을 먼저 배분한 뒤 2단계에서 축소를 검토해요."
+                )
+            else:
+                action = "INCREASE"
+                cash_first_amount = cash_allocations[asset]
+                after_cash_amount = max(amount - cash_first_amount, 0.0)
+                sources: list[str] = []
+                if cash_first_amount > 1e-9:
+                    sources.append(f"초과 현금 {cash_first_amount:,.0f}원")
+                if after_cash_amount > 1e-9:
+                    sources.append(f"과다 자산 축소 후 {after_cash_amount:,.0f}원")
+                reason = (
+                    f"{ASSET_LABELS[asset]} 비중이 목표보다 {abs(diff):.1f}%p 낮아요. "
+                    + (" + ".join(sources) if sources else "부족분을 확인해요.")
+                    + "을 참고해요."
+                )
             suggestions.append({
                 "asset_class": asset,
                 "current_pct": current_weights[asset],
                 "target_pct": target_weights[asset],
                 "diff_pct": diff,
-                "action": "REDUCE" if diff > 0 else "INCREASE",
-                "amount_krw": abs(diff) / 100 * total_value,
+                "action": action,
+                "amount_krw": amount,
+                "cash_first_amount_krw": cash_first_amount,
+                "after_cash_amount_krw": after_cash_amount,
+                "threshold_triggered": asset in triggered_assets,
                 "preferred_symbol": primary["symbol"] if primary and diff < 0 else None,
-                "reason": (
-                    f"{ASSET_LABELS[asset]} 비중이 목표보다 {abs(diff):.1f}%p "
-                    f"{'높아요' if diff > 0 else '낮아요'}."
-                ),
+                "reason": reason,
             })
         suggestions.sort(key=lambda row: abs(row["diff_pct"]), reverse=True)
+
+    rebalance_sequence = {
+        "status": sequence_status,
+        "threshold_pct": float(threshold_pct),
+        "triggered_assets": triggered_assets,
+        "full_target_rebalance_after_trigger": True,
+        "target_cash_reserve_krw": target_values["cash"],
+        "excess_cash_krw": excess_cash,
+        "cash_deployment_krw": cash_deployment,
+        "noncash_reduction_review_krw": noncash_reduction_review,
+        "message": sequence_message,
+    }
 
     return {
         "actionable": actionable,
@@ -7234,6 +7354,7 @@ def analyze_account(
         "current_weights": current_weights,
         "target_weights": target_weights,
         "suggestions": suggestions,
+        "rebalance_sequence": rebalance_sequence,
         "unclassified": unclassified,
         "excluded_symbols": excluded_symbols,
         "concentration_guard": concentration_guard,
@@ -7241,7 +7362,7 @@ def analyze_account(
         "note": (
             blocked_reason
             if not can_rebalance and blocked_reason
-            else "가용 현금의 목표 비중을 먼저 남기고 부족한 자산군에 배분한 뒤, 필요한 경우에만 과다 자산군 축소를 검토하세요."
+            else sequence_message
         ),
     }
 

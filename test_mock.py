@@ -640,6 +640,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
+    assert methodology["rebalancing"]["trigger_scope"] == "any_asset_at_or_above_threshold"
+    assert methodology["rebalancing"]["rebalance_scope_after_trigger"] == "all_nonzero_target_gaps"
+    assert methodology["rebalancing"]["noncash_reduction_only_after_excess_cash"] is True
     assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
     assert methodology["account"]["pilot"]["early_loss_checkpoint_supported"] is True
@@ -708,11 +711,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m14-")
+    assert methodology_fingerprint.startswith("m15-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c14-")
+    assert core_methodology_fingerprint.startswith("c15-")
     assert pilot_methodology_fingerprint.startswith("pm16-")
-    assert policy_fingerprint.startswith("v14-")
+    assert policy_fingerprint.startswith("v15-")
     assert pilot_fingerprint.startswith("p16-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -2541,6 +2544,68 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert len(drift["suggestions"]) == 2
     assert all(abs(abs(row["diff_pct"]) - 5) < 1e-9 for row in drift["suggestions"])
+    assert drift["rebalance_sequence"]["status"] == "review"
+    assert drift["rebalance_sequence"]["triggered_assets"] == ["equity", "cash"]
+
+    # 어느 한 자산군이 임계값을 넘으면 전체 목표 차이를 계산하되, 현금을 먼저 쓴다.
+    cash_first = portfolio.analyze_account(
+        [
+            {"symbol": "VT", "quantity": "60", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "BND", "quantity": "15", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "IAU", "quantity": "10", "lastPrice": "1", "currency": "KRW"},
+        ],
+        15, 0, None, target, threshold_pct=5,
+    )
+    cash_plan = cash_first["rebalance_sequence"]
+    assert cash_plan["triggered_assets"] == ["equity", "bond", "gold", "cash"]
+    assert cash_plan["target_cash_reserve_krw"] == 10
+    assert cash_plan["cash_deployment_krw"] == 5
+    assert cash_plan["noncash_reduction_review_krw"] == 10
+    by_asset = {row["asset_class"]: row for row in cash_first["suggestions"]}
+    assert by_asset["cash"]["action"] == "DEPLOY"
+    assert by_asset["cash"]["amount_krw"] == 5
+    assert by_asset["bond"]["cash_first_amount_krw"] == 5
+    assert by_asset["bond"]["after_cash_amount_krw"] == 5
+    assert by_asset["gold"]["cash_first_amount_krw"] == 0
+    assert by_asset["gold"]["after_cash_amount_krw"] == 5
+    assert by_asset["equity"]["action"] == "REDUCE"
+    assert sum(
+        row["cash_first_amount_krw"] for row in cash_first["suggestions"]
+        if row["action"] == "INCREASE"
+    ) == cash_plan["cash_deployment_krw"]
+    assert sum(
+        row["after_cash_amount_krw"] for row in cash_first["suggestions"]
+        if row["action"] == "INCREASE"
+    ) == cash_plan["noncash_reduction_review_krw"]
+    assert sum(
+        row["amount_krw"] for row in cash_first["suggestions"]
+        if row["action"] == "REDUCE"
+    ) == cash_plan["noncash_reduction_review_krw"]
+
+    # 단 하나가 5%p에 닿아도 나머지 5%p 미만 상대편까지 목표 복귀 금액에 포함한다.
+    full_target = portfolio.analyze_account(
+        [
+            {"symbol": "VT", "quantity": "56", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "BND", "quantity": "21", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "IAU", "quantity": "14", "lastPrice": "1", "currency": "KRW"},
+        ],
+        9, 0, None, target, threshold_pct=5,
+    )
+    assert full_target["rebalance_sequence"]["triggered_assets"] == ["equity"]
+    assert {row["asset_class"] for row in full_target["suggestions"]} == {
+        "equity", "bond", "gold", "cash",
+    }
+
+    within_band = portfolio.analyze_account(
+        [
+            {"symbol": "VT", "quantity": "54", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "BND", "quantity": "22", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "IAU", "quantity": "14", "lastPrice": "1", "currency": "KRW"},
+        ],
+        10, 0, None, target, threshold_pct=5,
+    )
+    assert within_band["suggestions"] == []
+    assert within_band["rebalance_sequence"]["status"] == "within_band"
 
     unknown = portfolio.analyze_account(
         [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
