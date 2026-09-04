@@ -3891,6 +3891,23 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     assert set(refreshed.json()["policy_diagnostics"]) == set(portfolio.RISK_LEVELS)
     assert refreshed.json()["policy_diagnostics"]["moderate"]["baseline"]["turnover_pct"] == 0
 
+    with tempfile.TemporaryDirectory() as td:
+        cache_path = cache.save_candles("VT", "1d", rising, cache_dir=td)
+        previous_cache = cache_path.read_bytes()
+        future_only = [{
+            "timestamp": f"{date.today().isoformat()}T09:00:00+09:00",
+            "closePrice": 200,
+        }]
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
+             mock.patch.object(appmod, "get_client", return_value=object()), \
+             mock.patch.object(market, "get_all_candles", return_value=future_only), \
+             mock.patch.object(cache, "save_candles", wraps=cache.save_candles) as save_invalid:
+            rejected_refresh = TestClient(appmod.app).post("/api/portfolio-market/refresh")
+        assert rejected_refresh.status_code == 400
+        assert "기존 캐시를 유지" in rejected_refresh.json()["detail"]
+        save_invalid.assert_not_called()
+        assert cache_path.read_bytes() == previous_cache
+
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
     with mock.patch.object(

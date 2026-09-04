@@ -4657,6 +4657,24 @@ def test_cache_load_reads_existing_file_without_client():
     print("✅ cache.load_candles: 캐시 파일이 있으면 client 없이도 오프라인으로 읽음 OK")
 
 
+def test_cache_atomic_save_preserves_previous_file_on_serialization_failure():
+    bars = _cyclic_bars(n=30)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = cache.save_candles("ATOMIC", "1d", bars, cache_dir=tmpdir)
+        original = path.read_bytes()
+        try:
+            cache.save_candles(
+                "ATOMIC", "1d", [{"closePrice": object()}], cache_dir=tmpdir,
+            )
+            raise AssertionError("직렬화 실패가 기존 정상 캐시를 덮으면 안 돼요")
+        except TypeError:
+            pass
+        assert path.read_bytes() == original
+        assert cache.load_candles(None, "ATOMIC", need=30, cache_dir=tmpdir) == bars
+        assert list(Path(tmpdir).glob(".ATOMIC_1d.json.*.tmp")) == []
+    print("✅ cache.save_candles: 실패 시 이전 캐시 보존 + 원자 교체 OK")
+
+
 def test_cache_load_fetches_and_saves_when_missing():
     bars = _cyclic_bars(n=50)
     c = make_client()
@@ -5694,6 +5712,7 @@ if __name__ == "__main__":
     test_ws_dispatch_handles_error_frame_and_bad_json()
     test_offline_evaluation_fixture()
     test_cache_load_reads_existing_file_without_client()
+    test_cache_atomic_save_preserves_previous_file_on_serialization_failure()
     test_cache_load_fetches_and_saves_when_missing()
     test_cache_load_raises_on_insufficient_candles()
     test_cache_load_refresh_forces_refetch()

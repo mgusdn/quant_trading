@@ -2193,6 +2193,12 @@ def api_portfolio_market_refresh() -> dict[str, Any]:
         candles = market.get_all_candles(get_client(), "VT", interval="1d", limit=400)
         if not candles:
             raise RuntimeError("VT 일봉을 받지 못했어요.")
+        market_regime = portfolio.analyze_market_regime(candles)
+        if market_regime["regime"] == "unavailable":
+            raise ValueError(
+                f"새 VT 일봉으로 유효한 완료월 신호를 만들 수 없어 기존 캐시를 유지했어요. "
+                f"{market_regime['reason']}"
+            )
         cache.save_candles("VT", "1d", candles, cache_dir=CACHE_DIR)
         diagnostics: dict[str, Any] | None
         try:
@@ -2204,7 +2210,7 @@ def api_portfolio_market_refresh() -> dict[str, Any]:
             diagnostics = None
         return {
             "symbol": "VT", "candle_count": len(candles),
-            "market_regime": portfolio.analyze_market_regime(candles),
+            "market_regime": market_regime,
             "policy_diagnostics": diagnostics,
         }
     except Exception as e:  # noqa: BLE001

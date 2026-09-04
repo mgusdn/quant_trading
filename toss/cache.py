@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +27,33 @@ def _cache_path(symbol: str, interval: str, cache_dir: Path | str) -> Path:
     return Path(cache_dir) / f"{symbol}_{interval}.json"
 
 
+def _write_json_atomic(payload: dict[str, Any], path: Path) -> None:
+    """독자가 완성된 이전 파일 또는 완성된 새 파일만 보도록 원자 교체한다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+        directory_descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
 def save_candles(
     symbol: str,
     interval: str,
@@ -32,8 +61,6 @@ def save_candles(
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
 ) -> Path:
     """캔들을 `{"symbol","interval","fetched_at","candles"}` 형태로 캐시 파일에 저장한다."""
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
     path = _cache_path(symbol, interval, cache_dir)
     payload = {
         "symbol": symbol,
@@ -41,7 +68,7 @@ def save_candles(
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "candles": candles,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json_atomic(payload, path)
     return path
 
 
@@ -139,14 +166,12 @@ def save_all_stocks(
     stocks: list[dict[str, Any]],
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
 ) -> Path:
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
     path = _stocks_all_path(cache_dir)
     payload = {
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "stocks": stocks,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json_atomic(payload, path)
     return path
 
 
