@@ -565,7 +565,7 @@ export interface PortfolioAccountObservation {
   external_cash_flows: PortfolioAccountCashFlow[]
   note: string
   data_source: "toss_account_query"
-  observation_role?: "initial_baseline" | "monthly_observation" | "restart_baseline"
+  observation_role?: "initial_baseline" | "monthly_observation" | "restart_baseline" | "loss_checkpoint"
   amendment_history?: PortfolioAccountObservationAmendment[]
 }
 
@@ -573,7 +573,7 @@ export interface PortfolioAccountPilotInterval {
   period_from: string
   period_to: string
   duration_days: number
-  status: "valid" | "invalid" | "gap_restart"
+  status: "valid" | "invalid" | "gap_restart" | "loss_checkpoint"
   return_pct: number | null
   loss_surveillance_return_pct: number | null
   loss_surveillance_qualified: boolean
@@ -651,7 +651,7 @@ export interface PortfolioAccountPilot {
   excluded_cash_flow_valuation_records: number
   pending_cash_flow_valuations: PortfolioPendingCashFlowValuation[]
   intervals: PortfolioAccountPilotInterval[]
-  latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid" | "gap_restart"
+  latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid" | "gap_restart" | "loss_checkpoint"
   return_method: "modified_dietz_or_cash_flow_time_twr"
   research_url: string
   message: string

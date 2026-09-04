@@ -754,6 +754,7 @@ class PortfolioAccountObservationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cash_flows_confirmed: Literal[True]
+    observation_kind: Literal["scheduled", "loss_checkpoint"] = "scheduled"
     external_cash_flows: list[PortfolioExternalCashFlowRequest] = Field(default_factory=list)
     note: str = Field(default="", max_length=200)
 
@@ -1615,7 +1616,7 @@ def api_portfolio_account_cash_flow_valuation(
 def api_portfolio_account_observation(
     request: PortfolioAccountObservationRequest,
 ) -> dict[str, Any]:
-    """서버가 실제 계좌를 조회해 월 관찰을 기록한다.
+    """서버가 실제 계좌를 조회해 표준 월 관찰 또는 조기 손실 체크포인트를 기록한다.
 
     클라이언트가 계좌 평가액을 보낼 수 없게 하고, 사용자는 이전 관찰 후
     외부에서 넣거나 뺀 현금의 날짜·금액만 확인한다. 주문 API는 호출하지 않는다.
@@ -1641,6 +1642,9 @@ def api_portfolio_account_observation(
             and str(item.get("policy_fingerprint") or "") == policy_fingerprint
         ]
         payload = _model_dict(request)
+        observation_kind = str(payload["observation_kind"])
+        if not current_policy_items and observation_kind == "loss_checkpoint":
+            raise ValueError("첫 기록은 손실 체크포인트가 아니라 계좌 기준점으로 남기세요.")
         external_cash_flows = _normalize_portfolio_external_cash_flows(
             payload["external_cash_flows"],
         )
@@ -1659,7 +1663,7 @@ def api_portfolio_account_observation(
 
         account_analysis = _read_complete_portfolio_account(
             saved, allocation["final"],
-            blocked_reason="월 관찰은 기록만 하며 리밸런싱 주문을 만들지 않아요.",
+            blocked_reason="계좌 관찰은 기록만 하며 리밸런싱 주문을 만들지 않아요.",
         )
         total_value = float(account_analysis.get("total_value_krw") or 0)
         current_weights = account_analysis.get("current_weights") or {}
@@ -1691,7 +1695,9 @@ def api_portfolio_account_observation(
             "note": str(payload.get("note") or "").strip(),
             "data_source": "toss_account_query",
             "observation_role": (
-                "initial_baseline" if not current_policy_items else "monthly_observation"
+                "initial_baseline" if not current_policy_items else
+                "loss_checkpoint" if observation_kind == "loss_checkpoint" else
+                "monthly_observation"
             ),
         }
         candidate_analysis = portfolio.analyze_account_pilot(
@@ -1702,7 +1708,7 @@ def api_portfolio_account_observation(
         if (
             current_policy_items
             and candidate_analysis["latest_interval_status"] not in {
-                "valid", "gap_restart",
+                "valid", "gap_restart", "loss_checkpoint",
             }
         ):
             raise ValueError(candidate_analysis["message"])

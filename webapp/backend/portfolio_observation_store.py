@@ -33,7 +33,7 @@ def append(
     observation: dict[str, Any], path: Path | str = DEFAULT_PATH,
     max_entries: int = 600,
 ) -> list[dict[str, Any]]:
-    """관찰을 추가한다. 같은 정책·같은 달은 한 번만 허용한다.
+    """표준 관찰은 같은 정책·같은 달 한 번, 손실 체크포인트는 하루 한 번 허용한다.
 
     입·출금 확인 내용이 포함되므로 나중 스냅샷으로 묵음 덮어쓰지
     않는다. 정책이 바뀌면 같은 달에도 새 기준점을 기록할 수 있다.
@@ -41,16 +41,30 @@ def append(
     if max_entries < 2:
         raise ValueError("max_entries는 2 이상이어야 해요.")
     policy_fingerprint = str(observation.get("policy_fingerprint") or "").strip()
+    recorded_day = str(observation.get("recorded_at") or "")[:10]
     recorded_month = str(observation.get("recorded_at") or "")[:7]
-    if not policy_fingerprint or len(recorded_month) != 7:
+    observation_role = str(observation.get("observation_role") or "monthly_observation")
+    if not policy_fingerprint or len(recorded_day) != 10 or len(recorded_month) != 7:
         raise ValueError("관찰의 정책 지문과 기록 시각이 필요해요.")
+    if observation_role not in {
+        "initial_baseline", "monthly_observation", "restart_baseline", "loss_checkpoint",
+    }:
+        raise ValueError("관찰 역할이 올바르지 않아요.")
     items = load(path)
-    if any(
+    if observation_role == "loss_checkpoint":
+        if any(
+            str(item.get("policy_fingerprint") or "") == policy_fingerprint
+            and str(item.get("recorded_at") or "")[:10] == recorded_day
+            for item in items
+        ):
+            raise ValueError("같은 운용정책의 손실 체크포인트는 하루에 한 번만 기록할 수 있어요.")
+    elif any(
         str(item.get("policy_fingerprint") or "") == policy_fingerprint
         and str(item.get("recorded_at") or "")[:7] == recorded_month
+        and str(item.get("observation_role") or "") != "loss_checkpoint"
         for item in items
     ):
-        raise ValueError("같은 운용정책의 관찰은 한 달에 한 번만 기록할 수 있어요.")
+        raise ValueError("같은 운용정책의 표준 관찰은 한 달에 한 번만 기록할 수 있어요.")
     items.append(observation)
     if len(items) > max_entries:
         items = items[-max_entries:]

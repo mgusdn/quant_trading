@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 9
+ACCOUNT_PILOT_POLICY_VERSION = 11
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -838,6 +838,9 @@ def account_pilot_methodology() -> dict[str, Any]:
         "return_method": "modified_dietz_or_cash_flow_time_twr",
         "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
+        "early_loss_checkpoint_supported": True,
+        "early_loss_checkpoint_counts_as_monthly_return": False,
+        "early_loss_checkpoint_resets_monthly_baseline": True,
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
         "long_gap_treatment": "preserve_as_restart_baseline_without_return",
         "long_gap_return_method": "not_calculated",
@@ -1841,7 +1844,9 @@ def analyze_account_pilot(
             "시간가중 수익률로 바꿔 계산해요. "
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
-            f"미만이어야 큰 비중용 연속 관찰로 셉니다. {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
+            f"미만이어야 큰 비중용 연속 관찰로 셉니다. 최소 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}일 "
+            "전이라도 명시적인 조기 손실 체크포인트는 남길 수 있지만 월간 성과로 세지 않고 그 값에서 "
+            f"다시 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}일을 기다려요. {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
             "넘겨 놓친 구간은 월간 성과와 연속 횟수에서 제외하고 새 기준점으로 복구해요. 다만 "
             "확인된 입·출금으로 끝점 수익률을 계산할 수 있으면 손실감시에만 보존하고, 큰 입·출금의 "
             "직전 서버 평가가 없으면 보존하지 않아요. 현금흐름을 신뢰할 수 있게 계산한 모든 구간은 목표비중 "
@@ -1948,8 +1953,11 @@ def analyze_account_pilot(
             min(interval_ceiling_candidates) if interval_ceiling_candidates else None
         )
         duration_days = (end_on - start_on).days
+        loss_checkpoint = str(end.get("observation_role") or "") == "loss_checkpoint"
         gap_restart = duration_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
-        if duration_days < ACCOUNT_PILOT_MIN_INTERVAL_DAYS:
+        if duration_days <= 0:
+            errors.append("새 관찰은 이전 관찰보다 뒤 날짜여야 해요.")
+        elif duration_days < ACCOUNT_PILOT_MIN_INTERVAL_DAYS and not loss_checkpoint:
             errors.append(
                 f"관찰 간격 {duration_days}일은 최소 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}일보다 짧아요."
             )
@@ -2044,7 +2052,7 @@ def analyze_account_pilot(
             "cash_flow_time_twr" if cash_flow_time_valued else
             "modified_dietz_estimate" if loss_surveillance_qualified else None
         )
-        if gap_restart:
+        if gap_restart or loss_checkpoint:
             return_pct = None
         policy_adherent = (
             not start_allocation["error"] and not end_allocation["error"]
@@ -2068,7 +2076,10 @@ def analyze_account_pilot(
             "period_to": end_on.isoformat(),
             "duration_days": duration_days,
             "status": (
-                "invalid" if errors else "gap_restart" if gap_restart else "valid"
+                "invalid" if errors else
+                "gap_restart" if gap_restart else
+                "loss_checkpoint" if loss_checkpoint else
+                "valid"
             ),
             "return_pct": return_pct,
             "loss_surveillance_return_pct": loss_surveillance_return_pct,
@@ -2087,7 +2098,7 @@ def analyze_account_pilot(
             "cash_flow_time_valued": cash_flow_time_valued,
             "cash_flow_valuation_count": int(cash_flow_time_result["valuation_count"]),
             "return_method": (
-                "not_calculated" if gap_restart else
+                "not_calculated" if gap_restart or loss_checkpoint else
                 "cash_flow_time_twr" if cash_flow_time_valued else
                 "modified_dietz_estimate"
             ),
@@ -2105,7 +2116,13 @@ def analyze_account_pilot(
                     if loss_surveillance_return_pct is not None else
                     "넘어 이번 구간 수익률을 제외하고 종료 계좌값을 새 기준점으로 사용해요."
                 )
-                if gap_restart else None
+                if gap_restart else
+                (
+                    "요청한 조기 손실 체크포인트예요. 끝점 수익률은 손실감시에만 보존하고 "
+                    f"월간 성과와 연속 횟수는 세지 않아요. 이 값에서 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}일 "
+                    "이후의 표준 관찰부터 새 연속 구간을 시작해요."
+                    if loss_checkpoint else None
+                )
             ),
             "policy_adherent": policy_adherent,
             "start_max_deviation_pct": start_allocation["max_deviation_pct"],
@@ -2280,6 +2297,12 @@ def analyze_account_pilot(
             f"{latest_interval['gross_cash_flow_pct']:.1f}%로 내부 큰 현금흐름 기준 "
             f"{large_cash_flow_pct:.1f}% 이상이에요. 모든 입·출금 직전의 서버 계좌 평가액이 "
             "없어 Modified Dietz 추정치는 참고로만 남기고 큰 비중용 연속 관찰은 다시 시작해요."
+        )
+    elif latest_interval_status == "loss_checkpoint":
+        status = "observing"
+        message = str(
+            latest_interval.get("measurement_break_reason")
+            or "조기 손실 체크포인트를 손실감시에만 보존했어요."
         )
     elif loss_exceeded:
         status = "loss_limit_exceeded"

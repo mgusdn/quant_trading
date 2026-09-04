@@ -597,6 +597,8 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
     assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
+    assert methodology["account"]["pilot"]["early_loss_checkpoint_supported"] is True
+    assert methodology["account"]["pilot"]["early_loss_checkpoint_counts_as_monthly_return"] is False
     assert (
         methodology["account"]["pilot"]["long_gap_treatment"]
         == "preserve_as_restart_baseline_without_return"
@@ -627,9 +629,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm9-")
+    assert pilot_methodology_fingerprint.startswith("pm11-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p9-")
+    assert pilot_fingerprint.startswith("p11-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5108,6 +5110,47 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert resumed["intervals"][0]["status"] == "gap_restart"
     assert resumed["intervals"][1]["status"] == "valid"
     assert abs(resumed["intervals"][1]["return_pct"] - 1) < 1e-9
+
+    early_loss_checkpoint_observations = [
+        gap_recovery[0],
+        {
+            **gap_recovery[1],
+            "recorded_at": "2025-08-10T09:00:00+09:00",
+            "observation_role": "loss_checkpoint",
+            "total_value_krw": 8_000_000,
+        },
+    ]
+    early_loss_checkpoint = portfolio.analyze_account_pilot(
+        early_loss_checkpoint_observations, policy_id,
+        declared_loss_ceiling_pct=10,
+        as_of=date(2025, 8, 11),
+    )
+    assert early_loss_checkpoint["status"] == "observing"
+    assert early_loss_checkpoint["latest_interval_status"] == "loss_checkpoint"
+    assert early_loss_checkpoint["current_interval_streak"] == 0
+    assert early_loss_checkpoint["valid_intervals"] == 0
+    assert early_loss_checkpoint["loss_surveillance_intervals"] == 1
+    assert early_loss_checkpoint["intervals"][0]["return_pct"] is None
+    assert early_loss_checkpoint["intervals"][0]["return_method"] == "not_calculated"
+    assert early_loss_checkpoint["intervals"][0]["loss_surveillance_return_pct"] == -20
+    assert early_loss_checkpoint["intervals"][0]["loss_surveillance_qualified"] is True
+    assert early_loss_checkpoint["current_policy_loss_breach"] is True
+    assert early_loss_checkpoint["max_drawdown_pct"] == 20
+    assert "조기 손실 체크포인트" in early_loss_checkpoint["message"]
+
+    checkpoint_resumed = portfolio.analyze_account_pilot([
+        *early_loss_checkpoint_observations,
+        {
+            **observations[2],
+            "recorded_at": "2025-09-01T09:00:00+09:00",
+            "total_value_krw": 8_080_000,
+            "external_cash_flows": [],
+        },
+    ], policy_id, declared_loss_ceiling_pct=10, required_intervals=1,
+       as_of=date(2025, 9, 2))
+    assert checkpoint_resumed["status"] == "loss_limit_exceeded"
+    assert checkpoint_resumed["current_interval_streak"] == 1
+    assert checkpoint_resumed["current_policy_loss_breach"] is True
 
     too_early = portfolio.analyze_account_pilot([
         gap_recovery[0],

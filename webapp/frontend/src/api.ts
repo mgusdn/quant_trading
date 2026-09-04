@@ -134,6 +134,7 @@ export const api = {
     }),
   recordPortfolioAccountObservation: (value: {
     cash_flows_confirmed: true
+    observation_kind: "scheduled" | "loss_checkpoint"
     external_cash_flows: PortfolioAccountCashFlow[]
     note: string
   }) => postJson<{

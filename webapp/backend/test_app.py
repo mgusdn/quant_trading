@@ -553,12 +553,27 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
             assert "한 달에 한 번" in str(exc)
         else:
             raise AssertionError("같은 정책·같은 달 관찰을 덮어쓰면 안 됩니다.")
+        checkpoint = {
+            **first,
+            "recorded_at": "2026-08-10T09:00:00+09:00",
+            "observation_role": "loss_checkpoint",
+        }
+        items = portfolio_observation_store.append(checkpoint, path=path)
+        assert len(items) == 2 and items[-1] == checkpoint
+        try:
+            portfolio_observation_store.append({
+                **checkpoint, "recorded_at": "2026-08-10T17:00:00+09:00",
+            }, path=path)
+        except ValueError as exc:
+            assert "하루에 한 번" in str(exc)
+        else:
+            raise AssertionError("같은 날 손실 체크포인트를 중복 기록하면 안 됩니다.")
         items = portfolio_observation_store.append({
             **first,
             "recorded_at": "2026-08-25T09:00:00+09:00",
             "policy_fingerprint": "v10-new-policy",
         }, path=path)
-        assert len(items) == 2
+        assert len(items) == 3
         items, amended = portfolio_observation_store.amend_external_cash_flows(
             first["recorded_at"], first["policy_fingerprint"],
             [{"occurred_on": "2026-08-01", "amount_krw": 100_000}],
@@ -581,7 +596,7 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
             assert "다른 입·출금" in str(exc)
         else:
             raise AssertionError("같은 값으로 감사이력을 부풀리면 안 됩니다.")
-    print("✅ portfolio_observation_store: 0600·월 덮어쓰기 방지·입출금 정정 감사이력 OK")
+    print("✅ portfolio_observation_store: 0600·월 관찰/일일 체크포인트 중복 방지·입출금 정정 감사이력 OK")
 
 
 def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks():
@@ -593,7 +608,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p9-current",
+            "policy_fingerprint": "p11-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1161,6 +1176,14 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
+        checkpoint_without_baseline = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "observation_kind": "loss_checkpoint",
+                "external_cash_flows": [],
+            },
+        )
         spoofed_ceiling = TestClient(appmod.app).post(
             "/api/portfolio-account-observation",
             json={
@@ -1184,6 +1207,8 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
             },
         )
     assert baseline.status_code == 200, baseline.text
+    assert checkpoint_without_baseline.status_code == 400
+    assert "첫 기록은 손실 체크포인트가 아니라" in checkpoint_without_baseline.json()["detail"]
     assert spoofed_ceiling.status_code == 422
     body = baseline.json()
     assert body["observation"]["schema_version"] == 3
@@ -1210,6 +1235,93 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert "0이 아닌" in zero_flow.json()["detail"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-account-observation: 서버 계좌값 기준점 + 주문 미호출 OK")
+
+
+def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders():
+    profile = _portfolio_profile(experience_level="over_3y")
+    level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
+    target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
+    baseline_on = date.today() - timedelta(days=10)
+    observations = [{
+        "schema_version": 3,
+        "recorded_at": f"{baseline_on.isoformat()}T09:00:00+09:00",
+        "policy_fingerprint": pilot_fingerprint,
+        "total_value_krw": 10_000_000,
+        "values_krw": {
+            "equity": 8_000_000, "bond": 1_000_000,
+            "gold": 500_000, "cash": 500_000,
+        },
+        "weights_pct": dict(target),
+        "target_weights_pct": dict(target),
+        "max_deviation_pct": 0,
+        "declared_loss_ceiling_pct": None,
+        "loss_budget_ceiling_pct": 20,
+        "effective_loss_ceiling_pct": 20,
+        "cash_flows_confirmed": True,
+        "external_cash_flows": [],
+        "data_source": "toss_account_query",
+        "observation_role": "initial_baseline",
+    }]
+
+    def append_observation(value):
+        observations.append(value)
+        return list(observations)
+
+    holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "56", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "7", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "3.5", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+    ]}
+
+    def buying_power(_client, currency):
+        return 350_000 if currency == "KRW" else 0
+
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_observation_store, "load", side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "append", side_effect=append_observation,
+         ), \
+         mock.patch.object(portfolio_cash_flow_valuation_store, "load", return_value=[]), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "observation_kind": "loss_checkpoint",
+                "external_cash_flows": [],
+                "note": "급락 조기 확인",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["observation"]["observation_role"] == "loss_checkpoint"
+    assert body["account_pilot"]["latest_interval_status"] == "loss_checkpoint"
+    assert body["account_pilot"]["status"] == "observing"
+    assert body["account_pilot"]["current_interval_streak"] == 0
+    assert body["account_pilot"]["loss_surveillance_intervals"] == 1
+    assert body["account_pilot"]["intervals"][0]["return_pct"] is None
+    assert body["account_pilot"]["intervals"][0]["loss_surveillance_return_pct"] == -30
+    assert body["account_pilot"]["current_policy_loss_breach"] is True
+    assert body["account_pilot"]["loss_breach_drawdown_pct"] == 30
+    create_order.assert_not_called()
+    print("✅ 조기 손실 체크포인트: 20일 전 낙폭 보존·월간 미집계·주문 미호출 OK")
 
 
 def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
@@ -1672,7 +1784,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm9-")
+    assert body["methodology_fingerprint"].startswith("pm11-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["latest_amendment_count"] == 1
@@ -3471,6 +3583,7 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_collects_missing_symbols()
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
+    test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders()
     test_portfolio_cash_flow_valuation_links_large_flow_without_orders()
     test_portfolio_cash_flow_valuation_requires_current_baseline()
     test_portfolio_account_observation_recovers_stale_gap_as_new_baseline()

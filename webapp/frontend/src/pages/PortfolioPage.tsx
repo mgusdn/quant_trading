@@ -677,7 +677,9 @@ export function PortfolioPage() {
     }
   }
 
-  const recordAccountObservation = async () => {
+  const recordAccountObservation = async (
+    observationKind: "scheduled" | "loss_checkpoint",
+  ) => {
     if (!observationFlowsConfirmed) {
       setError("이전 관찰 후의 모든 외부 입·출금을 확인했다고 표시하세요.")
       return
@@ -694,6 +696,7 @@ export function PortfolioPage() {
       }
       await api.recordPortfolioAccountObservation({
         cash_flows_confirmed: true,
+        observation_kind: observationKind,
         external_cash_flows: flows,
         note: observationNote.trim(),
       })
@@ -2306,20 +2309,35 @@ export function PortfolioPage() {
                       <span>{plan.account_pilot.status === "baseline_needed"
                         ? "첫 기준점이며 이전 성과 구간이 없음을 확인했어요."
                         : plan.account_pilot.status === "stale"
-                          ? `놓친 ${plan.account_pilot.maximum_interval_days}일 초과 구간의 수익률은 제외하고 오늘 계좌값을 새 기준점으로 사용함을 확인했어요.`
+                          ? `놓친 ${plan.account_pilot.maximum_interval_days}일 초과 구간은 월간 성과에서 제외하고, 계산 가능한 끝점 손실은 감시에 보존한 뒤 오늘 계좌값을 새 기준점으로 사용함을 확인했어요.`
                         : "이전 관찰 후의 모든 외부 입·출금 날짜와 금액을 확인했어요."}</span>
                     </label>
                     <input value={observationNote} maxLength={200} disabled={working}
                       placeholder="선택 메모 · 이번 달의 특이사항"
                       onChange={(event) => setObservationNote(event.target.value)} />
-                    <button className="btn" disabled={working || !observationFlowsConfirmed}
-                      onClick={recordAccountObservation}>
-                      {plan.account_pilot.status === "baseline_needed"
-                        ? "오늘 계좌 기준점 기록"
-                        : plan.account_pilot.status === "stale"
-                          ? "오늘 새 기준점으로 복구"
-                          : "오늘 월 관찰 기록"}
-                    </button>
+                    <div className="btn-row">
+                      <button className="btn" disabled={working || !observationFlowsConfirmed}
+                        onClick={() => recordAccountObservation("scheduled")}>
+                        {plan.account_pilot.status === "baseline_needed"
+                          ? "오늘 계좌 기준점 기록"
+                          : plan.account_pilot.status === "stale"
+                            ? "오늘 새 기준점으로 복구"
+                            : "오늘 월 관찰 기록"}
+                      </button>
+                      {plan.account_pilot.current_policy_observations > 0 && (
+                        <button type="button" className="btn btn-secondary"
+                          disabled={working || !observationFlowsConfirmed}
+                          onClick={() => recordAccountObservation("loss_checkpoint")}>
+                          지금 손실 체크포인트 기록
+                        </button>
+                      )}
+                    </div>
+                    {plan.account_pilot.current_policy_observations > 0 && (
+                      <small className="hint">
+                        조기 체크포인트는 손실감시에만 남고 월간 성과로 세지 않습니다.
+                        다음 표준 관찰은 체크포인트 뒤 {plan.account_pilot.minimum_interval_days}일부터 가능합니다.
+                      </small>
+                    )}
                   </div>
                   <div className="hint account-pilot-boundary">
                     {plan.account_pilot.methodology_note} {plan.account_pilot.guarantee_boundary}{" "}
