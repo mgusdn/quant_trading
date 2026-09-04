@@ -5,9 +5,10 @@ data/cache/ 와 달리 재생성이 안 되는 실제 사용자 상태라서 별
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
+
+from private_json_store import read_private_json, write_private_json
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "watchlist.json"
 
@@ -16,13 +17,12 @@ def load(path: Path | str = DEFAULT_PATH) -> list[dict[str, Any]]:
     path = Path(path)
     if not path.exists():
         return []
-    return json.loads(path.read_text(encoding="utf-8"))
+    return read_private_json(path)
 
 
 def save(items: list[dict[str, Any]], path: Path | str = DEFAULT_PATH) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(items, path)
 
 
 def add(item: dict[str, Any], path: Path | str = DEFAULT_PATH) -> list[dict[str, Any]]:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import stat
 import sys
 import tempfile
 from datetime import date, timedelta
@@ -1030,6 +1031,28 @@ def test_portfolio_store_round_trip_and_review_date():
         path = Path(td) / "profile.json"
         saved = portfolio_store.save(_portfolio_profile(), path)
         assert portfolio_store.load(path) == saved
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+        path.chmod(0o644)
+        assert portfolio_store.load(path) == saved
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+        before_failed_save = path.read_text(encoding="utf-8")
+        try:
+            portfolio_store.save({"not_json": object()}, path)
+            raise AssertionError("JSON 직렬화 실패로 기존 프로필을 덮으면 안 돼요")
+        except TypeError:
+            pass
+        assert path.read_text(encoding="utf-8") == before_failed_save
+        assert list(Path(td).glob(".profile.json.*.tmp")) == []
+
+        symlink_path = Path(td) / "profile-link.json"
+        symlink_path.symlink_to(path)
+        try:
+            portfolio_store.load(symlink_path)
+            raise AssertionError("민감한 저장 파일의 심볼릭은 거부해야 해요")
+        except ValueError as error:
+            assert "일반 파일" in str(error)
         for invalid in (None, {"no_impulse_trades": True}, {
             "no_impulse_trades": 1,
             "protected_funds_untouched": True,

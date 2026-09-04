@@ -5,9 +5,10 @@
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
+
+from private_json_store import read_private_json, write_private_json
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_profile.json"
@@ -22,7 +23,7 @@ def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
     path = Path(path)
     if not path.exists():
         return None
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = read_private_json(path)
     if not isinstance(value, dict):
         raise ValueError("저장된 포트폴리오 프로필 형식이 올바르지 않아요.")
     return value
@@ -30,8 +31,7 @@ def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
 
 def save(profile: dict[str, Any], path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(profile, path)
     return profile
 
 

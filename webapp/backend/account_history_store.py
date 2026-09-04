@@ -12,9 +12,10 @@ watchlist_store.py 와 같은 패턴: 파일 하나에 리스트를 통째로 �
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
+
+from private_json_store import read_private_json, write_private_json
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "account_history.json"
 
@@ -23,13 +24,12 @@ def load(path: Path | str = DEFAULT_PATH) -> list[dict[str, Any]]:
     path = Path(path)
     if not path.exists():
         return []
-    return json.loads(path.read_text(encoding="utf-8"))
+    return read_private_json(path)
 
 
 def save(items: list[dict[str, Any]], path: Path | str = DEFAULT_PATH) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(items, path)
 
 
 def append(
