@@ -3912,6 +3912,21 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
         save_invalid.assert_not_called()
         assert cache_path.read_bytes() == previous_cache
 
+        missing_month = [
+            row for row in rising
+            if not str(row["timestamp"]).startswith("2026-01-")
+        ]
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
+             mock.patch.object(appmod, "get_client", return_value=object()), \
+             mock.patch.object(market, "get_all_candles", return_value=missing_month), \
+             mock.patch.object(cache, "save_candles", wraps=cache.save_candles) as save_gap:
+            rejected_gap = TestClient(appmod.app).post("/api/portfolio-market/refresh")
+        assert rejected_gap.status_code == 400
+        assert "연속되지 않아요" in rejected_gap.json()["detail"]
+        assert "기존 캐시를 유지" in rejected_gap.json()["detail"]
+        save_gap.assert_not_called()
+        assert cache_path.read_bytes() == previous_cache
+
         with mock.patch.object(appmod, "CACHE_DIR", Path(td)):
             cached_regime = appmod._load_market_regime()
         assert cached_regime["regime"] == "risk_on"

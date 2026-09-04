@@ -537,7 +537,42 @@ def test_portfolio_market_regime_uses_completed_months_and_ignores_current_month
         raise AssertionError("유한하지 않은 VT 종가는 거부해야 해요")
     except ValueError as error:
         assert "유한한 값" in str(error)
-    print("✅ portfolio.analyze_market_regime: 완료 월·동일선 중립·유한값 검증 + 오래된 데이터 차단 OK")
+
+    # 개수만 11개라고 충분하지 않다. 최근 11개 완료 월이 실제로 연속되어야 한다.
+    gap_months = [(2025, 9), *months]
+    gap = [
+        {"timestamp": f"{year:04d}-{month:02d}-28T00:00:00+00:00", "closePrice": 100 + i}
+        for i, (year, month) in enumerate(gap_months)
+        if (year, month) != (2026, 3)
+    ]
+    gap_result = portfolio.analyze_market_regime(gap, as_of=date(2026, 9, 4))
+    assert gap_result["regime"] == "unavailable"
+    assert "연속되지 않아요" in gap_result["reason"]
+
+    early_month_end = [dict(row) for row in candles[:-1]]
+    early_month_end[5]["timestamp"] = "2026-03-10T00:00:00+00:00"
+    early_result = portfolio.analyze_market_regime(early_month_end, as_of=date(2026, 9, 4))
+    assert early_result["regime"] == "unavailable"
+    assert "월말 종가로 확인할 수 없어요" in early_result["reason"]
+
+    conflicting_duplicate = [*candles[:-1], {
+        "timestamp": candles[-2]["timestamp"],
+        "closePrice": candles[-2]["closePrice"] + 1,
+    }]
+    try:
+        portfolio.analyze_market_regime(conflicting_duplicate, as_of=date(2026, 9, 4))
+        raise AssertionError("같은 시각의 서로 다른 종가를 임의 선택하면 안 돼요")
+    except ValueError as error:
+        assert "같은 timestamp" in str(error)
+
+    missing_timezone = [dict(row) for row in candles[:-1]]
+    missing_timezone[0]["timestamp"] = "2025-10-28"
+    try:
+        portfolio.analyze_market_regime(missing_timezone, as_of=date(2026, 9, 4))
+        raise AssertionError("시간대 없는 시장 시각을 자동 해석하면 안 돼요")
+    except ValueError as error:
+        assert "시간대" in str(error)
+    print("✅ portfolio.analyze_market_regime: 연속 월·월말 근접·중복·시간대 검증 + 미래 데이터 차단 OK")
 
 
 def test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning():
@@ -561,7 +596,17 @@ def test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning(
     assert result["baseline"]["max_drawdown_pct"] >= 0
     assert result["overlay"]["max_drawdown_pct"] >= 0
     assert "최적화" in result["assumption"]
-    print("✅ portfolio.evaluate_market_overlay: 기본비중 대비 MDD·회전율 별도 비교 + 미래참조 없음 OK")
+
+    incomplete = [
+        row for row in candles
+        if not str(row["timestamp"]).startswith("2025-06-")
+    ]
+    try:
+        portfolio.evaluate_market_overlay(incomplete, "moderate", as_of=date(2026, 3, 4))
+        raise AssertionError("월이 빠진 구간의 성과를 연속 수익률처럼 계산하면 안 돼요")
+    except ValueError as error:
+        assert "연속되지 않아요" in str(error)
+    print("✅ portfolio.evaluate_market_overlay: 연속 월만 MDD·회전율 비교 + 미래참조 없음 OK")
 
 
 def test_portfolio_contribution_policy_and_adherence_history():

@@ -27,6 +27,8 @@ DEFAULT_REBALANCE_COST_BPS = 25.0
 PORTFOLIO_REBALANCE_THRESHOLD_PCT = 5.0
 MARKET_TREND_LOOKBACK_MONTHS = 10
 MARKET_TREND_CONFIRMATION_MONTHS = 2
+# 전략 파라미터가 아니라, '월말 종가'라고 부를 수 있는 자료인지 확인하는 품질 한계다.
+MARKET_MONTH_END_MAX_LAG_DAYS = 7
 MIN_TOTAL_RETURN_EVIDENCE_MONTHS = 120
 MIN_HISTORICAL_GOAL_WINDOWS = 12
 REQUIRED_REVIEW_STREAK = 4
@@ -527,9 +529,12 @@ def target_allocation(risk_level: str, regime: str = "neutral") -> dict[str, Any
 def _parse_timestamp(value: Any) -> datetime:
     raw = str(value or "").replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(raw)
+        parsed = datetime.fromisoformat(raw)
     except ValueError as exc:
         raise ValueError(f"캔들 timestamp 형식이 올바르지 않아요: {value}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"캔들 timestamp에 시간대가 없어요: {value}")
+    return parsed
 
 
 def _previous_month(day: date) -> tuple[int, int]:
@@ -541,15 +546,14 @@ def _trend_position(close: float, average: float) -> str:
     return "above" if close > average else "below" if close < average else "equal"
 
 
-def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = None) -> dict[str, Any]:
-    """완료된 월말 종가와 10개월 SMA 두 번으로 VT 국면을 판정한다.
-
-    진행 중인 달의 캔들은 버리고, 최신 완료 월 데이터가 없으면 오래된 신호를 적용하지 않는다.
-    """
-    as_of = as_of or date.today()
+def _completed_month_ends(
+    candles: list[dict[str, Any]], as_of: date,
+) -> list[tuple[tuple[int, int], datetime, float]]:
+    """완료 월별 마지막 유효 일봉을 만들고 충돌하는 중복 시각은 거부한다."""
     current_month = (as_of.year, as_of.month)
     month_ends: dict[tuple[int, int], tuple[datetime, float]] = {}
-    for candle in sorted(candles, key=lambda c: str(c.get("timestamp", ""))):
+    closes_by_timestamp: dict[datetime, float] = {}
+    for candle in candles:
         timestamp = _parse_timestamp(candle.get("timestamp"))
         key = (timestamp.year, timestamp.month)
         if key >= current_month:
@@ -560,11 +564,55 @@ def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = No
             raise ValueError("VT 캔들의 closePrice 를 숫자로 읽을 수 없어요.") from exc
         if not math.isfinite(close) or close <= 0:
             raise ValueError("VT 종가는 0보다 큰 유한한 값이어야 해요.")
+        duplicate_close = closes_by_timestamp.get(timestamp)
+        if duplicate_close is not None and duplicate_close != close:
+            raise ValueError(
+                f"VT 캔들의 같은 timestamp에 서로 다른 종가가 있어요: {timestamp.isoformat()}"
+            )
+        closes_by_timestamp[timestamp] = close
         prior = month_ends.get(key)
         if prior is None or timestamp > prior[0]:
             month_ends[key] = (timestamp, close)
+    return [(key, *month_ends[key]) for key in sorted(month_ends)]
 
-    ordered = [(key, *month_ends[key]) for key in sorted(month_ends)]
+
+def _month_serial(key: tuple[int, int]) -> int:
+    return key[0] * 12 + key[1] - 1
+
+
+def _consecutive_month_issue(
+    month_ends: list[tuple[tuple[int, int], datetime, float]],
+) -> str | None:
+    for previous, current in zip(month_ends, month_ends[1:]):
+        if _month_serial(current[0]) != _month_serial(previous[0]) + 1:
+            return (
+                f"완료 월이 연속되지 않아요({previous[0][0]}-{previous[0][1]:02d} 다음이 "
+                f"{current[0][0]}-{current[0][1]:02d})."
+            )
+    return None
+
+
+def _month_end_proximity_issue(
+    month_ends: list[tuple[tuple[int, int], datetime, float]],
+) -> str | None:
+    for key, timestamp, _close in month_ends:
+        last_calendar_day = monthrange(key[0], key[1])[1]
+        lag_days = last_calendar_day - timestamp.day
+        if lag_days > MARKET_MONTH_END_MAX_LAG_DAYS:
+            return (
+                f"{key[0]}-{key[1]:02d}의 마지막 일봉이 {timestamp.date().isoformat()}이라 "
+                f"월말에서 {lag_days}일 떨어져 있어 월말 종가로 확인할 수 없어요."
+            )
+    return None
+
+
+def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = None) -> dict[str, Any]:
+    """완료된 월말 종가와 10개월 SMA 두 번으로 VT 국면을 판정한다.
+
+    진행 중인 달의 캔들은 버리고, 최신 완료 월 데이터가 없으면 오래된 신호를 적용하지 않는다.
+    """
+    as_of = as_of or date.today()
+    ordered = _completed_month_ends(candles, as_of)
     expected = _previous_month(as_of)
     if not ordered:
         return _unavailable_regime("VT 월말 데이터가 없어요.")
@@ -579,6 +627,16 @@ def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = No
             f"{MARKET_TREND_LOOKBACK_MONTHS}개월 추세를 "
             f"{MARKET_TREND_CONFIRMATION_MONTHS}번 확인하려면 완료 월 {required_months}개가 "
             f"필요한데 {len(ordered)}개뿐이에요.",
+            data_as_of=ordered[-1][1].date().isoformat(),
+        )
+    signal_months = ordered[-required_months:]
+    quality_issue = (
+        _consecutive_month_issue(signal_months)
+        or _month_end_proximity_issue(signal_months)
+    )
+    if quality_issue:
+        return _unavailable_regime(
+            f"{quality_issue} 시장 조정을 적용하지 않았어요.",
             data_as_of=ordered[-1][1].date().isoformat(),
         )
 
@@ -681,23 +739,7 @@ def evaluate_market_overlay(
     if risk_level not in BASE_ALLOCATIONS:
         raise ValueError(f"risk_level 은 {RISK_LEVELS} 중 하나여야 해요.")
     as_of = as_of or date.today()
-    current_month = (as_of.year, as_of.month)
-    by_month: dict[tuple[int, int], tuple[datetime, float]] = {}
-    for candle in sorted(candles, key=lambda c: str(c.get("timestamp", ""))):
-        timestamp = _parse_timestamp(candle.get("timestamp"))
-        key = (timestamp.year, timestamp.month)
-        if key >= current_month:
-            continue
-        try:
-            close = float(candle["closePrice"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("VT 캔들의 closePrice 를 숫자로 읽을 수 없어요.") from exc
-        if not math.isfinite(close) or close <= 0:
-            raise ValueError("VT 종가는 0보다 큰 유한한 값이어야 해요.")
-        previous = by_month.get(key)
-        if previous is None or timestamp > previous[0]:
-            by_month[key] = (timestamp, close)
-    month_ends = [(key, *by_month[key]) for key in sorted(by_month)]
+    month_ends = _completed_month_ends(candles, as_of)
     minimum_diagnostic_months = (
         MARKET_TREND_LOOKBACK_MONTHS + MARKET_TREND_CONFIRMATION_MONTHS
     )
@@ -706,6 +748,12 @@ def evaluate_market_overlay(
             f"시장 조정 회귀 진단에는 완료 월 {minimum_diagnostic_months}개가 필요한데 "
             f"{len(month_ends)}개뿐이에요."
         )
+    quality_issue = (
+        _consecutive_month_issue(month_ends)
+        or _month_end_proximity_issue(month_ends)
+    )
+    if quality_issue:
+        raise ValueError(f"시장 조정 회귀 진단 자료가 불완전해요: {quality_issue}")
 
     strategic = BASE_ALLOCATIONS[risk_level]
     baseline_curve = [1.0]
