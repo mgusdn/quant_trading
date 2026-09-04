@@ -650,6 +650,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "all_policy_observations_by_server_timestamp"
     )
     assert methodology["account"]["pilot"]["prior_policy_breach_correction_supported"] is True
+    assert methodology["account"]["pilot"]["superseded_breach_calculation_retained"] is True
+    assert (
+        methodology["account"]["pilot"]["superseded_breach_effect"]
+        == "audit_notice_only_not_active_breach"
+    )
     assert (
         methodology["account"]["pilot"]["loss_breach_readiness_precedence"]
         == "blocked_regardless_of_operational_status"
@@ -659,9 +664,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm15-")
+    assert pilot_methodology_fingerprint.startswith("pm16-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p15-")
+    assert pilot_fingerprint.startswith("p16-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5476,8 +5481,8 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert persistent_loss["meets_large_allocation_standard"] is False
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
-    prior_policy_id = "p14-prior-loss-policy"
-    current_policy_id = "p15-current-policy"
+    prior_policy_id = "p15-prior-loss-policy"
+    current_policy_id = "p16-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

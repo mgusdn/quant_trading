@@ -670,7 +670,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p15-current",
+            "policy_fingerprint": "p16-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1799,7 +1799,7 @@ def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
     profile = _portfolio_profile(experience_level="over_3y")
     level = portfolio.assess_profile(profile)["confirmed_risk_level"]
     current_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
-    prior_fingerprint = "p14-prior-correction"
+    prior_fingerprint = "p15-prior-correction"
     target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
     prior_end = date.today() - timedelta(days=30)
     prior_start = prior_end - timedelta(days=30)
@@ -1915,6 +1915,17 @@ def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["prior_policy_loss_breach"] is False
     assert body["account_pilot"]["prior_policy_returns_linked"] is False
+    assert body["account_pilot"]["loss_breach_amendment_records"] == 1
+    assert body["account_pilot"]["superseded_loss_breach"] is True
+    assert body["account_pilot"]["superseded_loss_breach_count"] == 1
+    assert body["account_pilot"]["superseded_worst_breach_drawdown_pct"] == 20
+    assert body["account_pilot"]["superseded_worst_breach_ceiling_pct"] == 10
+    assert body["account_pilot"]["superseded_worst_breach_reason"] == "누락 출금 복원"
+    assert (
+        body["account_pilot"]["superseded_loss_breach_effect"]
+        == "audit_notice_only_not_active_breach"
+    )
+    assert "실제 손실을 확정" in body["account_pilot"]["superseded_loss_breach_note"]
     assert amend.call_args.args[1] == prior_fingerprint
     get_client.assert_not_called()
     create_order.assert_not_called()
@@ -1948,7 +1959,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
             "replacement_external_cash_flows": [],
         }],
     }
-    prior_fingerprint = "p14-export-prior-loss"
+    prior_fingerprint = "p15-export-prior-loss"
     prior_target = dict(target)
     observations = [
         {
@@ -2027,7 +2038,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm15-")
+    assert body["methodology_fingerprint"].startswith("pm16-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"

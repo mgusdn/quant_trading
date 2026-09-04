@@ -650,6 +650,20 @@ export interface PortfolioAccountPilot {
   prior_policy_returns_linked: false
   prior_policy_loss_experience_effect: "warning_only_not_current_policy_performance"
   prior_policy_loss_experience_note: string
+  loss_breach_amendment_records: number
+  invalid_loss_breach_amendment_records: number
+  superseded_loss_breach: boolean
+  superseded_loss_breach_count: number
+  superseded_worst_breach_drawdown_pct: number | null
+  superseded_worst_breach_ceiling_pct: number | null
+  superseded_worst_breach_period_from: string | null
+  superseded_worst_breach_period_to: string | null
+  superseded_worst_breach_policy_fingerprint: string | null
+  superseded_worst_breach_target_recorded_at: string | null
+  superseded_worst_breach_amended_at: string | null
+  superseded_worst_breach_reason: string | null
+  superseded_loss_breach_effect: "audit_notice_only_not_active_breach"
+  superseded_loss_breach_note: string
   max_drawdown_period_from: string | null
   max_drawdown_period_to: string | null
   declared_loss_ceiling_pct: number | null

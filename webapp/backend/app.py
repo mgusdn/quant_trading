@@ -1317,6 +1317,12 @@ def _account_pilot_analysis_from_records(
         **portfolio.summarize_prior_account_loss_experience(
             observations, policy_fingerprint,
         ),
+        **portfolio.summarize_account_loss_amendment_audit(
+            observations,
+            policy_fingerprint,
+            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(profile),
+            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(profile),
+        ),
         **_cash_flow_valuation_summary(
             policy_fingerprint, observations, valuations,
         ),

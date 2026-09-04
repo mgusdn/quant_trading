@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 15
+ACCOUNT_PILOT_POLICY_VERSION = 16
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -893,6 +893,8 @@ def account_pilot_methodology() -> dict[str, Any]:
         "cash_flow_correction_immutable_fields": (
             "account_value_allocation_loss_ceiling"
         ),
+        "superseded_breach_calculation_retained": True,
+        "superseded_breach_effect": "audit_notice_only_not_active_breach",
         "cumulative_return_scope": "current_trailing_qualified_segment",
     }
 
@@ -2581,6 +2583,165 @@ def summarize_prior_account_loss_experience(
             "warning_only_not_current_policy_performance"
         ),
         "prior_policy_loss_experience_note": note,
+    }
+
+
+def summarize_account_loss_amendment_audit(
+    observations: list[dict[str, Any]] | None,
+    current_policy_fingerprint: str,
+    *,
+    declared_loss_ceiling_pct: float | None = None,
+    loss_budget_ceiling_pct: float | None = None,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """정정 전 입력이 만들었던 손실 초과 계산을 별도 감사 알림으로 남긴다.
+
+    현재 정정값이 정책별 활성 판정의 유일한 입력이다. 다만 정정 전 값으로
+    손실 기준 초과가 계산됐다가 정정으로 해소된 경우에는 그 계산이 있었다는
+    사실과 정정 사유를 숨기지 않는다. 이 알림은 실제 손실 확정도, 현재 정책
+    성과도 아니며 큰 비중 준비도를 직접 차단하지 않는다.
+    """
+    current = str(current_policy_fingerprint or "").strip()
+    if not current:
+        raise ValueError("현재 운용정책 지문이 필요해요.")
+    stored = observations if isinstance(observations, list) else []
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in stored:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = str(item.get("policy_fingerprint") or "").strip()
+        if fingerprint:
+            groups.setdefault(fingerprint, []).append(item)
+
+    amendment_records = 0
+    invalid_amendment_records = 0
+    superseded: list[dict[str, Any]] = []
+    for fingerprint in sorted(groups):
+        items = groups[fingerprint]
+        amendments_present = any(item.get("amendment_history") for item in items)
+        if not amendments_present:
+            continue
+        current_analysis = analyze_account_pilot(
+            items,
+            fingerprint,
+            declared_loss_ceiling_pct=(
+                declared_loss_ceiling_pct if fingerprint == current else None
+            ),
+            loss_budget_ceiling_pct=(
+                loss_budget_ceiling_pct if fingerprint == current else None
+            ),
+            required_intervals=1,
+            as_of=as_of,
+        )
+        active_policy_breach = bool(current_analysis["current_policy_loss_breach"])
+        for item_index, item in enumerate(items):
+            history = item.get("amendment_history") or []
+            if not isinstance(history, list):
+                invalid_amendment_records += 1
+                continue
+            for amendment in history:
+                amendment_records += 1
+                if not isinstance(amendment, dict):
+                    invalid_amendment_records += 1
+                    continue
+                previous_flows = amendment.get("previous_external_cash_flows")
+                replacement_flows = amendment.get("replacement_external_cash_flows")
+                amended_at = str(amendment.get("amended_at") or "").strip()
+                reason = str(amendment.get("reason") or "").strip()
+                if (
+                    not isinstance(previous_flows, list)
+                    or not isinstance(replacement_flows, list)
+                    or previous_flows == replacement_flows
+                    or not amended_at
+                    or not reason
+                ):
+                    invalid_amendment_records += 1
+                    continue
+                if active_policy_breach:
+                    # 현재 값에도 초과가 남아 있으면 기존 활성 경고가 더 강한 신호다.
+                    continue
+                variant_items = list(items)
+                variant_items[item_index] = {
+                    **item,
+                    "external_cash_flows": previous_flows,
+                }
+                previous_analysis = analyze_account_pilot(
+                    variant_items,
+                    fingerprint,
+                    declared_loss_ceiling_pct=(
+                        declared_loss_ceiling_pct if fingerprint == current else None
+                    ),
+                    loss_budget_ceiling_pct=(
+                        loss_budget_ceiling_pct if fingerprint == current else None
+                    ),
+                    required_intervals=1,
+                    as_of=as_of,
+                )
+                if not previous_analysis["current_policy_loss_breach"]:
+                    continue
+                drawdown = float(previous_analysis["loss_breach_drawdown_pct"])
+                ceiling = float(previous_analysis["loss_breach_ceiling_pct"])
+                superseded.append({
+                    "policy_fingerprint": fingerprint,
+                    "target_recorded_at": str(item.get("recorded_at") or ""),
+                    "amended_at": amended_at,
+                    "reason": reason,
+                    "drawdown_pct": drawdown,
+                    "ceiling_pct": ceiling,
+                    "exceedance_pct": drawdown - ceiling,
+                    "period_from": previous_analysis["loss_breach_period_from"],
+                    "period_to": previous_analysis["loss_breach_period_to"],
+                })
+
+    worst = (
+        max(
+            superseded,
+            key=lambda row: (row["exceedance_pct"], row["drawdown_pct"]),
+        )
+        if superseded else None
+    )
+    note = (
+        (
+            f"정정 전 입력으로 손실 기준 초과가 계산된 감사이력 {len(superseded)}건이 있어요. "
+            f"가장 큰 기록은 끝점 낙폭 {worst['drawdown_pct']:.1f}%와 당시 기준 "
+            f"{worst['ceiling_pct']:.1f}%였고, {worst['amended_at']}에 ‘{worst['reason']}’ "
+            "사유로 대체됐어요. 현재 정정값에서는 활성 손실 초과가 아니며 실제 손실을 확정하는 "
+            "표시도 아니지만, 원본 내보내기에서 전후 값을 검토할 수 있어요."
+        )
+        if worst is not None else
+        "정정으로 해소된 손실 기준 초과 계산 이력은 확인되지 않았어요."
+    )
+    return {
+        "loss_breach_amendment_records": amendment_records,
+        "invalid_loss_breach_amendment_records": invalid_amendment_records,
+        "superseded_loss_breach": worst is not None,
+        "superseded_loss_breach_count": len(superseded),
+        "superseded_worst_breach_drawdown_pct": (
+            round(float(worst["drawdown_pct"]), 6) if worst is not None else None
+        ),
+        "superseded_worst_breach_ceiling_pct": (
+            round(float(worst["ceiling_pct"]), 6) if worst is not None else None
+        ),
+        "superseded_worst_breach_period_from": (
+            worst["period_from"] if worst is not None else None
+        ),
+        "superseded_worst_breach_period_to": (
+            worst["period_to"] if worst is not None else None
+        ),
+        "superseded_worst_breach_policy_fingerprint": (
+            worst["policy_fingerprint"] if worst is not None else None
+        ),
+        "superseded_worst_breach_target_recorded_at": (
+            worst["target_recorded_at"] if worst is not None else None
+        ),
+        "superseded_worst_breach_amended_at": (
+            worst["amended_at"] if worst is not None else None
+        ),
+        "superseded_worst_breach_reason": (
+            worst["reason"] if worst is not None else None
+        ),
+        "superseded_loss_breach_effect": "audit_notice_only_not_active_breach",
+        "superseded_loss_breach_note": note,
     }
 
 

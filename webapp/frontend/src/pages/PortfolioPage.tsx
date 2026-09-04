@@ -2199,6 +2199,15 @@ export function PortfolioPage() {
                       </span>
                     </div>
                   )}
+                  {plan.account_pilot.superseded_loss_breach && (
+                    <div className="surface-note" style={{ marginTop: 8 }}>
+                      <span className="surface-note-dot" />
+                      <span>
+                        <strong>정정 전 손실 계산 감사:</strong>{" "}
+                        {plan.account_pilot.superseded_loss_breach_note}
+                      </span>
+                    </div>
+                  )}
                   <small className="hint account-pilot-limit">
                     최대낙폭은 기록한 계좌 평가 끝점만 연결한 값입니다. 두 기록 사이의 장중·일중
                     저점은 포착하지 못하므로 실제 낙폭은 더 클 수 있어요.
