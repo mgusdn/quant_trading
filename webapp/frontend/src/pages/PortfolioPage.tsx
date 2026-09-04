@@ -2113,7 +2113,7 @@ export function PortfolioPage() {
                   <div className="account-pilot-metrics">
                     <span><small>연속 유효 구간</small><b>{plan.account_pilot.current_interval_streak}/{plan.account_pilot.required_intervals}</b></span>
                     <span><small>누적 추정 수익률</small><b>{formatReturnPct(plan.account_pilot.cumulative_return_pct)}</b></span>
-                    <span><small>실계좌 손실감시 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
+                    <span><small>관찰 끝점 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
                     <span><small>최신 목표 차이</small><b>{plan.account_pilot.latest_max_deviation_pct === null
                       ? "—" : `${plan.account_pilot.latest_max_deviation_pct.toFixed(1)}%p`}</b></span>
                   </div>
@@ -2153,6 +2153,22 @@ export function PortfolioPage() {
                       </span>
                     </div>
                   )}
+                  {plan.account_pilot.prior_policy_loss_breach && (
+                    <div className="surface-note warning-note" style={{ marginTop: 8 }}>
+                      <span className="surface-note-dot" />
+                      <span>
+                        <strong>이전 정책 손실 경험:</strong>{" "}
+                        {plan.account_pilot.prior_policy_loss_experience_note}
+                        {plan.account_pilot.prior_policy_worst_breach_fingerprint
+                          ? ` 정책 기록 ${plan.account_pilot.prior_policy_worst_breach_fingerprint.slice(-8)}.`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+                  <small className="hint account-pilot-limit">
+                    최대낙폭은 기록한 계좌 평가 끝점만 연결한 값입니다. 두 기록 사이의 장중·일중
+                    저점은 포착하지 못하므로 실제 낙폭은 더 클 수 있어요.
+                  </small>
                   {plan.account_pilot.qualified_policy_segments > 1
                     && plan.account_pilot.current_streak_max_drawdown_pct !== null && (
                     <small className="hint account-pilot-limit">

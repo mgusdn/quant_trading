@@ -634,7 +634,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p12-current",
+            "policy_fingerprint": "p13-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1747,7 +1747,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         asset: float(weight)
         for asset, weight in portfolio.BASE_ALLOCATIONS[level].items()
     }
-    observations = [{
+    current_observation = {
         "schema_version": 1,
         "recorded_at": f"{date.today().isoformat()}T09:00:00+09:00",
         "policy_fingerprint": pilot_fingerprint,
@@ -1765,7 +1765,42 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
             "previous_external_cash_flows": [],
             "replacement_external_cash_flows": [],
         }],
-    }]
+    }
+    prior_fingerprint = "p12-export-prior-loss"
+    prior_target = dict(target)
+    observations = [
+        {
+            "schema_version": 3,
+            "recorded_at": f"{(date.today() - timedelta(days=60)).isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": prior_fingerprint,
+            "total_value_krw": 10_000_000,
+            "weights_pct": prior_target,
+            "target_weights_pct": prior_target,
+            "max_deviation_pct": 0,
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 10,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+            "data_source": "toss_account_query",
+        },
+        {
+            "schema_version": 3,
+            "recorded_at": f"{(date.today() - timedelta(days=30)).isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": prior_fingerprint,
+            "total_value_krw": 8_000_000,
+            "weights_pct": prior_target,
+            "target_weights_pct": prior_target,
+            "max_deviation_pct": 0,
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 10,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": [],
+            "data_source": "toss_account_query",
+        },
+        current_observation,
+    ]
     cash_flow_valuations = [{
         "schema_version": 1,
         "valuation_id": "valuation-export-1",
@@ -1810,9 +1845,18 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm12-")
+    assert body["methodology_fingerprint"].startswith("pm13-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
+    assert body["account_pilot"]["status"] == "observing"
+    assert body["account_pilot"]["prior_policy_loss_breach"] is True
+    assert body["account_pilot"]["prior_policy_loss_breach_count"] == 1
+    assert body["account_pilot"]["prior_policy_worst_breach_drawdown_pct"] == 20
+    assert body["account_pilot"]["prior_policy_returns_linked"] is False
+    assert (
+        body["account_pilot"]["prior_policy_loss_experience_effect"]
+        == "warning_only_not_current_policy_performance"
+    )
     assert body["account_pilot"]["latest_amendment_count"] == 1
     assert len(body["account_pilot"]["pending_cash_flow_valuations"]) == 1
     assert body["import_supported"] is False

@@ -1295,14 +1295,28 @@ def _account_pilot_analysis(
 ) -> dict[str, Any]:
     observations = portfolio_observation_store.load()
     valuations = portfolio_cash_flow_valuation_store.load()
+    return _account_pilot_analysis_from_records(
+        profile, policy_fingerprint, observations, valuations,
+    )
+
+
+def _account_pilot_analysis_from_records(
+    profile: dict[str, Any],
+    policy_fingerprint: str,
+    observations: list[dict[str, Any]],
+    valuations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """현재 정책 성과와 이전 정책 손실 경험을 섞지 않고 한 응답에 묶는다."""
     analysis = portfolio.analyze_account_pilot(
-        observations,
-        policy_fingerprint,
+        observations, policy_fingerprint,
         declared_loss_ceiling_pct=_account_pilot_loss_ceiling(profile),
         loss_budget_ceiling_pct=_account_pilot_budget_ceiling(profile),
     )
     return {
         **analysis,
+        **portfolio.summarize_prior_account_loss_experience(
+            observations, policy_fingerprint,
+        ),
         **_cash_flow_valuation_summary(
             policy_fingerprint, observations, valuations,
         ),
@@ -1464,16 +1478,9 @@ def api_portfolio_account_observations_export() -> Response:
         policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
-        account_pilot = {
-            **portfolio.analyze_account_pilot(
-                items, policy_fingerprint,
-                declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
-                loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
-            ),
-            **_cash_flow_valuation_summary(
-                policy_fingerprint, items, cash_flow_valuations,
-            ),
-        }
+        account_pilot = _account_pilot_analysis_from_records(
+            saved, policy_fingerprint, items, cash_flow_valuations,
+        )
         bundle = {
             "schema_version": 2,
             "exported_at": datetime.now(timezone.utc).astimezone().isoformat(),
@@ -1880,6 +1887,11 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         warnings: list[str] = []
         if market_regime["regime"] == "unavailable":
             warnings.append(market_regime["reason"])
+        if account_pilot.get("prior_policy_loss_breach"):
+            warnings.append(str(
+                account_pilot.get("prior_policy_loss_experience_note")
+                or "이전 정책의 실계좌 손실 기준 초과 기록을 다시 확인하세요."
+            ))
 
         account_analysis: dict[str, Any] | None = None
         account_safety_ready: bool | None = None

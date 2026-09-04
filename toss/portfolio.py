@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 12
+ACCOUNT_PILOT_POLICY_VERSION = 13
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -873,6 +873,14 @@ def account_pilot_methodology() -> dict[str, Any]:
         "measurement_breaks_erase_loss_breach": False,
         "loss_breach_readiness_precedence": (
             "blocked_regardless_of_operational_status"
+        ),
+        "drawdown_observation_boundary": "recorded_endpoints_only",
+        "intraperiod_troughs_captured": False,
+        "prior_policy_loss_experience": (
+            "analyze_each_policy_separately_without_linking_returns"
+        ),
+        "prior_policy_loss_experience_effect": (
+            "persistent_warning_not_current_policy_performance"
         ),
         "cumulative_return_scope": "current_trailing_qualified_segment",
     }
@@ -1856,12 +1864,16 @@ def analyze_account_pilot(
             "최악값은 계속 보존해 손실 위반이 비중 이탈이나 공백으로 사라지지 않게 해요. "
             "각 구간은 시작·종료 관찰 당시 "
             "서버가 저장한 손실 기준과 현재 기준 중 가장 엄격한 값으로 판정하므로, 이후 허용손실이나 "
-            "손실예산을 높여도 이미 확인된 위반은 지워지지 않아요."
+            "손실예산을 높여도 이미 확인된 위반은 지워지지 않아요. 최대낙폭은 기록한 계좌 평가 "
+            "끝점만 연결한 값이라 두 기록 사이의 장중·일중 저점은 포착하지 못하며 실제 낙폭은 더 "
+            "클 수 있어요."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
             "성과가 아니에요. 12개월을 채우거나 과거 수익이 나도 미래 수익·원금·최대손실은 보장되지 않아요."
         ),
+        "drawdown_observation_boundary": "recorded_endpoints_only",
+        "intraperiod_troughs_captured": False,
     }
     if not matching:
         return {
@@ -2424,6 +2436,119 @@ def analyze_account_pilot(
         "intervals": interval_rows,
         "latest_interval_status": latest_interval_status,
         "message": message,
+    }
+
+
+def summarize_prior_account_loss_experience(
+    observations: list[dict[str, Any]] | None,
+    current_policy_fingerprint: str,
+    *,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """이전 정책별 손실 기준 초과를 수익률 연결 없이 별도 보존한다.
+
+    위험등급이나 자산 분류가 바뀌면 현재 정책 성과는 새 기준점부터 다시
+    측정해야 한다. 다만 이전 정책에서 서버가 저장한 손실 기준을 실제 관찰
+    끝점 낙폭이 넘은 사실까지 숨기면 개인의 손실 경험을 과소평가할 수 있다.
+    따라서 정책 지문별로 독립 분석하고, 초과 이력만 현재 파일럿과 분리해
+    경고한다. 서로 다른 정책 사이의 수익률이나 평가액은 절대 연결하지 않는다.
+    """
+    current = str(current_policy_fingerprint or "").strip()
+    if not current:
+        raise ValueError("현재 운용정책 지문이 필요해요.")
+    stored = observations if isinstance(observations, list) else []
+    groups: dict[str, list[dict[str, Any]]] = {}
+    prior_observations = 0
+    for item in stored:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = str(item.get("policy_fingerprint") or "").strip()
+        if not fingerprint or fingerprint == current:
+            continue
+        groups.setdefault(fingerprint, []).append(item)
+        prior_observations += 1
+
+    assessable_groups = 0
+    unassessable_observations = 0
+    breaches: list[dict[str, Any]] = []
+    for fingerprint in sorted(groups):
+        items = groups[fingerprint]
+        has_server_ceiling = False
+        for item in items:
+            snapshot = _account_pilot_loss_ceiling_snapshot(item)
+            if snapshot["error"] or snapshot["effective"] is None:
+                unassessable_observations += 1
+            else:
+                has_server_ceiling = True
+        if not has_server_ceiling:
+            continue
+        assessable_groups += 1
+        analysis = analyze_account_pilot(
+            items,
+            fingerprint,
+            required_intervals=1,
+            as_of=as_of,
+        )
+        if not analysis["current_policy_loss_breach"]:
+            continue
+        drawdown = float(analysis["loss_breach_drawdown_pct"])
+        ceiling = float(analysis["loss_breach_ceiling_pct"])
+        breaches.append({
+            "policy_fingerprint": fingerprint,
+            "drawdown_pct": drawdown,
+            "ceiling_pct": ceiling,
+            "exceedance_pct": drawdown - ceiling,
+            "period_from": analysis["loss_breach_period_from"],
+            "period_to": analysis["loss_breach_period_to"],
+        })
+
+    worst = (
+        max(
+            breaches,
+            key=lambda row: (row["exceedance_pct"], row["drawdown_pct"]),
+        )
+        if breaches else None
+    )
+    if worst is not None:
+        note = (
+            f"이전 정책 {len(breaches)}개에서 손실 기준 초과가 남아 있어요. 가장 큰 초과 기록은 "
+            f"관찰 끝점 낙폭 {worst['drawdown_pct']:.1f}%가 당시 서버 기준 "
+            f"{worst['ceiling_pct']:.1f}%를 넘은 {worst['period_from']}–{worst['period_to']} "
+            "구간이에요. 다른 정책의 수익률과 연결하거나 현재 정책 성과로 판정하지 않지만, 큰 비중 "
+            "결정 전 실제 손실 경험으로 다시 확인하세요."
+        )
+    else:
+        note = (
+            "이전 정책에서 서버가 저장한 손실 기준과 대조 가능한 초과 기록은 확인되지 않았어요. "
+            "관찰 기록이 없거나 끝점 사이 저점을 놓친 경우까지 손실이 없었다는 뜻은 아니에요."
+        )
+    return {
+        "prior_policy_observations": prior_observations,
+        "prior_policy_groups": len(groups),
+        "prior_policy_assessable_groups": assessable_groups,
+        "prior_policy_unassessable_observations": unassessable_observations,
+        "prior_policy_loss_breach": worst is not None,
+        "prior_policy_loss_breach_count": len(breaches),
+        "prior_policy_worst_breach_drawdown_pct": (
+            round(float(worst["drawdown_pct"]), 6) if worst is not None else None
+        ),
+        "prior_policy_worst_breach_ceiling_pct": (
+            round(float(worst["ceiling_pct"]), 6) if worst is not None else None
+        ),
+        "prior_policy_worst_breach_period_from": (
+            worst["period_from"] if worst is not None else None
+        ),
+        "prior_policy_worst_breach_period_to": (
+            worst["period_to"] if worst is not None else None
+        ),
+        "prior_policy_worst_breach_fingerprint": (
+            worst["policy_fingerprint"] if worst is not None else None
+        ),
+        "prior_policy_returns_linked": False,
+        "prior_policy_loss_experience_effect": (
+            "warning_only_not_current_policy_performance"
+        ),
+        "prior_policy_loss_experience_note": note,
     }
 
 

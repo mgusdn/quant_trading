@@ -633,6 +633,20 @@ export interface PortfolioAccountPilot {
   loss_breach_ceiling_pct: number | null
   loss_breach_period_from: string | null
   loss_breach_period_to: string | null
+  prior_policy_observations: number
+  prior_policy_groups: number
+  prior_policy_assessable_groups: number
+  prior_policy_unassessable_observations: number
+  prior_policy_loss_breach: boolean
+  prior_policy_loss_breach_count: number
+  prior_policy_worst_breach_drawdown_pct: number | null
+  prior_policy_worst_breach_ceiling_pct: number | null
+  prior_policy_worst_breach_period_from: string | null
+  prior_policy_worst_breach_period_to: string | null
+  prior_policy_worst_breach_fingerprint: string | null
+  prior_policy_returns_linked: false
+  prior_policy_loss_experience_effect: "warning_only_not_current_policy_performance"
+  prior_policy_loss_experience_note: string
   max_drawdown_period_from: string | null
   max_drawdown_period_to: string | null
   declared_loss_ceiling_pct: number | null
@@ -653,6 +667,8 @@ export interface PortfolioAccountPilot {
   intervals: PortfolioAccountPilotInterval[]
   latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid" | "gap_restart" | "loss_checkpoint"
   return_method: "modified_dietz_or_cash_flow_time_twr"
+  drawdown_observation_boundary: "recorded_endpoints_only"
+  intraperiod_troughs_captured: false
   research_url: string
   message: string
   methodology_note: string

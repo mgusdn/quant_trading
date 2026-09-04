@@ -625,6 +625,15 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["pilot"]["allocation_deviation_erases_loss_breach"] is False
     assert (
+        methodology["account"]["pilot"]["drawdown_observation_boundary"]
+        == "recorded_endpoints_only"
+    )
+    assert methodology["account"]["pilot"]["intraperiod_troughs_captured"] is False
+    assert (
+        methodology["account"]["pilot"]["prior_policy_loss_experience"]
+        == "analyze_each_policy_separately_without_linking_returns"
+    )
+    assert (
         methodology["account"]["pilot"]["loss_breach_readiness_precedence"]
         == "blocked_regardless_of_operational_status"
     )
@@ -633,9 +642,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm12-")
+    assert pilot_methodology_fingerprint.startswith("pm13-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p12-")
+    assert pilot_fingerprint.startswith("p13-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5449,6 +5458,49 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert persistent_loss["max_drawdown_period_to"] == "2024-01-31"
     assert persistent_loss["meets_large_allocation_standard"] is False
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
+
+    prior_policy_id = "p12-prior-loss-policy"
+    current_policy_id = "p13-current-policy"
+    prior_loss_history = [
+        {
+            **historical_ceiling_observations[0],
+            "policy_fingerprint": prior_policy_id,
+        },
+        {
+            **historical_ceiling_observations[1],
+            "policy_fingerprint": prior_policy_id,
+        },
+        {
+            **historical_ceiling_observations[1],
+            "recorded_at": "2025-10-01T09:00:00+09:00",
+            "policy_fingerprint": current_policy_id,
+            "total_value_krw": 8_000_000,
+        },
+    ]
+    prior_experience = portfolio.summarize_prior_account_loss_experience(
+        prior_loss_history,
+        current_policy_id,
+        as_of=date(2025, 10, 2),
+    )
+    assert prior_experience["prior_policy_observations"] == 2
+    assert prior_experience["prior_policy_groups"] == 1
+    assert prior_experience["prior_policy_assessable_groups"] == 1
+    assert prior_experience["prior_policy_loss_breach"] is True
+    assert prior_experience["prior_policy_loss_breach_count"] == 1
+    assert prior_experience["prior_policy_worst_breach_drawdown_pct"] == 20
+    assert prior_experience["prior_policy_worst_breach_ceiling_pct"] == 10
+    assert prior_experience["prior_policy_worst_breach_period_from"] == "2025-08-01"
+    assert prior_experience["prior_policy_worst_breach_period_to"] == "2025-09-01"
+    assert prior_experience["prior_policy_worst_breach_fingerprint"] == prior_policy_id
+    assert prior_experience["prior_policy_returns_linked"] is False
+    assert "현재 정책 성과로 판정하지 않" in prior_experience["prior_policy_loss_experience_note"]
+
+    no_prior_experience = portfolio.summarize_prior_account_loss_experience(
+        prior_loss_history[-1:], current_policy_id,
+    )
+    assert no_prior_experience["prior_policy_loss_breach"] is False
+    assert no_prior_experience["prior_policy_observations"] == 0
+    assert "손실이 없었다는 뜻은 아니" in no_prior_experience["prior_policy_loss_experience_note"]
 
     midnight_kst = portfolio.analyze_account_pilot([
         {
