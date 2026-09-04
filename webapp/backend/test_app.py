@@ -1025,7 +1025,28 @@ def test_portfolio_store_round_trip_and_review_date():
         path = Path(td) / "profile.json"
         saved = portfolio_store.save(_portfolio_profile(), path)
         assert portfolio_store.load(path) == saved
-        reviewed = portfolio_store.mark_reviewed("2026-09-04", path)
+        for invalid in (None, {"no_impulse_trades": True}, {
+            "no_impulse_trades": 1,
+            "protected_funds_untouched": True,
+            "allocation_based_decisions": True,
+        }):
+            try:
+                portfolio_store.mark_reviewed(
+                    "2026-09-03", path, adherence=invalid,
+                )
+                raise AssertionError("불완전하거나 비불리언인 점검값은 거부해야 해요")
+            except ValueError as error:
+                assert "분기 점검" in str(error)
+        assert portfolio_store.load(path) == saved
+
+        reviewed = portfolio_store.mark_reviewed(
+            "2026-09-04", path,
+            adherence={
+                "no_impulse_trades": True,
+                "protected_funds_untouched": True,
+                "allocation_based_decisions": True,
+            },
+        )
         assert reviewed["last_reviewed_at"] == "2026-09-04"
         assert reviewed["review_history"][0]["rules_followed"] is True
         reviewed = portfolio_store.mark_reviewed(
@@ -1043,6 +1064,17 @@ def test_portfolio_store_round_trip_and_review_date():
         assert reviewed["review_history"][0]["baseline_only"] is True
         assert reviewed["review_history"][0]["policy_fingerprint"] == "v1-test-policy"
         assert portfolio_store.load(path)["last_reviewed_at"] == "2026-09-04"
+        reviewed = portfolio_store.mark_reviewed(
+            "2026-12-04", path,
+            adherence={
+                "no_impulse_trades": False,
+                "protected_funds_untouched": True,
+                "allocation_based_decisions": True,
+            },
+            policy_fingerprint="v1-test-policy",
+        )
+        assert reviewed["review_history"][-1]["rules_followed"] is False
+        assert reviewed["last_reviewed_at"] == "2026-12-04"
         before_rejected = portfolio_store.load(path)
         try:
             portfolio_store.mark_reviewed(
@@ -2356,6 +2388,29 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     print("✅ 포트폴리오 시장 수동 갱신 + 분기 점검 완료 기록 OK")
 
 
+def test_portfolio_review_endpoint_requires_explicit_boolean_checks():
+    profile = _portfolio_profile()
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_store, "mark_reviewed") as mark:
+        client = TestClient(appmod.app)
+        responses = [
+            client.post("/api/portfolio-review-completed"),
+            client.post("/api/portfolio-review-completed", json={}),
+            client.post("/api/portfolio-review-completed", json={
+                "no_impulse_trades": True,
+                "protected_funds_untouched": True,
+            }),
+            client.post("/api/portfolio-review-completed", json={
+                "no_impulse_trades": "true",
+                "protected_funds_untouched": True,
+                "allocation_based_decisions": True,
+            }),
+        ]
+    assert all(response.status_code == 422 for response in responses)
+    mark.assert_not_called()
+    print("✅ /api/portfolio-review-completed: 빈·부분·문자열 점검값으로 준수 기록 우회 차단 OK")
+
+
 def test_portfolio_review_endpoint_rejects_records_before_next_quarter():
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
@@ -2442,5 +2497,6 @@ if __name__ == "__main__":
     test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
     test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
+    test_portfolio_review_endpoint_requires_explicit_boolean_checks()
     test_portfolio_review_endpoint_rejects_records_before_next_quarter()
     print("\n모든 웹 백엔드 테스트 통과 🎉")

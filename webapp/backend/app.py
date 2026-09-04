@@ -21,7 +21,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
+from pydantic import BaseModel, Field, StrictBool  # noqa: E402
 
 import account_history_store  # noqa: E402
 import brief  # noqa: E402
@@ -722,9 +722,9 @@ class PortfolioProfileRequest(BaseModel):
 
 
 class PortfolioReviewRequest(BaseModel):
-    no_impulse_trades: bool = True
-    protected_funds_untouched: bool = True
-    allocation_based_decisions: bool = True
+    no_impulse_trades: StrictBool
+    protected_funds_untouched: StrictBool
+    allocation_based_decisions: StrictBool
 
 
 class PortfolioTotalReturnRow(BaseModel):
@@ -1335,10 +1335,10 @@ def api_portfolio_market_refresh() -> dict[str, Any]:
 
 
 @app.post("/api/portfolio-review-completed")
-def api_portfolio_review_completed(req: PortfolioReviewRequest | None = None) -> dict[str, Any]:
+def api_portfolio_review_completed(req: PortfolioReviewRequest) -> dict[str, Any]:
     try:
         reviewed_at = datetime.now(timezone.utc).astimezone().date().isoformat()
-        checks = _model_dict(req) if req is not None else None
+        checks = _model_dict(req)
         current = portfolio_store.load()
         if current is None:
             raise ValueError("먼저 투자 프로필을 저장하세요.")

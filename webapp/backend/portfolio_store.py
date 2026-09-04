@@ -11,6 +11,11 @@ from typing import Any
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_profile.json"
+REQUIRED_ADHERENCE_CHECKS = (
+    "no_impulse_trades",
+    "protected_funds_untouched",
+    "allocation_based_decisions",
+)
 
 
 def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
@@ -40,11 +45,11 @@ def mark_reviewed(
     profile = load(path)
     if profile is None:
         raise ValueError("먼저 투자 프로필을 저장하세요.")
-    checks = adherence or {
-        "no_impulse_trades": True,
-        "protected_funds_untouched": True,
-        "allocation_based_decisions": True,
-    }
+    if not isinstance(adherence, dict) or set(adherence) != set(REQUIRED_ADHERENCE_CHECKS):
+        raise ValueError("분기 점검의 세 가지 운용 규칙을 모두 명시적으로 확인해야 해요.")
+    if any(type(adherence[key]) is not bool for key in REQUIRED_ADHERENCE_CHECKS):
+        raise ValueError("분기 점검 결과는 true 또는 false 값이어야 해요.")
+    checks = {key: adherence[key] for key in REQUIRED_ADHERENCE_CHECKS}
     record = {
         "reviewed_at": reviewed_at,
         **checks,
