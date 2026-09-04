@@ -11,6 +11,8 @@ import random
 import stat
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
@@ -622,7 +624,41 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         else:
             raise AssertionError("저장 상한에서 과거 관찰을 잘라내면 안 됩니다.")
         assert portfolio_observation_store.load(capacity_path) == kept
-    print("✅ portfolio_observation_store: 0600·중복 방지·자동삭제 금지·입출금 정정 감사이력 OK")
+        concurrent_path = Path(tmpdir) / "portfolio_observations_concurrent.json"
+        original_load = portfolio_observation_store.load
+
+        def slow_load(path=concurrent_path):
+            loaded = original_load(path)
+            time.sleep(0.005)
+            return loaded
+
+        concurrent_items = [
+            {
+                "recorded_at": "2026-04-01T09:00:00+09:00",
+                "policy_fingerprint": f"concurrent-{index}",
+                "observation_role": "initial_baseline",
+            }
+            for index in range(16)
+        ]
+        with mock.patch.object(
+            portfolio_observation_store, "load", side_effect=slow_load,
+        ), ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(
+                lambda item: portfolio_observation_store.append(
+                    item, path=concurrent_path,
+                ),
+                concurrent_items,
+            ))
+        loaded_concurrent = original_load(concurrent_path)
+        assert len(loaded_concurrent) == len(concurrent_items)
+        assert {
+            item["policy_fingerprint"] for item in loaded_concurrent
+        } == {
+            item["policy_fingerprint"] for item in concurrent_items
+        }
+        lock_path = concurrent_path.parent / f".{concurrent_path.name}.lock"
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+    print("✅ portfolio_observation_store: 0600·동시쓰기 직렬화·중복 방지·자동삭제 금지·정정 감사이력 OK")
 
 
 def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks():
@@ -634,7 +670,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p13-current",
+            "policy_fingerprint": "p14-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -656,7 +692,27 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             assert "이미 있어요" in str(exc)
         else:
             raise AssertionError("같은 평가 식별자를 중복 저장하면 안 됩니다.")
-    print("✅ portfolio_cash_flow_valuation_store: 0600·재평가 보존·동일 ID 차단 OK")
+        capacity_path = Path(tmpdir) / "portfolio_cash_flow_valuations_capacity.json"
+        portfolio_cash_flow_valuation_store.append(
+            valuation, path=capacity_path, max_entries=2,
+        )
+        portfolio_cash_flow_valuation_store.append(
+            rechecked, path=capacity_path, max_entries=2,
+        )
+        try:
+            portfolio_cash_flow_valuation_store.append({
+                **valuation,
+                "valuation_id": "valuation-3",
+                "recorded_at": "2026-09-05T09:02:00+09:00",
+            }, path=capacity_path, max_entries=2)
+        except ValueError as exc:
+            assert "자동 삭제하지 않습니다" in str(exc)
+        else:
+            raise AssertionError("저장 상한에서 과거 현금흐름 평가를 잘라내면 안 됩니다.")
+        assert portfolio_cash_flow_valuation_store.load(capacity_path) == [
+            valuation, rechecked,
+        ]
+    print("✅ portfolio_cash_flow_valuation_store: 0600·재평가·자동삭제 금지·동일 ID 차단 OK")
 
 
 def test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok():
@@ -1766,7 +1822,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
             "replacement_external_cash_flows": [],
         }],
     }
-    prior_fingerprint = "p12-export-prior-loss"
+    prior_fingerprint = "p13-export-prior-loss"
     prior_target = dict(target)
     observations = [
         {
@@ -1845,7 +1901,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm13-")
+    assert body["methodology_fingerprint"].startswith("pm14-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"

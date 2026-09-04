@@ -604,6 +604,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "append_only_no_automatic_truncation"
     )
     assert (
+        methodology["account"]["pilot"]["cash_flow_valuation_retention"]
+        == "append_only_no_automatic_truncation"
+    )
+    assert (
+        methodology["account"]["pilot"]["audit_write_serialization"]
+        == "thread_lock_and_sidecar_flock"
+    )
+    assert (
+        methodology["account"]["pilot"]["audit_write_durability"]
+        == "file_fsync_atomic_replace_directory_fsync"
+    )
+    assert (
         methodology["account"]["pilot"]["long_gap_treatment"]
         == "preserve_as_restart_baseline_without_return"
     )
@@ -642,9 +654,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm13-")
+    assert pilot_methodology_fingerprint.startswith("pm14-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p13-")
+    assert pilot_fingerprint.startswith("p14-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5459,8 +5471,8 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert persistent_loss["meets_large_allocation_standard"] is False
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
-    prior_policy_id = "p12-prior-loss-policy"
-    current_policy_id = "p13-current-policy"
+    prior_policy_id = "p13-prior-loss-policy"
+    current_policy_id = "p14-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

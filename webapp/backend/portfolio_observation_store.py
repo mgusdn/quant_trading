@@ -1,14 +1,15 @@
 """실계좌 포트폴리오 파일럿 관찰 로컬 저장 — data/portfolio_observations.json.
 
 외부 입·출금과 계좌 평가액은 재생성할 수 없는 민감한 개인 데이터다.
-private_json_store를 통해 소유자 전용 권한(0600)으로 원자적 저장한다.
+private_json_store를 통해 소유자 전용 권한(0600), 원자 교체, 프로세스 간
+쓰기 잠금으로 저장한다.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from private_json_store import read_private_json, write_private_json
+from private_json_store import private_json_lock, read_private_json, write_private_json
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_observations.json"
 
@@ -50,29 +51,31 @@ def append(
         "initial_baseline", "monthly_observation", "restart_baseline", "loss_checkpoint",
     }:
         raise ValueError("관찰 역할이 올바르지 않아요.")
-    items = load(path)
-    if max_entries is not None and len(items) >= max_entries:
-        raise ValueError(
-            f"실계좌 관찰 {max_entries}건 저장 상한에 도달했어요. 기존 손실·감사 기록은 "
-            "자동 삭제하지 않습니다. JSON 전체를 내보낸 뒤 저장 정책을 확인하세요."
-        )
-    if observation_role == "loss_checkpoint":
-        if any(
+    resolved_path = Path(path)
+    with private_json_lock(resolved_path):
+        items = load(resolved_path)
+        if max_entries is not None and len(items) >= max_entries:
+            raise ValueError(
+                f"실계좌 관찰 {max_entries}건 저장 상한에 도달했어요. 기존 손실·감사 기록은 "
+                "자동 삭제하지 않습니다. JSON 전체를 내보낸 뒤 저장 정책을 확인하세요."
+            )
+        if observation_role == "loss_checkpoint":
+            if any(
+                str(item.get("policy_fingerprint") or "") == policy_fingerprint
+                and str(item.get("recorded_at") or "")[:10] == recorded_day
+                for item in items
+            ):
+                raise ValueError("같은 운용정책의 손실 체크포인트는 하루에 한 번만 기록할 수 있어요.")
+        elif any(
             str(item.get("policy_fingerprint") or "") == policy_fingerprint
-            and str(item.get("recorded_at") or "")[:10] == recorded_day
+            and str(item.get("recorded_at") or "")[:7] == recorded_month
+            and str(item.get("observation_role") or "") != "loss_checkpoint"
             for item in items
         ):
-            raise ValueError("같은 운용정책의 손실 체크포인트는 하루에 한 번만 기록할 수 있어요.")
-    elif any(
-        str(item.get("policy_fingerprint") or "") == policy_fingerprint
-        and str(item.get("recorded_at") or "")[:7] == recorded_month
-        and str(item.get("observation_role") or "") != "loss_checkpoint"
-        for item in items
-    ):
-        raise ValueError("같은 운용정책의 표준 관찰은 한 달에 한 번만 기록할 수 있어요.")
-    items.append(observation)
-    save(items, path)
-    return items
+            raise ValueError("같은 운용정책의 표준 관찰은 한 달에 한 번만 기록할 수 있어요.")
+        items.append(observation)
+        save(items, resolved_path)
+        return items
 
 
 def amend_external_cash_flows(
@@ -99,41 +102,43 @@ def amend_external_cash_flows(
     if not isinstance(external_cash_flows, list):
         raise ValueError("정정할 외부 입·출금 목록 형식이 올바르지 않아요.")
 
-    items = load(path)
-    matching_indexes = [
-        index for index, item in enumerate(items)
-        if isinstance(item, dict)
-        and str(item.get("recorded_at") or "") == target_time
-        and str(item.get("policy_fingerprint") or "") == target_policy
-    ]
-    if len(matching_indexes) != 1:
-        raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
-    index = matching_indexes[0]
-    original = items[index]
-    previous_flows = original.get("external_cash_flows") or []
-    if not isinstance(previous_flows, list):
-        raise ValueError("기존 외부 입·출금 목록 형식이 올바르지 않아요.")
-    if previous_flows == external_cash_flows:
-        raise ValueError("기존 기록과 다른 입·출금 내용을 입력하세요.")
-    history = original.get("amendment_history") or []
-    if not isinstance(history, list):
-        raise ValueError("기존 정정 이력 형식이 올바르지 않아요.")
-    if len(history) >= 20:
-        raise ValueError("한 관찰의 정정 이력이 20회에 도달했어요. 원본을 별도로 확인하세요.")
-    updated = {
-        **original,
-        "cash_flows_confirmed": True,
-        "external_cash_flows": external_cash_flows,
-        "amendment_history": [
-            *history,
-            {
-                "amended_at": correction_time,
-                "reason": correction_reason,
-                "previous_external_cash_flows": previous_flows,
-                "replacement_external_cash_flows": external_cash_flows,
-            },
-        ],
-    }
-    items[index] = updated
-    save(items, path)
-    return items, updated
+    resolved_path = Path(path)
+    with private_json_lock(resolved_path):
+        items = load(resolved_path)
+        matching_indexes = [
+            index for index, item in enumerate(items)
+            if isinstance(item, dict)
+            and str(item.get("recorded_at") or "") == target_time
+            and str(item.get("policy_fingerprint") or "") == target_policy
+        ]
+        if len(matching_indexes) != 1:
+            raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
+        index = matching_indexes[0]
+        original = items[index]
+        previous_flows = original.get("external_cash_flows") or []
+        if not isinstance(previous_flows, list):
+            raise ValueError("기존 외부 입·출금 목록 형식이 올바르지 않아요.")
+        if previous_flows == external_cash_flows:
+            raise ValueError("기존 기록과 다른 입·출금 내용을 입력하세요.")
+        history = original.get("amendment_history") or []
+        if not isinstance(history, list):
+            raise ValueError("기존 정정 이력 형식이 올바르지 않아요.")
+        if len(history) >= 20:
+            raise ValueError("한 관찰의 정정 이력이 20회에 도달했어요. 원본을 별도로 확인하세요.")
+        updated = {
+            **original,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": external_cash_flows,
+            "amendment_history": [
+                *history,
+                {
+                    "amended_at": correction_time,
+                    "reason": correction_reason,
+                    "previous_external_cash_flows": previous_flows,
+                    "replacement_external_cash_flows": external_cash_flows,
+                },
+            ],
+        }
+        items[index] = updated
+        save(items, resolved_path)
+        return items, updated

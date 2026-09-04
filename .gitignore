@@ -37,6 +37,9 @@ data/portfolio_observations.json
 # 큰 외부 입·출금 직전 실계좌 평가액 — 시간가중 수익률용 개인 데이터
 data/portfolio_cash_flow_valuations.json
 
+# 원자 교체되는 개인 JSON의 프로세스 간 쓰기 잠금
+data/.*.lock
+
 # 개인 맞춤 포트폴리오 설문·분류·점검일 — 개인 데이터, git 제외
 data/portfolio_profile.json
 
