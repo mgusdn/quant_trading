@@ -1873,6 +1873,41 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert "보장하지 않" in gate["guarantee_boundary"]
     create_order.assert_not_called()
 
+    lagged_evidence = json.loads(json.dumps(evidence))
+    lagged_evidence["rows"] = lagged_evidence["rows"][:-1]
+    lagged_evidence["asset_sources"] = _portfolio_asset_sources(lagged_evidence["rows"])
+    lagged_evidence["market_signal_source"] = _portfolio_market_signal_source(
+        lagged_evidence["rows"],
+    )
+    lagged_evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(
+        lagged_evidence["rows"],
+    )
+    lagged_evidence["provenance_manifest"] = (
+        portfolio.build_total_return_provenance_manifest(lagged_evidence)
+    )
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=lagged_evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        lagged_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert lagged_response.status_code == 200, lagged_response.text
+    lagged_body = lagged_response.json()
+    assert lagged_body["historical_evidence"]["data_quality"] == "sufficient"
+    assert lagged_body["historical_evidence"]["data_lag_months"] == 1
+    assert lagged_body["historical_evidence"]["forward_observation"]["status"] == "stale"
+    assert lagged_body["large_allocation_readiness"]["status"] == "evidence_needed"
+    assert lagged_body["entry_plan_comparison"]["status"] == "locked"
+    assert any(
+        row["id"] == "forward_observation" and row["status"] == "pending"
+        for row in lagged_body["large_allocation_readiness"]["criteria"]
+    )
+    create_order.assert_not_called()
+
     no_baseline_profile = {
         **profile,
         "review_history": [

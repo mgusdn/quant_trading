@@ -880,10 +880,12 @@ export interface PortfolioHistoricalEvidence {
     methodology_note: string
   }
   forward_observation: {
-    status: "baseline_needed" | "insufficient_evidence" | "collecting" | "evaluated"
+    status: "baseline_needed" | "insufficient_evidence" | "collecting" | "stale" | "evaluated"
     required_for_large_allocation: boolean
     meets_large_allocation_standard: boolean
     baseline_recorded_at: string | null
+    latest_completed_month: string | null
+    data_lag_months: number | null
     period_from: string | null
     period_to: string | null
     observation_months: number
@@ -912,7 +914,7 @@ export interface PortfolioHistoricalEvidence {
       max_drawdown_pct: number
     } | null
     policy_guard: {
-      status: "baseline_needed" | "insufficient_evidence" | "collecting" | "over_forward_limits" | "dominated_by_strategic" | "within_forward_limits"
+      status: "baseline_needed" | "insufficient_evidence" | "collecting" | "stale_forward_data" | "over_forward_limits" | "dominated_by_strategic" | "within_forward_limits"
       observed_loss_amount_krw: number | null
       dominated_by_strategic: boolean | null
       message: string

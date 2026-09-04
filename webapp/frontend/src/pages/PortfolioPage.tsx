@@ -1375,6 +1375,8 @@ export function PortfolioPage() {
                       ? "accent" : "warning"}`}>
                       {plan.historical_evidence.forward_observation.meets_large_allocation_standard
                         ? "최소 관찰 문턱 통과"
+                        : plan.historical_evidence.forward_observation.status === "stale"
+                          ? `자료 ${plan.historical_evidence.forward_observation.data_lag_months}개월 지연`
                         : `${plan.historical_evidence.forward_observation.observation_months}/${plan.historical_evidence.forward_observation.minimum_months}개월`}
                     </span>
                   </div>

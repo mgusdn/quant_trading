@@ -1868,6 +1868,8 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "required_for_large_allocation": False,
             "meets_large_allocation_standard": False,
             "baseline_recorded_at": None,
+            "latest_completed_month": None,
+            "data_lag_months": None,
             "period_from": None,
             "period_to": None,
             "observation_months": 0,
@@ -3164,6 +3166,8 @@ def _analyze_forward_observation(
     *,
     baseline_recorded_at: str | None,
     evidence_status: str,
+    latest_completed_month: str,
+    data_lag_months: int,
     signal_prices: list[float] | None,
     investable_assets_krw: int,
     max_loss_budget_krw: int,
@@ -3176,6 +3180,8 @@ def _analyze_forward_observation(
     """현재 정책을 시작한 뒤 새로 완료된 월만 분리해 전진 경로를 재생한다."""
     if minimum_months < 1:
         raise ValueError("minimum_months 는 1 이상이어야 해요.")
+    if data_lag_months < 0:
+        raise ValueError("data_lag_months 는 0 이상이어야 해요.")
 
     methodology_note = (
         "현재 운용정책을 기록한 달의 다음 완료월부터만 별도 관찰했어요. 관찰 첫 달은 당시 "
@@ -3195,6 +3201,8 @@ def _analyze_forward_observation(
             "status": status,
             "meets_large_allocation_standard": False,
             "baseline_recorded_at": baseline,
+            "latest_completed_month": latest_completed_month,
+            "data_lag_months": data_lag_months,
             "period_from": None,
             "period_to": None,
             "observation_months": 0,
@@ -3327,6 +3335,8 @@ def _analyze_forward_observation(
         and dynamic_summary["max_drawdown_pct"] > strategic_summary["max_drawdown_pct"] + 1e-9
     )
     observation_months = len(forward_indices)
+    first_key = parsed_rows[forward_indices[0]][0]
+    last_key = parsed_rows[forward_indices[-1]][0]
 
     if tolerance_exceeded or budget_exceeded:
         reasons = []
@@ -3342,6 +3352,14 @@ def _analyze_forward_observation(
             )
         guard_status = "over_forward_limits"
         message = ", ".join(reasons) + "했어요. 관찰기간이 짧더라도 신규 큰 비중 투입을 보류해요."
+        meets_standard = False
+    elif data_lag_months > 0:
+        guard_status = "stale_forward_data"
+        message = (
+            f"전진 관찰 자료가 {last_key[0]:04d}-{last_key[1]:02d}에서 끝나 최신 완료월 "
+            f"{latest_completed_month}보다 {data_lag_months}개월 늦어요. 최근 채권·금·현금 "
+            "수익까지 추가하기 전에는 큰 비중 투입 근거로 사용하지 않아요."
+        )
         meets_standard = False
     elif observation_months < minimum_months:
         guard_status = "collecting"
@@ -3365,12 +3383,16 @@ def _analyze_forward_observation(
         )
         meets_standard = True
 
-    first_key = parsed_rows[forward_indices[0]][0]
-    last_key = parsed_rows[forward_indices[-1]][0]
     return {
-        "status": "evaluated" if observation_months >= minimum_months else "collecting",
+        "status": (
+            "stale" if data_lag_months > 0
+            else "evaluated" if observation_months >= minimum_months
+            else "collecting"
+        ),
         "meets_large_allocation_standard": meets_standard,
         "baseline_recorded_at": baseline_label,
+        "latest_completed_month": latest_completed_month,
+        "data_lag_months": data_lag_months,
         "period_from": f"{first_key[0]:04d}-{first_key[1]:02d}",
         "period_to": f"{last_key[0]:04d}-{last_key[1]:02d}",
         "observation_months": observation_months,
@@ -4281,6 +4303,8 @@ def analyze_total_return_history(
         strategic_weights,
         baseline_recorded_at=forward_baseline_recorded_at,
         evidence_status=status,
+        latest_completed_month=latest_completed_label,
+        data_lag_months=data_lag_months,
         signal_prices=market_signal_values,
         investable_assets_krw=principal,
         max_loss_budget_krw=loss_budget,

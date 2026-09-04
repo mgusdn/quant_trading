@@ -1150,6 +1150,15 @@ def test_portfolio_forward_observation_uses_only_post_baseline_completed_months(
     assert observed["meets_large_allocation_standard"] is True
     assert observed["strategic"] is not None and observed["dynamic_overlay"] is not None
 
+    stale = analyze(rows[:-2], "2025-06-30")
+    assert stale["status"] == "stale"
+    assert stale["observation_months"] == 12
+    assert stale["period_to"] == "2026-06"
+    assert stale["latest_completed_month"] == "2026-08"
+    assert stale["data_lag_months"] == 2
+    assert stale["policy_guard"]["status"] == "stale_forward_data"
+    assert stale["meets_large_allocation_standard"] is False
+
     collecting = analyze(rows, "2026-02-15")
     assert collecting["status"] == "collecting"
     assert collecting["period_from"] == "2026-03"
