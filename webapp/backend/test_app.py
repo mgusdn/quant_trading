@@ -81,7 +81,9 @@ def _fake_toss_client() -> TossClient:
                            "profitLoss": {"rate": "0.0667"}}],
             }})
         if url.endswith("/api/v1/buying-power"):
-            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+            return FakeResp(200, {"result": {
+                "currency": kw["params"]["currency"], "cashBuyingPower": 500000,
+            }})
         if url.endswith("/api/v1/prices"):
             return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
         if url.endswith("/api/v1/sellable-quantity"):
@@ -2089,7 +2091,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm18-")
+    assert body["methodology_fingerprint"].startswith("pm19-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2952,7 +2954,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m19-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m20-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000

@@ -7,6 +7,7 @@ rate limit: 주문 생성/정정/취소 10회/초, 주문 조회 5회/초, 조�
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from . import market
@@ -22,10 +23,34 @@ def is_kr_symbol(symbol: str) -> bool:
 
 
 def get_buying_power(client: TossClient, currency: str = "KRW") -> float:
-    """현금 기준 매수가능금액. currency: 'KRW' 또는 'USD'."""
-    data = client.get("/api/v1/buying-power", params={"currency": currency}, account=True)
+    """미수 없는 현금 매수가능금액을 요청 통화와 대조해 반환한다."""
+    normalized_currency = str(currency).upper()
+    if normalized_currency not in {"KRW", "USD"}:
+        raise ValueError("currency 는 KRW 또는 USD 여야 해요.")
+    data = client.get(
+        "/api/v1/buying-power",
+        params={"currency": normalized_currency},
+        account=True,
+    )
     result = data.get("result") if isinstance(data, dict) else data
-    return float((result or {}).get("cashBuyingPower", 0))
+    if not isinstance(result, dict):
+        raise RuntimeError("매수가능금액 응답 형식을 확인할 수 없어요.")
+    response_currency = str(result.get("currency") or "").upper()
+    if response_currency != normalized_currency:
+        raise RuntimeError(
+            f"매수가능금액 응답 통화가 요청과 달라요: "
+            f"요청 {normalized_currency}, 응답 {response_currency or '누락'}"
+        )
+    raw_amount = result.get("cashBuyingPower")
+    if isinstance(raw_amount, bool) or raw_amount is None:
+        raise RuntimeError("현금 기반 매수가능금액이 응답에 없어요.")
+    try:
+        amount = float(raw_amount)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("현금 기반 매수가능금액이 숫자가 아니에요.") from exc
+    if not math.isfinite(amount) or amount < 0:
+        raise RuntimeError("현금 기반 매수가능금액은 유한한 0 이상의 값이어야 해요.")
+    return amount
 
 
 def get_sellable_quantity(client: TossClient, symbol: str) -> float:

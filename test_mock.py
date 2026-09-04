@@ -718,6 +718,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["account"]["pilot"]["holdings_reconciliation_tolerance_pct"] == 0.01
     assert methodology["account"]["pilot"]["buying_power_added_after_holdings_reconciliation"] is True
     assert (
+        methodology["account"]["pilot"]["buying_power_validation"]
+        == "required_currency_match_finite_nonnegative_cash_buying_power"
+    )
+    assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
+    assert (
         methodology["account"]["current_unrealized_loss_guard"]["source"]
         == "toss_holdings_item_profit_loss_amount_after_cost"
     )
@@ -727,6 +732,10 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
+    assert (
+        methodology["account"]["entry_comparison"]["spendable_cash_source"]
+        == "buying_power_capped_by_cash_class_excess"
+    )
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -736,12 +745,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m19-")
+    assert methodology_fingerprint.startswith("m20-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c19-")
-    assert pilot_methodology_fingerprint.startswith("pm18-")
-    assert policy_fingerprint.startswith("v19-")
-    assert pilot_fingerprint.startswith("p18-")
+    assert core_methodology_fingerprint.startswith("c20-")
+    assert pilot_methodology_fingerprint.startswith("pm19-")
+    assert policy_fingerprint.startswith("v20-")
+    assert pilot_fingerprint.startswith("p19-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -4429,6 +4438,46 @@ def test_order_create_and_buying_power():
     print("✅ 매수가능금액/매도가능수량 조회 + 시장가 매수 주문 생성 OK")
 
 
+def test_get_buying_power_validates_official_response():
+    class StubClient:
+        def __init__(self, payload):
+            self.payload = payload
+            self.params = None
+
+        def get(self, _path, *, params, account):
+            assert account is True
+            self.params = params
+            return self.payload
+
+    valid = StubClient({
+        "result": {"currency": "KRW", "cashBuyingPower": "123456"},
+    })
+    assert order.get_buying_power(valid, "krw") == 123456
+    assert valid.params == {"currency": "KRW"}
+
+    try:
+        order.get_buying_power(valid, "EUR")
+        raise AssertionError("지원하지 않는 매수가능금액 통화를 거부해야 해요")
+    except ValueError as error:
+        assert "KRW 또는 USD" in str(error)
+
+    invalid_payloads = [
+        {"result": {"currency": "USD", "cashBuyingPower": "100"}},
+        {"result": {"currency": "KRW"}},
+        {"result": {"currency": "KRW", "cashBuyingPower": "-1"}},
+        {"result": {"currency": "KRW", "cashBuyingPower": "nan"}},
+        {"result": {"currency": "KRW", "cashBuyingPower": True}},
+        {"result": []},
+    ]
+    for payload in invalid_payloads:
+        try:
+            order.get_buying_power(StubClient(payload), "KRW")
+            raise AssertionError(f"잘못된 매수가능금액 응답을 거부해야 해요: {payload}")
+        except RuntimeError:
+            pass
+    print("✅ 매수가능금액: 공식 통화·필수값·유한한 비음수 현금 응답 검증 OK")
+
+
 def test_order_mutations_are_not_retried():
     c = make_client()
     state = {"order_calls": 0}
@@ -4860,7 +4909,9 @@ def test_cmd_trade_dry_run_does_not_order():
         if url.endswith("/oauth2/token"):
             return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
         if url.endswith("/api/v1/buying-power"):
-            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+            return FakeResp(200, {"result": {
+                "currency": kw["params"]["currency"], "cashBuyingPower": 500000,
+            }})
         if url.endswith("/api/v1/prices"):
             return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
         raise AssertionError(f"예상치 못한 요청: {method} {url}")
@@ -4884,7 +4935,9 @@ def test_cmd_trade_live_success_sends_telegram_notification():
         if url.endswith("/oauth2/token"):
             return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
         if url.endswith("/api/v1/buying-power"):
-            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+            return FakeResp(200, {"result": {
+                "currency": kw["params"]["currency"], "cashBuyingPower": 500000,
+            }})
         if url.endswith("/api/v1/prices"):
             return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
         raise AssertionError(f"예상치 못한 요청: {method} {url}")
@@ -4914,7 +4967,9 @@ def test_cmd_trade_telegram_confirm_sends_pre_confirmation_notice():
         if url.endswith("/oauth2/token"):
             return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
         if url.endswith("/api/v1/buying-power"):
-            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+            return FakeResp(200, {"result": {
+                "currency": kw["params"]["currency"], "cashBuyingPower": 500000,
+            }})
         if url.endswith("/api/v1/prices"):
             return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
         raise AssertionError(f"예상치 못한 요청: {method} {url}")
@@ -4943,7 +4998,9 @@ def test_preview_market_order():
         if url.endswith("/oauth2/token"):
             return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
         if url.endswith("/api/v1/buying-power"):
-            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+            return FakeResp(200, {"result": {
+                "currency": kw["params"]["currency"], "cashBuyingPower": 500000,
+            }})
         if url.endswith("/api/v1/prices"):
             return FakeResp(200, {"result": [{"symbol": "005930", "lastPrice": 79000}]})
         if url.endswith("/api/v1/sellable-quantity"):
@@ -4972,7 +5029,9 @@ def test_preview_market_order_limit_buy_uses_given_price():
         if url.endswith("/oauth2/token"):
             return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
         if url.endswith("/api/v1/buying-power"):
-            return FakeResp(200, {"result": {"cashBuyingPower": 500000}})
+            return FakeResp(200, {"result": {
+                "currency": kw["params"]["currency"], "cashBuyingPower": 500000,
+            }})
         if url.endswith("/api/v1/prices"):
             raise AssertionError("LIMIT + BUY 는 시세 조회 API 를 호출하면 안 돼요")
         raise AssertionError(f"예상치 못한 요청: {method} {url}")
@@ -6012,7 +6071,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p18-current-policy"
+    current_policy_id = "p19-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
@@ -6183,6 +6242,7 @@ if __name__ == "__main__":
     test_order_create_market_order_limit_price()
     test_order_mutations_blocked_by_default()
     test_order_create_and_buying_power()
+    test_get_buying_power_validates_official_response()
     test_order_mutations_are_not_retried()
     test_cancel_requires_live_and_confirmation()
     test_cmd_backtest_ma_and_portfolio_output()

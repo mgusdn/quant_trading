@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 19
+OPERATING_POLICY_VERSION = 20
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 18
+ACCOUNT_PILOT_POLICY_VERSION = 19
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -920,6 +920,9 @@ def account_pilot_methodology() -> dict[str, Any]:
             ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT
         ),
         "buying_power_added_after_holdings_reconciliation": True,
+        "buying_power_validation": (
+            "required_currency_match_finite_nonnegative_cash_buying_power"
+        ),
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
         "known_stock_classification": "equity_even_when_override_conflicts",
@@ -1050,6 +1053,12 @@ def operating_policy_methodology() -> dict[str, Any]:
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
             "current_connected_account_required_for_large_allocation": True,
+            "buying_power": {
+                "source": "cashBuyingPower",
+                "margin_excluded_by_api_contract": True,
+                "response_currency_must_match_request": True,
+                "finite_nonnegative_required": True,
+            },
             "classification": {
                 "registered_instrument_precedence": True,
                 "known_stock_forced_to_equity": True,
