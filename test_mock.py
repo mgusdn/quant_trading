@@ -589,15 +589,19 @@ def test_portfolio_contribution_policy_and_adherence_history():
     methodology = portfolio.operating_policy_methodology()
     methodology_fingerprint = portfolio.operating_policy_methodology_fingerprint()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, "moderate")
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
     assert methodology_fingerprint.startswith("m10-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert policy_fingerprint.startswith("v10-")
+    assert pilot_fingerprint.startswith("p10-")
+    assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
+    assert policy["account_pilot_policy_fingerprint"] == pilot_fingerprint
     assert policy["methodology_fingerprint"] == methodology_fingerprint
     assert "보장하지 않" in policy["guarantee_boundary"]
     assert "총자산 전부가 아니라" in policy["investable_asset_boundary"]
@@ -608,6 +612,26 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "review_history": [{"reviewed_at": "2026-07-01", "rules_followed": True}],
     }
     assert portfolio.operating_policy_fingerprint(unchanged_metadata, "moderate") == policy_fingerprint
+    assert portfolio.account_pilot_policy_fingerprint(
+        unchanged_metadata, "moderate",
+    ) == pilot_fingerprint
+    # 적립·시장 변동·프로필 재확인으로 달라지는 현재 금액은 실계좌 수익 관찰을
+    # 끊지 않는다. 최신 금액과 손실예산은 분석 시 전체 이력에 다시 적용한다.
+    for changed_amounts in (
+        {"investable_assets_krw": 12_000_000},
+        {"total_financial_assets_krw": 25_000_000},
+        {"max_loss_budget_krw": 1_500_000},
+        {"target_amount_krw": 120_000_000},
+    ):
+        assert portfolio.account_pilot_policy_fingerprint(
+            {**profile, **changed_amounts}, "moderate",
+        ) == pilot_fingerprint
+    assert portfolio.account_pilot_policy_fingerprint(
+        profile, "defensive",
+    ) != pilot_fingerprint
+    assert portfolio.account_pilot_policy_fingerprint(
+        {**profile, "classification_overrides": {"CUSTOM": "equity"}}, "moderate",
+    ) != pilot_fingerprint
     assert portfolio.operating_policy_fingerprint(
         {**profile, "max_loss_budget_krw": 2_500_000}, "moderate",
     ) != policy_fingerprint
@@ -649,6 +673,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     ):
         assert portfolio.operating_policy_methodology_fingerprint() != methodology_fingerprint
         assert portfolio.operating_policy_fingerprint(profile, "moderate") != policy_fingerprint
+        assert portfolio.account_pilot_policy_fingerprint(
+            profile, "moderate",
+        ) != pilot_fingerprint
 
     adherence = portfolio.summarize_adherence([
         {"reviewed_at": "2026-01-01", "rules_followed": True},

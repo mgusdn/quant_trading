@@ -1124,6 +1124,11 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     }
     assert body["observation"]["data_source"] == "toss_account_query"
     assert body["observation"]["external_cash_flows"] == []
+    confirmed_level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, confirmed_level)
+    assert body["observation"]["policy_fingerprint"] == pilot_fingerprint
+    assert body["account_pilot"]["policy_fingerprint"] == pilot_fingerprint
+    assert pilot_fingerprint != portfolio.operating_policy_fingerprint(profile, confirmed_level)
     assert body["account_pilot"]["status"] == "observing"
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["cumulative_return_pct"] is None

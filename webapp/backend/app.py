@@ -1201,7 +1201,7 @@ def api_portfolio_account_observations() -> dict[str, Any]:
         if saved is None:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
-        policy_fingerprint = portfolio.operating_policy_fingerprint(
+        policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
         return {
@@ -1232,7 +1232,7 @@ def api_portfolio_account_observation(
         allocation = portfolio.target_allocation(
             assessment["confirmed_risk_level"], market_regime["regime"],
         )
-        policy_fingerprint = portfolio.operating_policy_fingerprint(
+        policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
         stored = portfolio_observation_store.load()
@@ -1351,7 +1351,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         policy_fingerprint = portfolio.operating_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
-        account_pilot = _account_pilot_analysis(saved, policy_fingerprint)
+        account_pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        account_pilot = _account_pilot_analysis(saved, account_pilot_fingerprint)
         adherence = portfolio.summarize_adherence(
             saved.get("review_history"), policy_fingerprint,
         )

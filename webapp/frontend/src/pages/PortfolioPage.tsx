@@ -1971,7 +1971,9 @@ export function PortfolioPage() {
                   <div className="account-pilot-head">
                     <div>
                       <strong>실계좌 월별 파일럿</strong>
-                      <span>평가액과 외부 입·출금을 분리한 개인 관찰</span>
+                      <span title={plan.operating_policy.account_pilot_policy_fingerprint}>
+                        평가액과 외부 입·출금을 분리한 개인 관찰 · 기준 {plan.operating_policy.account_pilot_policy_fingerprint.slice(-8)}
+                      </span>
                     </div>
                     <span className={`badge ${plan.account_pilot.status === "sufficient" ? "accent" : "neutral"}`}>
                       {ACCOUNT_PILOT_LABEL[plan.account_pilot.status]}

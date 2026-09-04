@@ -589,6 +589,7 @@ export interface PortfolioOperatingRule {
 export interface PortfolioOperatingPolicy {
   policy_version: number
   policy_fingerprint: string
+  account_pilot_policy_fingerprint: string
   methodology_fingerprint: string
   title: string
   investable_asset_boundary: string

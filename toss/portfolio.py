@@ -920,7 +920,7 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
                 "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
                 "cash_flow_dates_required": True,
-                "policy_fingerprint_scoped": True,
+                "policy_fingerprint_scope": "risk_level_and_asset_classification",
                 "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
             },
         },
@@ -1034,6 +1034,38 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return f"v{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
+def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> str:
+    """실계좌 수익 관찰을 계속할 수 있는 독립 정책 식별자를 만든다.
+
+    투자 가능 자산·총자산·손실예산과 같은 최신 금액은 적립·시장 변동으로
+    바뀌어도 같은 자산배분의 실제 수익 관찰을 무효화하지 않는다. 대신 최신
+    금액·손실 기준은 관찰 전체에 매번 다시 적용한다. 위험등급, 측정 방법,
+    자산군 분류가 바뀌면 비교 기준이 달라지므로 새 기준점을 요구한다.
+    """
+    if risk_level not in RISK_LEVELS:
+        raise ValueError("선택한 위험등급이 올바르지 않아요.")
+    overrides = profile.get("classification_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("자산군 분류 수정값이 올바르지 않아요.")
+    canonical = {
+        "policy_version": OPERATING_POLICY_VERSION,
+        "methodology_fingerprint": operating_policy_methodology_fingerprint(),
+        "risk_level": risk_level,
+        "registered_instruments": {
+            str(item["symbol"]).upper(): str(item["asset_class"])
+            for item in sorted(INSTRUMENTS, key=lambda row: str(row["symbol"]).upper())
+        },
+        "classification_overrides": {
+            str(symbol).upper(): str(asset)
+            for symbol, asset in sorted(overrides.items(), key=lambda row: str(row[0]).upper())
+        },
+    }
+    encoded = json.dumps(
+        canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return f"p{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
 
 
 def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
@@ -2351,6 +2383,9 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     return {
         "policy_version": OPERATING_POLICY_VERSION,
         "policy_fingerprint": operating_policy_fingerprint(profile, risk_level),
+        "account_pilot_policy_fingerprint": account_pilot_policy_fingerprint(
+            profile, risk_level,
+        ),
         "methodology_fingerprint": operating_policy_methodology_fingerprint(),
         "title": "내가 믿을 것은 수익률이 아니라 이 운용 규칙이에요",
         "investable_asset_boundary": (
