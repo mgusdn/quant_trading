@@ -1221,6 +1221,35 @@ def _portfolio_market_signal_source(rows):
     }
 
 
+def _official_holdings(payload):
+    """테스트 보유자산을 토스 공식 시장평가액·통화별 합계 형식으로 보강한다."""
+    totals = {"krw": 0.0, "usd": 0.0}
+    items = []
+    for source in payload.get("items", []):
+        item = dict(source)
+        market_value = dict(item.get("marketValue") or {})
+        amount = market_value.get("amount")
+        if amount is None:
+            amount = float(item["quantity"]) * float(item["lastPrice"])
+        market_value["amount"] = str(amount)
+        item["marketValue"] = market_value
+        currency = str(item.get("currency") or "").lower()
+        if currency in totals:
+            totals[currency] += float(amount)
+        items.append(item)
+    return {
+        **payload,
+        "items": items,
+        "marketValue": {
+            **dict(payload.get("marketValue") or {}),
+            "amount": {
+                "krw": str(totals["krw"]),
+                "usd": str(totals["usd"]) if totals["usd"] else None,
+            },
+        },
+    }
+
+
 def test_portfolio_account_observation_records_server_valued_baseline_without_orders():
     profile = _portfolio_profile(experience_level="over_3y")
     stored: list[dict] = []
@@ -1254,7 +1283,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -1377,7 +1406,7 @@ def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -1463,7 +1492,9 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
 
     def get_holdings(_client):
         stage["index"] += 1
-        return [initial_snapshot_holdings, snapshot_holdings, ending_holdings][stage["index"]]
+        return _official_holdings(
+            [initial_snapshot_holdings, snapshot_holdings, ending_holdings][stage["index"]]
+        )
 
     def buying_power(_client, currency):
         if currency == "USD":
@@ -1648,7 +1679,7 @@ def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()) as get_client, \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -2038,7 +2069,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm16-")
+    assert body["methodology_fingerprint"].startswith("pm17-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -3014,7 +3045,7 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -3057,7 +3088,7 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as stale_order:
@@ -3070,6 +3101,56 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert stale_body["contribution_plan"]["status"] == "blocked"
     stale_order.assert_not_called()
     print("✅ /api/portfolio-plan: 연결 계좌 자산군 집계/제안 + 주문 호출 없음 OK")
+
+
+def test_portfolio_plan_blocks_mismatched_toss_market_value_without_orders():
+    profile = _portfolio_profile(
+        experience_level="over_3y", investable_assets_krw=100_000,
+        max_loss_budget_krw=40_000,
+    )
+    holdings = _official_holdings({
+        "items": [
+            {
+                "symbol": "VT", "name": "VT", "quantity": "8", "lastPrice": "10000",
+                "averagePurchasePrice": "10000", "currency": "KRW",
+            },
+            {
+                "symbol": "BND", "name": "BND", "quantity": "1", "lastPrice": "10000",
+                "averagePurchasePrice": "10000", "currency": "KRW",
+            },
+        ],
+    })
+    holdings["marketValue"]["amount"]["krw"] = "100000"
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+
+    def buying_power(_client, currency):
+        return 10_000 if currency == "KRW" else 0
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get("/api/portfolio-plan")
+
+    assert response.status_code == 200, response.text
+    account_body = response.json()["account"]
+    assert account_body["connected"] is True
+    assert account_body["valuation_reconciliation"]["status"] == "mismatch"
+    assert account_body["account_complete"] is False
+    assert account_body["actionable"] is False
+    assert account_body["suggestions"] == []
+    assert account_body["scope_guard"]["can_use_account_amounts"] is False
+    assert response.json()["large_allocation_readiness"]["can_consider_large_allocation"] is False
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 토스 종목별·계좌 평가액 불일치 시 금액 제안·주문 차단 OK")
 
 
 def test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger():
@@ -3096,7 +3177,7 @@ def test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger():
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -3140,7 +3221,7 @@ def test_portfolio_plan_loss_guard_blocks_account_amount_suggestions():
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", return_value=0), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -3183,7 +3264,7 @@ def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -3227,7 +3308,7 @@ def test_portfolio_plan_preparation_blockers_suppress_suggestions():
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", return_value=0), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -3452,7 +3533,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(portfolio, "next_quarterly_review", return_value={
@@ -3477,7 +3558,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(portfolio, "next_quarterly_review", return_value={
@@ -3508,7 +3589,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(portfolio, "next_quarterly_review", return_value={
@@ -3561,7 +3642,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(portfolio, "build_account_reference_loss_guard",
@@ -3648,7 +3729,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=concentrated_holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(concentrated_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=concentrated_buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(portfolio, "next_quarterly_review", return_value={
@@ -3842,7 +3923,7 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", return_value=0), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -4083,6 +4164,7 @@ if __name__ == "__main__":
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_blocks_all_amounts_when_protected_capital_does_not_reconcile()
     test_portfolio_plan_connected_account_classifies_and_suggests()
+    test_portfolio_plan_blocks_mismatched_toss_market_value_without_orders()
     test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger()
     test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()
     test_portfolio_plan_current_unrealized_loss_blocks_new_amounts()

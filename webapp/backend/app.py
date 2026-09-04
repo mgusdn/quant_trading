@@ -1413,6 +1413,16 @@ def _account_pilot_analysis_from_records(
     }
 
 
+def _holdings_reported_market_values(
+    holdings: dict[str, Any],
+) -> dict[str, Any] | None:
+    market_value = holdings.get("marketValue")
+    if not isinstance(market_value, dict):
+        return None
+    amount = market_value.get("amount")
+    return amount if isinstance(amount, dict) else None
+
+
 def _read_complete_portfolio_account(
     saved: dict[str, Any], target_weights: dict[str, float], *, blocked_reason: str,
 ) -> dict[str, Any]:
@@ -1432,6 +1442,8 @@ def _read_complete_portfolio_account(
         threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         can_rebalance=False,
         blocked_reason=blocked_reason,
+        reported_market_values=_holdings_reported_market_values(holdings),
+        require_reported_market_values=True,
     )
     if (
         not account_analysis.get("account_complete")
@@ -2027,6 +2039,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
                     can_rebalance=False,
                     blocked_reason="연결 계좌의 분석 범위와 손실예산을 확인하고 있어요.",
+                    reported_market_values=_holdings_reported_market_values(holdings),
+                    require_reported_market_values=True,
                 )
                 scope_guard = portfolio.build_account_scope_guard(
                     saved.get("investable_assets_krw", 0),
@@ -2079,6 +2093,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
                     can_rebalance=account_safety_ready and review["is_due"],
                     blocked_reason=rebalance_blocked_reason,
+                    reported_market_values=_holdings_reported_market_values(holdings),
+                    require_reported_market_values=True,
                 )
                 account_analysis = {
                     "connected": True,

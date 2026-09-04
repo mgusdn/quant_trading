@@ -50,7 +50,8 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 16
+ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
+ACCOUNT_PILOT_POLICY_VERSION = 17
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -913,6 +914,12 @@ def account_pilot_methodology() -> dict[str, Any]:
         "subperiod_valuation_source": "toss_account_query_before_each_external_cash_flow",
         "subperiod_linking": "geometric",
         "subperiod_snapshot_selection": "latest_same_policy_date_amount_snapshot",
+        "account_value_source": "toss_holdings_item_market_value_amount",
+        "holdings_summary_reconciliation": "per_currency_before_fx_required",
+        "holdings_reconciliation_tolerance_pct": (
+            ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT
+        ),
+        "buying_power_added_after_holdings_reconciliation": True,
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         "target_deviation_trigger": "greater_than_or_equal",
@@ -7065,6 +7072,8 @@ def analyze_account(
     threshold_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
     can_rebalance: bool = True,
     blocked_reason: str | None = None,
+    reported_market_values: dict[str, Any] | None = None,
+    require_reported_market_values: bool = False,
 ) -> dict[str, Any]:
     """보유자산을 자산군으로 합치고 목표 대비 차이와 참고금액을 계산한다."""
     if set(target_weights) != set(ASSET_CLASSES):
@@ -7114,6 +7123,7 @@ def analyze_account(
     positions_by_symbol: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     total_known = 0.0
+    item_market_value_totals = {"krw": 0.0, "usd": 0.0}
 
     for item in holdings_items:
         symbol = str(item.get("symbol") or "").upper()
@@ -7137,13 +7147,41 @@ def analyze_account(
             continue
         if quantity == 0:
             continue
-        native_value = quantity * last_price
         currency = str(item.get("currency") or "").upper()
+        item_market_value = item.get("marketValue")
+        reported_item_amount = (
+            item_market_value.get("amount")
+            if isinstance(item_market_value, dict) else None
+        )
+        if reported_item_amount is None:
+            if require_reported_market_values:
+                valuation_incomplete_symbols.append(display_symbol)
+                unclassified.append({
+                    "symbol": display_symbol, "name": item.get("name"),
+                    "reason": "토스 종목별 시장 평가금액을 확인할 수 없어요.",
+                })
+                continue
+            native_value = quantity * last_price
+        else:
+            try:
+                native_value = float(reported_item_amount)
+            except (TypeError, ValueError):
+                native_value = float("nan")
+            if not math.isfinite(native_value) or native_value < 0:
+                valuation_incomplete_symbols.append(display_symbol)
+                unclassified.append({
+                    "symbol": display_symbol, "name": item.get("name"),
+                    "reason": "토스 종목별 시장 평가금액은 유한한 0 이상이어야 해요.",
+                })
+                continue
         if currency == "KRW":
+            item_market_value_totals["krw"] += native_value
             value_krw = native_value
         elif currency == "USD" and exchange_rate is not None:
+            item_market_value_totals["usd"] += native_value
             value_krw = native_value * exchange_rate
         elif currency == "USD":
+            item_market_value_totals["usd"] += native_value
             excluded_symbols.append(display_symbol)
             fx_missing_symbols.append(display_symbol)
             continue
@@ -7181,12 +7219,97 @@ def analyze_account(
         if not position.get("security_type") and security_type:
             position["security_type"] = security_type
 
+    reconciliation_status = "not_required"
+    reconciliation_message = (
+        "토스 보유자산 합계 대조를 요청하지 않은 호환 분석이에요."
+    )
+    reconciliation_reported: dict[str, float] | None = None
+    reconciliation_differences: dict[str, float] | None = None
+    reconciliation_within_tolerance = not require_reported_market_values
+    if reported_market_values is not None or require_reported_market_values:
+        if not isinstance(reported_market_values, dict) or any(
+            currency not in reported_market_values for currency in ("krw", "usd")
+        ):
+            reconciliation_status = "missing"
+            reconciliation_message = (
+                "토스 보유자산의 KRW·USD 통화별 합계가 없어 계좌 평가액을 확정할 수 없어요."
+            )
+            reconciliation_within_tolerance = False
+        else:
+            parsed_reported: dict[str, float] = {}
+            invalid_reported = False
+            for currency in ("krw", "usd"):
+                raw_value = reported_market_values.get(currency)
+                if raw_value is None:
+                    parsed_value = 0.0
+                else:
+                    try:
+                        parsed_value = float(raw_value)
+                    except (TypeError, ValueError):
+                        parsed_value = float("nan")
+                if not math.isfinite(parsed_value) or parsed_value < 0:
+                    invalid_reported = True
+                parsed_reported[currency] = parsed_value
+            if invalid_reported:
+                reconciliation_status = "invalid"
+                reconciliation_message = (
+                    "토스 보유자산 통화별 합계가 유한한 0 이상 숫자가 아니어서 계좌 평가액을 "
+                    "확정할 수 없어요."
+                )
+                reconciliation_within_tolerance = False
+            else:
+                reconciliation_reported = parsed_reported
+                reconciliation_differences = {
+                    currency: item_market_value_totals[currency] - parsed_reported[currency]
+                    for currency in ("krw", "usd")
+                }
+                within_by_currency = {
+                    currency: abs(reconciliation_differences[currency]) <= max(
+                        1.0 if currency == "krw" else 0.01,
+                        parsed_reported[currency]
+                        * ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT / 100,
+                    ) + 1e-9
+                    for currency in ("krw", "usd")
+                }
+                reconciliation_within_tolerance = all(within_by_currency.values())
+                if reconciliation_within_tolerance:
+                    reconciliation_status = "matched"
+                    reconciliation_message = (
+                        "토스 종목별 시장 평가금액 합계가 KRW·USD 계좌 합계와 허용 오차 안에서 "
+                        "일치해요."
+                    )
+                else:
+                    reconciliation_status = "mismatch"
+                    mismatch_labels = ", ".join(
+                        f"{currency.upper()} {reconciliation_differences[currency]:+,.2f}"
+                        for currency in ("krw", "usd") if not within_by_currency[currency]
+                    )
+                    reconciliation_message = (
+                        f"토스 종목별 평가금액 합계와 계좌 합계가 일치하지 않아요({mismatch_labels}). "
+                        "새로 조회하기 전에는 금액 제안을 중지해요."
+                    )
+
+    valuation_reconciliation = {
+        "status": reconciliation_status,
+        "required": bool(require_reported_market_values),
+        "tolerance_pct": ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT,
+        "item_totals": item_market_value_totals,
+        "reported_totals": reconciliation_reported,
+        "differences": reconciliation_differences,
+        "within_tolerance": reconciliation_within_tolerance,
+        "message": reconciliation_message,
+    }
+
     if buying_power_usd and exchange_rate is None:
         warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
         account_complete = False
         cash_value = buying_power_krw
     else:
-        account_complete = not excluded_symbols and not valuation_incomplete_symbols
+        account_complete = (
+            not excluded_symbols
+            and not valuation_incomplete_symbols
+            and reconciliation_within_tolerance
+        )
         cash_value = buying_power_krw + buying_power_usd * float(exchange_rate or 0.0)
     values["cash"] += cash_value
     total_value = total_known + cash_value
@@ -7274,9 +7397,11 @@ def analyze_account(
         warnings.append("미분류 보유자산의 자산군을 지정하기 전에는 리밸런싱 금액을 제안하지 않아요.")
     if valuation_incomplete_symbols:
         warnings.append(
-            f"보유수량 또는 현재가가 올바르지 않아 "
+            f"보유수량·현재가 또는 시장 평가금액이 올바르지 않아 "
             f"{', '.join(sorted(set(valuation_incomplete_symbols)))} 평가금액을 제외했어요."
         )
+    if require_reported_market_values and not reconciliation_within_tolerance:
+        warnings.append(reconciliation_message)
     if fx_missing_symbols:
         warnings.append(
             f"달러 환율을 알 수 없어 {', '.join(sorted(set(fx_missing_symbols)))} "
@@ -7443,6 +7568,7 @@ def analyze_account(
         "unclassified": unclassified,
         "excluded_symbols": sorted(set(excluded_symbols)),
         "valuation_incomplete_symbols": sorted(set(valuation_incomplete_symbols)),
+        "valuation_reconciliation": valuation_reconciliation,
         "currency_missing_symbols": sorted(set(currency_missing_symbols)),
         "unsupported_currency_symbols": sorted(set(unsupported_currency_symbols)),
         "concentration_guard": concentration_guard,

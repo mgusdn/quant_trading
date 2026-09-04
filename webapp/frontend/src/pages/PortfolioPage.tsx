@@ -2130,6 +2130,18 @@ export function PortfolioPage() {
                     <span><strong>계좌 분석 범위:</strong> {plan.account.scope_guard.message}</span>
                   </div>
                 )}
+                {plan.account.valuation_reconciliation && (
+                  <div className={`surface-note ${plan.account.valuation_reconciliation.within_tolerance ? "" : "warning-note"}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>계좌 평가액 대조:</strong> {plan.account.valuation_reconciliation.message}
+                      <small style={{ display: "block", marginTop: 4 }}>
+                        종목별 시장 평가액을 환율 적용 전에 통화별 합계와 대조 · 허용 오차 {plan.account.valuation_reconciliation.tolerance_pct}%
+                      </small>
+                    </span>
+                  </div>
+                )}
                 {plan.account.loss_guard && (
                   <div className={`surface-note ${plan.account.loss_guard.status === "within_limits" ? "" : "warning-note"}`}
                     style={{ marginBottom: 10 }}>

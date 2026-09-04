@@ -707,6 +707,16 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["pilot"]["loss_breach_readiness_precedence"]
         == "blocked_regardless_of_operational_status"
     )
+    assert (
+        methodology["account"]["pilot"]["account_value_source"]
+        == "toss_holdings_item_market_value_amount"
+    )
+    assert (
+        methodology["account"]["pilot"]["holdings_summary_reconciliation"]
+        == "per_currency_before_fx_required"
+    )
+    assert methodology["account"]["pilot"]["holdings_reconciliation_tolerance_pct"] == 0.01
+    assert methodology["account"]["pilot"]["buying_power_added_after_holdings_reconciliation"] is True
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
@@ -714,9 +724,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m15-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c15-")
-    assert pilot_methodology_fingerprint.startswith("pm16-")
+    assert pilot_methodology_fingerprint.startswith("pm17-")
     assert policy_fingerprint.startswith("v15-")
-    assert pilot_fingerprint.startswith("p16-")
+    assert pilot_fingerprint.startswith("p17-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2665,6 +2675,77 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert invalid_valuation["account_complete"] is False
     assert invalid_valuation["valuation_incomplete_symbols"] == ["AAPL"]
     assert invalid_valuation["suggestions"] == []
+
+    official_values = portfolio.analyze_account(
+        [
+            {
+                "symbol": "VT", "quantity": "1", "lastPrice": "90", "currency": "KRW",
+                "marketValue": {"amount": "100"},
+            },
+            {
+                "symbol": "BND", "quantity": "1", "lastPrice": "1.5", "currency": "USD",
+                "marketValue": {"amount": "2"},
+            },
+        ],
+        100, 0, 100,
+        {"equity": 25.0, "bond": 50.0, "gold": 0.0, "cash": 25.0},
+        reported_market_values={"krw": "100", "usd": "2"},
+        require_reported_market_values=True,
+    )
+    assert official_values["values_krw"] == {
+        "equity": 100.0, "bond": 200.0, "gold": 0.0, "cash": 100.0,
+    }
+    assert official_values["total_value_krw"] == 400
+    assert official_values["valuation_reconciliation"]["status"] == "matched"
+    assert official_values["account_complete"] is True
+    assert official_values["suggestions"] == []
+
+    mismatch = portfolio.analyze_account(
+        [{
+            "symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "KRW",
+            "marketValue": {"amount": "100"},
+        }],
+        100, 0, None,
+        {"equity": 50.0, "bond": 0.0, "gold": 0.0, "cash": 50.0},
+        reported_market_values={"krw": "105", "usd": None},
+        require_reported_market_values=True,
+    )
+    assert mismatch["valuation_reconciliation"]["status"] == "mismatch"
+    assert mismatch["account_complete"] is False
+    assert mismatch["actionable"] is False and mismatch["suggestions"] == []
+
+    missing_item_value = portfolio.analyze_account(
+        [{"symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None, target,
+        reported_market_values={"krw": "100", "usd": None},
+        require_reported_market_values=True,
+    )
+    assert missing_item_value["account_complete"] is False
+    assert missing_item_value["valuation_incomplete_symbols"] == ["VT"]
+    assert missing_item_value["valuation_reconciliation"]["status"] == "mismatch"
+
+    invalid_summary = portfolio.analyze_account(
+        [{
+            "symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "KRW",
+            "marketValue": {"amount": "100"},
+        }],
+        0, 0, None, target,
+        reported_market_values={"krw": float("nan"), "usd": None},
+        require_reported_market_values=True,
+    )
+    assert invalid_summary["valuation_reconciliation"]["status"] == "invalid"
+    assert invalid_summary["account_complete"] is False
+
+    missing_summary = portfolio.analyze_account(
+        [{
+            "symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "KRW",
+            "marketValue": {"amount": "100"},
+        }],
+        0, 0, None, target,
+        require_reported_market_values=True,
+    )
+    assert missing_summary["valuation_reconciliation"]["status"] == "missing"
+    assert missing_summary["actionable"] is False
     for field, value in (
         ("buying_power_krw", float("nan")),
         ("buying_power_usd", -1),
@@ -2696,7 +2777,7 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert paused["suggestions"] == [] and paused["actionable"] is False
     assert paused["note"] == "손실 가드 통과 전 금액 제안 중지"
-    print("✅ portfolio.analyze_account: 통화·평가값·중복종목 집중도·현금 우선 제안 검증 OK")
+    print("✅ portfolio.analyze_account: 공식 평가액 대조·통화·집중도·현금 우선 제안 검증 OK")
 
 
 def test_portfolio_connected_account_gate_requires_classification_and_diversification():
@@ -5721,7 +5802,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p16-current-policy"
+    current_policy_id = "p17-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

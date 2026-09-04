@@ -489,6 +489,16 @@ export interface PortfolioAccountAnalysis {
   unclassified?: UnclassifiedHolding[]
   excluded_symbols?: string[]
   valuation_incomplete_symbols?: string[]
+  valuation_reconciliation?: {
+    status: "matched" | "mismatch" | "missing" | "invalid" | "not_required"
+    required: boolean
+    tolerance_pct: number
+    item_totals: { krw: number; usd: number }
+    reported_totals: { krw: number; usd: number } | null
+    differences: { krw: number; usd: number } | null
+    within_tolerance: boolean
+    message: string
+  }
   currency_missing_symbols?: string[]
   unsupported_currency_symbols?: string[]
   concentration_guard?: {
