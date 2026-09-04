@@ -2049,6 +2049,16 @@ export function PortfolioPage() {
                     <span><strong>연결 계좌 고정 충격 재검사:</strong> {plan.account.loss_guard.message}</span>
                   </div>
                 )}
+                {plan.account.reference_loss_guard && (
+                  <div className={`surface-note ${plan.account.reference_loss_guard.within_limit ? "" : "warning-note"}`}
+                    style={{ marginBottom: 10 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>연결 계좌 복합 손실 재검사:</strong> {plan.account.reference_loss_guard.message}
+                      <small style={{ display: "block", marginTop: 4 }}>{plan.account.reference_loss_guard.method_boundary}</small>
+                    </span>
+                  </div>
+                )}
                 {plan.account.current_loss_guard && (
                   <div className={`surface-note ${plan.account.current_loss_guard.within_limit ? "" : "warning-note"}`}
                     style={{ marginBottom: 10 }}>
@@ -2327,6 +2337,7 @@ export function PortfolioPage() {
                   && (plan.account.unclassified?.length ?? 0) === 0
                   && (plan.account.scope_guard?.can_use_account_amounts ?? true)
                   && (!plan.account.loss_guard || plan.account.loss_guard.status === "within_limits")
+                  && (!plan.account.reference_loss_guard || plan.account.reference_loss_guard.status !== "over_limits")
                   && (!plan.account.current_loss_guard || plan.account.current_loss_guard.status === "within_limits") && (
                   <div className="empty">{plan.account.note ?? "분기 점검 조건을 충족하면 금액 제안을 표시해요."}</div>
                 )}

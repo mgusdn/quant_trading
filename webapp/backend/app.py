@@ -1896,11 +1896,18 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     can_invest=assessment["status"] == "ready",
                 )
                 account_loss_guard = account_stress["capital_guard"]
+                account_reference_loss_guard = portfolio.build_account_reference_loss_guard(
+                    preliminary_account["total_value_krw"],
+                    saved.get("max_loss_budget_krw", 0),
+                    stress_test,
+                    historical_evidence,
+                )
                 account_safety_ready = bool(
                     capital_ready
                     and scope_guard["can_use_account_amounts"]
                     and account_loss_guard["status"] == "within_limits"
                     and current_loss_guard["status"] == "within_limits"
+                    and account_reference_loss_guard["status"] != "over_limits"
                 )
                 if not capital_ready:
                     account_safety_reason = capital_pause_reason
@@ -1911,6 +1918,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                         "연결 계좌 실제 총액 기준으로 다시 계산한 결과, "
                         + account_loss_guard["message"]
                     )
+                elif account_reference_loss_guard["status"] == "over_limits":
+                    account_safety_reason = account_reference_loss_guard["message"]
                 elif current_loss_guard["status"] != "within_limits":
                     account_safety_reason = current_loss_guard["message"]
                 else:
@@ -1932,6 +1941,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     **final_account,
                     "scope_guard": scope_guard,
                     "loss_guard": account_loss_guard,
+                    "reference_loss_guard": account_reference_loss_guard,
                     "current_loss_guard": current_loss_guard,
                 }
             except Exception as e:  # noqa: BLE001
@@ -1950,6 +1960,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_analysis["current_loss_guard"],
                     account_analysis,
                     account_pilot,
+                    account_reference_loss_guard=account_analysis["reference_loss_guard"],
                 )
             )
         account_cash_krw: float | None = None

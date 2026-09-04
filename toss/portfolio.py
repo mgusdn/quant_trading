@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 11
+OPERATING_POLICY_VERSION = 12
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -940,6 +940,16 @@ def operating_policy_methodology() -> dict[str, Any]:
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
+            "reference_loss_recheck": {
+                "principal": "current_connected_account_total",
+                "inputs": [
+                    "fixed_shock",
+                    "observed_max_drawdown",
+                    "block_resampled_mdd_p90",
+                ],
+                "aggregation": "maximum_loss_pct",
+                "threshold": "less_than_or_equal_to_krw_loss_budget",
+            },
             "pilot": account_pilot_methodology(),
         },
         "protected_capital": {
@@ -2439,6 +2449,126 @@ def build_large_allocation_readiness(
     }
 
 
+def _portfolio_reference_loss_inputs(
+    stress_test: dict[str, Any],
+    historical_evidence: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """큰 비중의 원화 손실 환산에 쓰는 사전 고정 비율만 추린다."""
+    capital_guard = stress_test.get("capital_guard")
+    capital_guard = capital_guard if isinstance(capital_guard, dict) else {}
+    metrics = historical_evidence.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    path_uncertainty = historical_evidence.get("path_uncertainty")
+    path_uncertainty = path_uncertainty if isinstance(path_uncertainty, dict) else {}
+    dynamic_cost_stressed = path_uncertainty.get("dynamic_cost_stressed")
+    dynamic_cost_stressed = (
+        dynamic_cost_stressed if isinstance(dynamic_cost_stressed, dict) else {}
+    )
+    path_drawdown = dynamic_cost_stressed.get("max_drawdown_pct")
+    path_drawdown = path_drawdown if isinstance(path_drawdown, dict) else {}
+    candidates = [
+        ("fixed_shock", "고정 충격", capital_guard.get("worst_loss_pct")),
+        ("observed_drawdown", "관측 최대낙폭", metrics.get("max_drawdown_pct")),
+        ("resampled_p90", "재표본 MDD 90백분위", path_drawdown.get("p90")),
+    ]
+    references: list[dict[str, Any]] = []
+    for reference_id, label, raw_value in candidates:
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value >= 0:
+            references.append({
+                "id": reference_id,
+                "label": label,
+                "loss_pct": round(value, 4),
+            })
+    return references
+
+
+def build_account_reference_loss_guard(
+    account_total_value_krw: float,
+    max_loss_budget_krw: float,
+    stress_test: dict[str, Any],
+    historical_evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """모든 큰 비중 손실 비율을 현재 연결 계좌 총액에 다시 적용한다.
+
+    설문 원금과 연결 계좌는 허용오차 안에서도 금액이 다를 수 있다. 고정 충격뿐 아니라
+    관측 최대낙폭과 재표본 90백분위도 실제 계좌 총액으로 다시 환산해 그 차이로
+    손실예산을 우회하지 못하게 한다.
+    """
+    principal_value = float(account_total_value_krw)
+    budget_value = float(max_loss_budget_krw)
+    if not all(
+        math.isfinite(value) and value >= 0
+        for value in (principal_value, budget_value)
+    ):
+        raise ValueError("연결 계좌 총액과 손실예산은 유한한 0 이상의 값이어야 해요.")
+    principal = int(round(principal_value))
+    budget = int(round(budget_value))
+    references = _portfolio_reference_loss_inputs(stress_test, historical_evidence)
+    complete = len(references) == 3
+    worst = max(references, key=lambda row: row["loss_pct"]) if references else None
+    reference_loss_pct = float(worst["loss_pct"]) if worst else None
+    reference_loss_amount = (
+        int(round(principal * reference_loss_pct / 100))
+        if reference_loss_pct is not None else None
+    )
+    common = {
+        "account_total_value_krw": principal,
+        "loss_budget_krw": budget,
+        "reference_inputs": references,
+        "reference_inputs_complete": complete,
+        "reference_loss_source": str(worst["label"]) if worst else None,
+        "reference_loss_pct": reference_loss_pct,
+        "reference_loss_amount_krw": reference_loss_amount,
+        "method_boundary": (
+            "고정 충격·관측 최대낙폭·12개월 묶음 재표본 MDD 90백분위 중 가장 큰 비율을 "
+            "현재 연결 계좌 총액에 단순 환산해요. 미래 손실 예측·발생확률·손실 상한이 아니에요."
+        ),
+    }
+    if principal <= 0 or budget <= 0 or not complete:
+        missing_labels = [
+            label for reference_id, label in (
+                ("fixed_shock", "고정 충격"),
+                ("observed_drawdown", "관측 최대낙폭"),
+                ("resampled_p90", "재표본 MDD 90백분위"),
+            )
+            if not any(row["id"] == reference_id for row in references)
+        ]
+        missing_detail = (
+            f" 누락: {', '.join(missing_labels)}." if missing_labels else ""
+        )
+        return {
+            **common,
+            "status": "needs_evidence",
+            "within_limit": False,
+            "message": (
+                "연결 계좌 총액·원화 손실예산과 세 손실 기준이 모두 있어야 실제 계좌 금액으로 "
+                f"큰 비중 손실을 다시 검사할 수 있어요.{missing_detail}"
+            ),
+        }
+    within_limit = bool(reference_loss_amount <= budget)
+    if within_limit:
+        message = (
+            f"가장 큰 기준인 {worst['label']} {reference_loss_pct:.1f}%를 연결 계좌 총액에 "
+            f"환산한 {reference_loss_amount:,}원이 손실예산 {budget:,}원 안에 있어요."
+        )
+    else:
+        message = (
+            f"가장 큰 기준인 {worst['label']} {reference_loss_pct:.1f}%를 연결 계좌 총액에 "
+            f"환산한 {reference_loss_amount:,}원이 손실예산 {budget:,}원을 초과해 큰 비중과 "
+            "신규 금액 제안을 잠가요."
+        )
+    return {
+        **common,
+        "status": "within_limits" if within_limit else "over_limits",
+        "within_limit": within_limit,
+        "message": message,
+    }
+
+
 def add_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     scope_guard: dict[str, Any],
@@ -2446,11 +2576,27 @@ def add_account_checks_to_large_allocation_readiness(
     current_loss_guard: dict[str, Any],
     account_analysis: dict[str, Any],
     account_pilot: dict[str, Any] | None = None,
+    *,
+    account_reference_loss_guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """계좌를 조회한 경우 큰 비중 게이트에 실제 보유구조 검사를 붙인다."""
     scope_ready = bool(scope_guard.get("can_use_account_amounts"))
     loss_ready = account_loss_guard.get("status") == "within_limits"
     current_loss_ready = current_loss_guard.get("status") == "within_limits"
+    reference_loss_required = account_reference_loss_guard is not None
+    reference_loss_status = str(
+        account_reference_loss_guard.get("status")
+        if account_reference_loss_guard is not None else "not_required"
+    )
+    reference_loss_ready = (
+        not reference_loss_required or reference_loss_status == "within_limits"
+    )
+    reference_loss_blocked = reference_loss_status == "over_limits"
+    reference_loss_detail = str(
+        account_reference_loss_guard.get("message")
+        if account_reference_loss_guard is not None else
+        "이 호출에서는 실제 계좌 총액의 복합 손실 환산을 생략했어요."
+    )
     unclassified = account_analysis.get("unclassified") or []
     excluded_symbols = account_analysis.get("excluded_symbols") or []
     classification_ready = bool(
@@ -2514,6 +2660,15 @@ def add_account_checks_to_large_allocation_readiness(
                 or "연결 계좌 실제 총액으로 손실예산을 다시 검사해야 해요."
             ),
         },
+        *([{
+            "id": "account_reference_loss",
+            "label": "연결 계좌 복합 손실 환산",
+            "status": (
+                "passed" if reference_loss_ready else
+                "blocked" if reference_loss_blocked else "pending"
+            ),
+            "detail": reference_loss_detail,
+        }] if reference_loss_required else []),
         {
             "id": "account_current_loss",
             "label": "현재 미실현 손실",
@@ -2551,7 +2706,7 @@ def add_account_checks_to_large_allocation_readiness(
     }
     if (
         not scope_ready or not loss_ready or not current_loss_ready
-        or not classification_ready or not concentration_ready
+        or reference_loss_blocked or not classification_ready or not concentration_ready
     ):
         result.update({
             "status": "blocked",
@@ -2575,6 +2730,16 @@ def add_account_checks_to_large_allocation_readiness(
             "can_consider_large_allocation": False,
             "headline": "큰 비중 전에 실계좌 파일럿을 완료하세요",
             "next_action": pilot_detail,
+        })
+    elif (
+        reference_loss_required and not reference_loss_ready
+        and readiness.get("status") == "eligible_for_review"
+    ):
+        result.update({
+            "status": "evidence_needed",
+            "can_consider_large_allocation": False,
+            "headline": "연결 계좌 총액으로 세 손실 기준을 다시 확인하세요",
+            "next_action": reference_loss_detail,
         })
     return result
 
@@ -2626,40 +2791,9 @@ def build_entry_plan_comparison(
 
     principal = requested
 
-    capital_guard = stress_test.get("capital_guard")
-    capital_guard = capital_guard if isinstance(capital_guard, dict) else {}
-    metrics = historical_evidence.get("metrics")
-    metrics = metrics if isinstance(metrics, dict) else {}
-    path_uncertainty = historical_evidence.get("path_uncertainty")
-    path_uncertainty = path_uncertainty if isinstance(path_uncertainty, dict) else {}
-    dynamic_cost_stressed = path_uncertainty.get("dynamic_cost_stressed")
-    dynamic_cost_stressed = (
-        dynamic_cost_stressed if isinstance(dynamic_cost_stressed, dict) else {}
+    valid_references = _portfolio_reference_loss_inputs(
+        stress_test, historical_evidence,
     )
-    path_drawdown = dynamic_cost_stressed.get("max_drawdown_pct")
-    path_drawdown = path_drawdown if isinstance(path_drawdown, dict) else {}
-    reference_candidates = [
-        (
-            "고정 충격",
-            capital_guard.get("worst_loss_pct"),
-        ),
-        (
-            "관측 최대낙폭",
-            metrics.get("max_drawdown_pct"),
-        ),
-        (
-            "재표본 MDD 90백분위",
-            path_drawdown.get("p90"),
-        ),
-    ]
-    valid_references: list[dict[str, Any]] = []
-    for label, raw_value in reference_candidates:
-        try:
-            value = float(raw_value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(value) and value >= 0:
-            valid_references.append({"label": label, "loss_pct": round(value, 4)})
     reference_loss_pct = (
         max(row["loss_pct"] for row in valid_references)
         if valid_references else None

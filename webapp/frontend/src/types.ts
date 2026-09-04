@@ -504,6 +504,23 @@ export interface PortfolioAccountAnalysis {
     message: string
   }
   loss_guard?: PortfolioCapitalGuard
+  reference_loss_guard?: {
+    status: "within_limits" | "over_limits" | "needs_evidence"
+    within_limit: boolean
+    account_total_value_krw: number
+    loss_budget_krw: number
+    reference_inputs: Array<{
+      id: "fixed_shock" | "observed_drawdown" | "resampled_p90"
+      label: string
+      loss_pct: number
+    }>
+    reference_inputs_complete: boolean
+    reference_loss_source: string | null
+    reference_loss_pct: number | null
+    reference_loss_amount_krw: number | null
+    message: string
+    method_boundary: string
+  }
 }
 
 export interface PortfolioAccountCashFlow {
@@ -681,7 +698,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration" | "account_pilot"
+    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_concentration" | "account_pilot"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -699,7 +716,11 @@ export interface PortfolioEntryPlanComparison {
   available_excess_cash_krw: number | null
   cash_check_status: "not_checked" | "setup_needed" | "account_check_required" | "within_available_excess" | "over_available_excess"
   reference_loss_pct: number | null
-  reference_inputs: Array<{ label: string; loss_pct: number }>
+  reference_inputs: Array<{
+    id: "fixed_shock" | "observed_drawdown" | "resampled_p90"
+    label: string
+    loss_pct: number
+  }>
   research_url: string
   options: Array<{
     id: "immediate" | "three_month_cost_averaging"

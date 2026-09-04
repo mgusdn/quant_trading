@@ -2359,7 +2359,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m11-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m12-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -2510,17 +2510,19 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
         if row["id"].startswith("account_")
     }
     assert set(account_checks) == {
-        "account_scope", "account_loss", "account_current_loss",
+        "account_scope", "account_loss", "account_reference_loss", "account_current_loss",
         "account_classification", "account_concentration", "account_pilot",
     }
     assert all(
         row["status"] == "passed" for key, row in account_checks.items()
-        if key != "account_pilot"
+        if key not in {"account_reference_loss", "account_pilot"}
     )
+    assert account_checks["account_reference_loss"]["status"] == "pending"
     assert account_checks["account_pilot"]["status"] == "pending"
     assert account_body["connected"] is True and account_body["actionable"] is True
     assert account_body["scope_guard"]["status"] == "aligned"
     assert account_body["loss_guard"]["status"] == "within_limits"
+    assert account_body["reference_loss_guard"]["status"] == "needs_evidence"
     assert account_body["current_loss_guard"]["status"] == "within_limits"
     assert account_body["concentration_guard"]["status"] == "within_limit"
     assert account_body["current_weights"]["equity"] == 80.0
@@ -2935,7 +2937,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 19
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 20
     assert any(
         row["id"] == "account_pilot" and row["status"] == "passed"
         for row in cash_limited_body["large_allocation_readiness"]["criteria"]
@@ -2964,7 +2966,13 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(order, "create_market_order") as create_order:
         cash_verified_response = TestClient(appmod.app).get("/api/portfolio-plan")
     assert cash_verified_response.status_code == 200, cash_verified_response.text
-    verified_entry = cash_verified_response.json()["entry_plan_comparison"]
+    cash_verified_body = cash_verified_response.json()
+    assert cash_verified_body["account"]["reference_loss_guard"]["status"] == "within_limits"
+    assert any(
+        row["id"] == "account_reference_loss" and row["status"] == "passed"
+        for row in cash_verified_body["large_allocation_readiness"]["criteria"]
+    )
+    verified_entry = cash_verified_body["entry_plan_comparison"]
     assert verified_entry["status"] == "review_options"
     assert verified_entry["cash_check_status"] == "within_available_excess"
     assert [row["id"] for row in verified_entry["options"]] == [
@@ -2973,6 +2981,48 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert sum(
         row["amount_krw"] for row in verified_entry["options"][1]["steps"]
     ) == 2_000_000
+    create_order.assert_not_called()
+
+    actual_principal_over_guard = {
+        "status": "over_limits", "within_limit": False,
+        "account_total_value_krw": 10_000_000,
+        "loss_budget_krw": 4_000_000,
+        "reference_inputs": [], "reference_inputs_complete": True,
+        "reference_loss_source": "재표본 MDD 90백분위",
+        "reference_loss_pct": 41.0,
+        "reference_loss_amount_krw": 4_100_000,
+        "message": "실제 계좌 복합 환산손실 4,100,000원이 예산을 초과해요.",
+        "method_boundary": "미래 손실 상한이 아닌 단순 환산",
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "build_account_reference_loss_guard",
+                           return_value=actual_principal_over_guard) as reference_guard, \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        actual_principal_over_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert actual_principal_over_response.status_code == 200
+    actual_principal_over_body = actual_principal_over_response.json()
+    assert actual_principal_over_body["account"]["actionable"] is False
+    assert actual_principal_over_body["account"]["suggestions"] == []
+    assert actual_principal_over_body["contribution_plan"]["status"] == "blocked"
+    assert actual_principal_over_body["large_allocation_readiness"]["status"] == "blocked"
+    assert actual_principal_over_body["entry_plan_comparison"]["status"] == "locked"
+    assert any(
+        row["id"] == "account_reference_loss" and row["status"] == "blocked"
+        for row in actual_principal_over_body["large_allocation_readiness"]["criteria"]
+    )
+    assert "4,100,000원" in actual_principal_over_body["account"]["note"]
+    reference_guard.assert_called_once()
     create_order.assert_not_called()
 
     stale_regime = {
@@ -3051,10 +3101,11 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 17
-    assert concentrated_gate["checks_total"] == 19
+    assert concentrated_gate["checks_passed"] == 18
+    assert concentrated_gate["checks_total"] == 20
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
+    assert concentrated_checks["account_reference_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"
     assert concentrated_checks["account_classification"] == "passed"
     assert concentrated_checks["account_concentration"] == "blocked"

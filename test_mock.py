@@ -601,11 +601,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["pilot"]["long_gap_treatment"]
         == "preserve_as_restart_baseline_without_return"
     )
-    assert methodology_fingerprint.startswith("m11-")
+    assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
+    assert methodology_fingerprint.startswith("m12-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c11-")
+    assert core_methodology_fingerprint.startswith("c12-")
     assert pilot_methodology_fingerprint.startswith("pm4-")
-    assert policy_fingerprint.startswith("v11-")
+    assert policy_fingerprint.startswith("v12-")
     assert pilot_fingerprint.startswith("p4-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -2511,6 +2512,34 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_allowed["status"] == "eligible_for_review"
     assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 7
 
+    reference_over = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "sufficient", "meets_large_allocation_standard": True,
+            "message": "12개월 관찰 완료",
+        }, account_reference_loss_guard={
+            "status": "over_limits", "within_limit": False,
+            "message": "실제 계좌 환산손실 262만원이 예산 255만원을 초과",
+        },
+    )
+    reference_checks = {row["id"]: row for row in reference_over["criteria"]}
+    assert reference_over["status"] == "blocked"
+    assert reference_over["can_consider_large_allocation"] is False
+    assert reference_checks["account_reference_loss"]["status"] == "blocked"
+    assert "262만원" in reference_over["next_action"]
+
+    reference_pending = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "sufficient", "meets_large_allocation_standard": True,
+            "message": "12개월 관찰 완료",
+        }, account_reference_loss_guard={
+            "status": "needs_evidence", "within_limit": False,
+            "message": "세 손실 기준이 필요",
+        },
+    )
+    assert reference_pending["status"] == "evidence_needed"
+    assert reference_pending["can_consider_large_allocation"] is False
+    assert reference_pending["next_action"] == "세 손실 기준이 필요"
+
     concentrated = portfolio.analyze_account(
         [
             {"symbol": "AAPL", "quantity": "8", "lastPrice": "10", "currency": "KRW"},
@@ -2627,6 +2656,52 @@ def test_portfolio_account_scope_guard_requires_same_analysis_principal():
     except ValueError as error:
         assert "0~20%" in str(error)
     print("✅ portfolio.build_account_scope_guard: 계좌·손실검사 원금 ±5% 일치 강제 OK")
+
+
+def test_portfolio_account_reference_loss_guard_rechecks_actual_principal():
+    stress = {"capital_guard": {"worst_loss_pct": 20.0}}
+    history = {
+        "metrics": {"max_drawdown_pct": 24.0},
+        "path_uncertainty": {
+            "dynamic_cost_stressed": {"max_drawdown_pct": {"p90": 25.0}},
+        },
+    }
+    # 설문 원금 1,000만원에서는 250만원이지만, 허용오차 상단의 실제 계좌
+    # 1,050만원에는 262.5만원이므로 255만원 예산을 통과시키면 안 된다.
+    over = portfolio.build_account_reference_loss_guard(
+        10_500_000, 2_550_000, stress, history,
+    )
+    assert over["status"] == "over_limits"
+    assert over["within_limit"] is False
+    assert over["reference_inputs_complete"] is True
+    assert over["reference_loss_source"] == "재표본 MDD 90백분위"
+    assert over["reference_loss_pct"] == 25.0
+    assert over["reference_loss_amount_krw"] == 2_625_000
+    assert "2,625,000원" in over["message"]
+
+    exact = portfolio.build_account_reference_loss_guard(
+        10_500_000, 2_625_000, stress, history,
+    )
+    assert exact["status"] == "within_limits"
+    assert exact["within_limit"] is True
+
+    missing = portfolio.build_account_reference_loss_guard(
+        10_500_000, 2_625_000, stress, {"metrics": None},
+    )
+    assert missing["status"] == "needs_evidence"
+    assert missing["reference_inputs_complete"] is False
+    assert "관측 최대낙폭" in missing["message"]
+    assert "재표본 MDD 90백분위" in missing["message"]
+
+    for principal, budget in ((-1, 100), (100, -1), (float("nan"), 100)):
+        try:
+            portfolio.build_account_reference_loss_guard(
+                principal, budget, stress, history,
+            )
+            raise AssertionError("음수·비유한 계좌 총액과 손실예산을 거부해야 해요")
+        except ValueError as error:
+            assert "유한한 0 이상" in str(error)
+    print("✅ portfolio 연결 계좌 복합 손실: 실제 총액 재환산·정확한 예산 경계·근거 누락 차단 OK")
 
 
 def test_sma():
@@ -5054,6 +5129,7 @@ if __name__ == "__main__":
     test_portfolio_connected_account_gate_requires_classification_and_diversification()
     test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis()
     test_portfolio_account_scope_guard_requires_same_analysis_principal()
+    test_portfolio_account_reference_loss_guard_rechecks_actual_principal()
     test_portfolio_account_pilot_separates_cash_flows_and_policy_periods()
     test_sma()
     test_ma_crossover_round_trip()
