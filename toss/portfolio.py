@@ -921,6 +921,8 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
                 "cash_flow_dates_required": True,
                 "policy_fingerprint_scope": "risk_level_and_asset_classification",
+                "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+                "target_deviation_trigger": "greater_than_or_equal",
                 "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
             },
         },
@@ -1374,6 +1376,69 @@ def _account_pilot_local_date(value: Any) -> date:
         raise ValueError("관찰 시각 형식이 올바르지 않아요.") from exc
 
 
+def _account_pilot_allocation_check(
+    observation: dict[str, Any], maximum_deviation_pct: float,
+) -> dict[str, Any]:
+    """서버가 저장한 현재·목표 비중과 최대 이탈값의 일관성을 확인한다."""
+    weights = observation.get("weights_pct")
+    targets = observation.get("target_weights_pct")
+    if not isinstance(weights, dict) or not isinstance(targets, dict):
+        return {
+            "max_deviation_pct": None, "within_policy": False,
+            "error": "관찰의 현재·목표 자산군 비중이 없어요.",
+        }
+    normalized_weights: dict[str, float] = {}
+    normalized_targets: dict[str, float] = {}
+    try:
+        for asset in ASSET_CLASSES:
+            current = float(weights[asset])
+            target = float(targets[asset])
+            if (
+                not math.isfinite(current) or not math.isfinite(target)
+                or current < 0 or target < 0 or current > 100 or target > 100
+            ):
+                raise ValueError
+            normalized_weights[asset] = current
+            normalized_targets[asset] = target
+    except (KeyError, TypeError, ValueError):
+        return {
+            "max_deviation_pct": None, "within_policy": False,
+            "error": "관찰의 네 자산군 현재·목표 비중을 확인하세요.",
+        }
+    if (
+        abs(sum(normalized_weights.values()) - 100) > 0.01
+        or abs(sum(normalized_targets.values()) - 100) > 0.01
+    ):
+        return {
+            "max_deviation_pct": None, "within_policy": False,
+            "error": "관찰의 현재·목표 자산군 비중 합이 100%가 아니에요.",
+        }
+    computed = max(
+        abs(normalized_weights[asset] - normalized_targets[asset])
+        for asset in ASSET_CLASSES
+    )
+    try:
+        stored = float(observation.get("max_deviation_pct"))
+        if not math.isfinite(stored) or stored < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {
+            "max_deviation_pct": None, "within_policy": False,
+            "error": "관찰의 목표비중 최대 이탈값이 올바르지 않아요.",
+        }
+    if abs(stored - computed) > 0.001:
+        return {
+            "max_deviation_pct": round(computed, 6), "within_policy": False,
+            "error": "저장된 목표비중 이탈값이 자산군 비중과 일치하지 않아요.",
+        }
+    return {
+        "max_deviation_pct": round(computed, 6),
+        # 5%p 이상일 때 리밸런싱을 제안하므로 정확히 경계인 관찰도 제외한다.
+        "within_policy": computed + 1e-9 < maximum_deviation_pct,
+        "error": None,
+    }
+
+
 def analyze_account_pilot(
     observations: list[dict[str, Any]] | None,
     current_policy_fingerprint: str,
@@ -1381,6 +1446,7 @@ def analyze_account_pilot(
     declared_loss_ceiling_pct: float | None = None,
     loss_budget_ceiling_pct: float | None = None,
     required_intervals: int = ACCOUNT_PILOT_REQUIRED_INTERVALS,
+    maximum_target_deviation_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """외부 현금흐름을 분리한 실계좌 월 관찰을 분석한다.
@@ -1394,6 +1460,12 @@ def analyze_account_pilot(
         raise ValueError("현재 운용정책 지문이 필요해요.")
     if required_intervals < 1:
         raise ValueError("required_intervals는 1 이상이어야 해요.")
+    if (
+        not math.isfinite(float(maximum_target_deviation_pct))
+        or float(maximum_target_deviation_pct) <= 0
+    ):
+        raise ValueError("목표비중 최대 이탈 기준은 유한한 0 초과 비율이어야 해요.")
+    maximum_target_deviation_pct = float(maximum_target_deviation_pct)
     ceilings: list[float] = []
     declared_ceiling = None
     budget_ceiling = None
@@ -1431,6 +1503,10 @@ def analyze_account_pilot(
         except ValueError:
             invalid_records += 1
     matching.sort(key=lambda row: row[0])
+    allocation_checks = {
+        id(item): _account_pilot_allocation_check(item, maximum_target_deviation_pct)
+        for _recorded_at, _local_date, item in matching
+    }
     today = as_of or date.today()
     common = {
         "policy_fingerprint": current_policy_fingerprint,
@@ -1438,6 +1514,7 @@ def analyze_account_pilot(
         "required_observations": required_intervals + 1,
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
+        "maximum_target_deviation_pct": maximum_target_deviation_pct,
         "stored_observations": len(stored),
         "excluded_policy_observations": sum(
             1 for item in stored
@@ -1453,7 +1530,9 @@ def analyze_account_pilot(
         "methodology_note": (
             "외부 입·출금의 금액과 날짜를 분리한 Modified Dietz 월간 추정치예요. "
             "입·출금 직전·직후마다 계좌를 평가하는 정확한 TWR보다 오차가 클 수 있고, "
-            "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요."
+            "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
+            f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
+            "미만일 때만 큰 비중용 연속 관찰로 셉니다."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
@@ -1467,6 +1546,7 @@ def analyze_account_pilot(
             "meets_large_allocation_standard": False,
             "current_policy_observations": 0,
             "valid_intervals": 0,
+            "allocation_adherent_intervals": 0,
             "current_interval_streak": 0,
             "latest_recorded_at": None,
             "earliest_next_observation_date": None,
@@ -1477,6 +1557,8 @@ def analyze_account_pilot(
             "declared_loss_ceiling_pct": declared_ceiling,
             "loss_budget_ceiling_pct": budget_ceiling,
             "effective_loss_ceiling_pct": ceiling,
+            "latest_max_deviation_pct": None,
+            "latest_allocation_within_policy": None,
             "intervals": [],
             "latest_interval_status": "baseline_needed",
             "message": (
@@ -1498,9 +1580,17 @@ def analyze_account_pilot(
             raise ValueError
     except (TypeError, ValueError):
         baseline_errors.append("첫 기준점 계좌 평가액이 0보다 큰 유한한 금액이어야 해요.")
+    first_allocation = allocation_checks[id(first_item)]
+    if first_allocation["error"]:
+        baseline_errors.append(str(first_allocation["error"]))
 
     for (_start_at, start_on, start), (_end_at, end_on, end) in zip(matching, matching[1:]):
         errors: list[str] = []
+        start_allocation = allocation_checks[id(start)]
+        end_allocation = allocation_checks[id(end)]
+        for allocation in (start_allocation, end_allocation):
+            if allocation["error"]:
+                errors.append(str(allocation["error"]))
         duration_days = (end_on - start_on).days
         if not ACCOUNT_PILOT_MIN_INTERVAL_DAYS <= duration_days <= ACCOUNT_PILOT_MAX_INTERVAL_DAYS:
             errors.append(
@@ -1561,6 +1651,23 @@ def analyze_account_pilot(
                     errors.append("계좌 가치와 현금흐름을 재확인하세요. 유효한 수익률을 계산할 수 없어요.")
                 else:
                     return_pct = round(interval_return * 100, 6)
+        policy_adherent = (
+            not start_allocation["error"] and not end_allocation["error"]
+            and bool(start_allocation["within_policy"])
+            and bool(end_allocation["within_policy"])
+        )
+        adherence_error = None
+        if not policy_adherent and not start_allocation["error"] and not end_allocation["error"]:
+            if not start_allocation["within_policy"]:
+                adherence_error = (
+                    f"구간 시작 계좌가 목표에서 {start_allocation['max_deviation_pct']:.1f}%p "
+                    f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요."
+                )
+            else:
+                adherence_error = (
+                    f"구간 종료 계좌가 목표에서 {end_allocation['max_deviation_pct']:.1f}%p "
+                    f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요."
+                )
         interval_rows.append({
             "period_from": start_on.isoformat(),
             "period_to": end_on.isoformat(),
@@ -1571,11 +1678,15 @@ def analyze_account_pilot(
             "ending_value_krw": int(round(ending_value)),
             "external_cash_flow_krw": int(round(cash_flow_total)),
             "error": errors[0] if errors else None,
+            "policy_adherent": policy_adherent,
+            "start_max_deviation_pct": start_allocation["max_deviation_pct"],
+            "end_max_deviation_pct": end_allocation["max_deviation_pct"],
+            "adherence_error": adherence_error,
         })
 
     trailing_valid: list[dict[str, Any]] = []
     for row in interval_rows:
-        if row["status"] == "valid":
+        if row["status"] == "valid" and row["policy_adherent"]:
             trailing_valid.append(row)
         else:
             trailing_valid = []
@@ -1589,6 +1700,7 @@ def analyze_account_pilot(
             max_drawdown_pct = max(max_drawdown_pct, (peak - wealth) / peak * 100)
 
     _latest_at, latest_on, latest_item = matching[-1]
+    latest_allocation = allocation_checks[id(latest_item)]
     latest_age_days = (today - latest_on).days
     stale = latest_age_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
     future_dated = latest_age_days < 0
@@ -1615,6 +1727,13 @@ def analyze_account_pilot(
             f"마지막 관찰 후 {latest_age_days}일이 지났어요. 현재 계좌 가치와 "
             "그 사이 외부 입·출금을 확인해 새 관찰을 남기세요."
         )
+    elif not latest_allocation["within_policy"]:
+        status = "allocation_deviation"
+        message = (
+            f"현재 계좌가 목표비중에서 최대 {latest_allocation['max_deviation_pct']:.1f}%p "
+            f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요. 기록은 "
+            "보존하지만 큰 비중용 연속 관찰은 다시 시작해요."
+        )
     elif loss_exceeded:
         status = "loss_limit_exceeded"
         message = (
@@ -1626,6 +1745,15 @@ def analyze_account_pilot(
         message = (
             f"현재 정책으로 연속 {current_streak}개 월간 구간을 관찰했어요. "
             "이는 실제 운용 기록이지 미래 안정성 인증은 아니에요."
+        )
+    elif (
+        interval_rows and interval_rows[-1]["status"] == "valid"
+        and not interval_rows[-1]["policy_adherent"]
+    ):
+        status = "observing"
+        message = (
+            "현재 계좌는 목표비중 범위로 돌아왔지만 이번 구간의 시작점이 범위 밖이었어요. "
+            f"다음 관찰까지 범위를 유지하면 {required_intervals}개 연속 관찰의 첫 구간이 됩니다."
         )
     else:
         status = "observing"
@@ -1640,6 +1768,10 @@ def analyze_account_pilot(
         "meets_large_allocation_standard": status == "sufficient",
         "current_policy_observations": len(matching),
         "valid_intervals": sum(1 for row in interval_rows if row["status"] == "valid"),
+        "allocation_adherent_intervals": sum(
+            1 for row in interval_rows
+            if row["status"] == "valid" and row["policy_adherent"]
+        ),
         "current_interval_streak": current_streak,
         "latest_recorded_at": str(latest_item.get("recorded_at")),
         "earliest_next_observation_date": (
@@ -1656,6 +1788,8 @@ def analyze_account_pilot(
         "declared_loss_ceiling_pct": declared_ceiling,
         "loss_budget_ceiling_pct": budget_ceiling,
         "effective_loss_ceiling_pct": ceiling,
+        "latest_max_deviation_pct": latest_allocation["max_deviation_pct"],
+        "latest_allocation_within_policy": latest_allocation["within_policy"],
         "intervals": interval_rows,
         "latest_interval_status": latest_interval_status,
         "message": message,
@@ -2067,7 +2201,9 @@ def add_account_checks_to_large_allocation_readiness(
     pilot_ready = bool(
         account_pilot and account_pilot.get("meets_large_allocation_standard")
     )
-    pilot_blocked = pilot_status in {"invalid", "loss_limit_exceeded"}
+    pilot_blocked = pilot_status in {
+        "invalid", "allocation_deviation", "loss_limit_exceeded",
+    }
     pilot_detail = str(
         account_pilot.get("message")
         if account_pilot else
@@ -2141,7 +2277,7 @@ def add_account_checks_to_large_allocation_readiness(
         result.update({
             "status": "blocked",
             "can_consider_large_allocation": False,
-            "headline": "실계좌 파일럿의 손실·기록을 먼저 재확인하세요",
+            "headline": "실계좌 파일럿의 비중 이탈·손실·기록을 먼저 재확인하세요",
             "next_action": pilot_detail,
         })
     elif pilot_required and not pilot_ready and readiness.get("status") == "eligible_for_review":

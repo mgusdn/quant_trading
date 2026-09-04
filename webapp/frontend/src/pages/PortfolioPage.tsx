@@ -40,6 +40,7 @@ const ACCOUNT_PILOT_LABEL = {
   sufficient: "12개월 관찰 완료",
   stale: "관찰 지연",
   invalid: "기록 재확인",
+  allocation_deviation: "목표비중 이탈",
   loss_limit_exceeded: "손실 기준 초과",
 }
 const HISTORY_GUARD_LABEL = {
@@ -1983,6 +1984,8 @@ export function PortfolioPage() {
                     <span><small>연속 유효 구간</small><b>{plan.account_pilot.current_interval_streak}/{plan.account_pilot.required_intervals}</b></span>
                     <span><small>누적 추정 수익률</small><b>{formatReturnPct(plan.account_pilot.cumulative_return_pct)}</b></span>
                     <span><small>관찰 최대낙폭</small><b>{formatReturnPct(plan.account_pilot.max_drawdown_pct === null ? null : -plan.account_pilot.max_drawdown_pct)}</b></span>
+                    <span><small>최신 목표 차이</small><b>{plan.account_pilot.latest_max_deviation_pct === null
+                      ? "—" : `${plan.account_pilot.latest_max_deviation_pct.toFixed(1)}%p`}</b></span>
                   </div>
                   <div className="progress-track" role="progressbar"
                     aria-label={`실계좌 파일럿 ${plan.account_pilot.current_interval_streak}개월`}

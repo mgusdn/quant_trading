@@ -2443,6 +2443,17 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
+    pilot_deviated = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "allocation_deviation", "meets_large_allocation_standard": False,
+            "message": "현재 계좌가 목표에서 5.0%p 벗어남",
+        },
+    )
+    assert pilot_deviated["status"] == "blocked"
+    assert pilot_deviated["can_consider_large_allocation"] is False
+    assert pilot_deviated["criteria"][-1]["status"] == "blocked"
+    assert "5.0%p" in pilot_deviated["next_action"]
+
     pilot_allowed = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean, {
             "status": "sufficient", "meets_large_allocation_standard": True,
@@ -2480,7 +2491,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert statuses["account_classification"] == "blocked"
     assert statuses["account_concentration"] == "blocked"
     assert "MYSTERY" in unclassified["next_action"]
-    print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·집중도·실계좌 12개월 파일럿 강제 OK")
+    print("✅ portfolio 큰 비중 계좌 게이트: 전체 분류·집중도·목표비중 준수·실계좌 파일럿 강제 OK")
 
 
 def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
@@ -4603,6 +4614,12 @@ def _daily_series(day0_iso: str, n: int, start: float = 100.0, step: float = 1.0
 
 def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     policy_id = "v-test-current"
+    target_weights = {"equity": 60, "bond": 25, "gold": 10, "cash": 5}
+    allocation_snapshot = {
+        "weights_pct": dict(target_weights),
+        "target_weights_pct": dict(target_weights),
+        "max_deviation_pct": 0,
+    }
     observation_dates = [
         "2025-08-01", "2025-09-01", "2025-10-01", "2025-11-01",
         "2025-12-01", "2026-01-01", "2026-02-01", "2026-03-01",
@@ -4614,6 +4631,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
         "recorded_at": f"{observation_dates[0]}T09:00:00+09:00",
         "policy_fingerprint": policy_id,
         "total_value_krw": 10_000_000,
+        **allocation_snapshot,
         "cash_flows_confirmed": True,
         "external_cash_flows": [],
     }]
@@ -4630,6 +4648,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
             "recorded_at": f"{observed_on}T09:00:00+09:00",
             "policy_fingerprint": policy_id,
             "total_value_krw": value,
+            **allocation_snapshot,
             "cash_flows_confirmed": True,
             "external_cash_flows": [{
                 "occurred_on": flow_on.isoformat(), "amount_krw": cash_flow,
@@ -4654,6 +4673,9 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["status"] == "sufficient"
     assert result["current_policy_observations"] == 13
     assert result["current_interval_streak"] == result["required_intervals"] == 12
+    assert result["allocation_adherent_intervals"] == 12
+    assert result["latest_allocation_within_policy"] is True
+    assert result["latest_max_deviation_pct"] == 0
     assert result["excluded_policy_observations"] == 1
     assert abs(result["cumulative_return_pct"] - 12.682503) < 1e-5
     assert result["max_drawdown_pct"] == 0
@@ -4661,6 +4683,45 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["return_method"] == "modified_dietz_estimate"
     assert "단순 평가액 증감을 성과로 사용하지 않" in result["methodology_note"]
     assert "보장되지 않" in result["guarantee_boundary"]
+
+    exact_threshold = [dict(row) for row in observations]
+    exact_threshold[-1] = {
+        **exact_threshold[-1],
+        "weights_pct": {"equity": 65, "bond": 20, "gold": 10, "cash": 5},
+        "max_deviation_pct": 5,
+    }
+    deviated = portfolio.analyze_account_pilot(
+        exact_threshold, policy_id, as_of=date(2026, 9, 1),
+    )
+    assert deviated["status"] == "allocation_deviation"
+    assert deviated["current_interval_streak"] == 0
+    assert deviated["latest_allocation_within_policy"] is False
+    assert deviated["intervals"][-1]["status"] == "valid"
+    assert deviated["intervals"][-1]["policy_adherent"] is False
+    assert "5.0%p 미만" in deviated["message"]
+
+    interrupted = [dict(row) for row in observations]
+    interrupted[6] = {
+        **interrupted[6],
+        "weights_pct": {"equity": 66, "bond": 19, "gold": 10, "cash": 5},
+        "max_deviation_pct": 6,
+    }
+    restarted = portfolio.analyze_account_pilot(
+        interrupted, policy_id, as_of=date(2026, 9, 1),
+    )
+    assert restarted["status"] == "observing"
+    assert restarted["current_interval_streak"] == 5
+    assert restarted["allocation_adherent_intervals"] == 10
+
+    inconsistent_allocation = [dict(row) for row in observations[:2]]
+    inconsistent_allocation[1] = {
+        **inconsistent_allocation[1], "max_deviation_pct": 3,
+    }
+    inconsistent = portfolio.analyze_account_pilot(
+        inconsistent_allocation, policy_id, as_of=date(2025, 9, 2),
+    )
+    assert inconsistent["status"] == "invalid"
+    assert "자산군 비중과 일치하지 않" in inconsistent["message"]
 
     bad_flow = [dict(row) for row in observations[:2]]
     bad_flow[1] = {
@@ -4697,6 +4758,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
             "recorded_at": "2026-09-05T00:30:00+09:00",
             "policy_fingerprint": policy_id,
             "total_value_krw": 10_000_000,
+            **allocation_snapshot,
             "cash_flows_confirmed": True,
             "external_cash_flows": [],
         },
@@ -4704,6 +4766,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
             "recorded_at": "2026-10-05T00:30:00+09:00",
             "policy_fingerprint": policy_id,
             "total_value_krw": 10_100_000,
+            **allocation_snapshot,
             "cash_flows_confirmed": True,
             "external_cash_flows": [
                 {"occurred_on": "2026-10-05", "amount_krw": 100_000},
@@ -4713,7 +4776,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert midnight_kst["status"] == "sufficient"
     assert midnight_kst["intervals"][0]["status"] == "valid"
     assert midnight_kst["latest_recorded_at"].startswith("2026-10-05")
-    print("✅ portfolio: 실계좌 현금흐름 분리·정책별 12개월 파일럿 분석 OK")
+    print("✅ portfolio: 실계좌 현금흐름 분리·목표비중 준수·정책별 12개월 파일럿 분석 OK")
 
 
 

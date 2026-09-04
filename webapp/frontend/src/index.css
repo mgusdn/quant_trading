@@ -929,6 +929,7 @@
 }
 
 .account-pilot.invalid,
+.account-pilot.allocation_deviation,
 .account-pilot.loss_limit_exceeded,
 .account-pilot.stale {
   background: var(--warn-dim);
@@ -962,7 +963,7 @@
 .account-pilot-metrics {
   display: grid;
   gap: 8px;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   margin: 14px 0 10px;
 }
 

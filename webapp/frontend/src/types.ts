@@ -536,21 +536,27 @@ export interface PortfolioAccountPilotInterval {
   ending_value_krw: number
   external_cash_flow_krw: number
   error: string | null
+  policy_adherent: boolean
+  start_max_deviation_pct: number | null
+  end_max_deviation_pct: number | null
+  adherence_error: string | null
 }
 
 export interface PortfolioAccountPilot {
-  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "loss_limit_exceeded"
+  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "loss_limit_exceeded"
   policy_fingerprint: string
   meets_large_allocation_standard: boolean
   required_intervals: number
   required_observations: number
   minimum_interval_days: number
   maximum_interval_days: number
+  maximum_target_deviation_pct: number
   stored_observations: number
   current_policy_observations: number
   excluded_policy_observations: number
   invalid_records: number
   valid_intervals: number
+  allocation_adherent_intervals: number
   current_interval_streak: number
   latest_recorded_at: string | null
   earliest_next_observation_date: string | null
@@ -561,6 +567,8 @@ export interface PortfolioAccountPilot {
   declared_loss_ceiling_pct: number | null
   loss_budget_ceiling_pct: number | null
   effective_loss_ceiling_pct: number | null
+  latest_max_deviation_pct: number | null
+  latest_allocation_within_policy: boolean | null
   intervals: PortfolioAccountPilotInterval[]
   latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid"
   return_method: "modified_dietz_estimate"

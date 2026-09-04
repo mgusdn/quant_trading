@@ -1079,7 +1079,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
         return list(stored)
 
     holdings = {"items": [
-        {"symbol": "VT", "name": "VT", "quantity": "65", "lastPrice": "100000",
+        {"symbol": "VT", "name": "VT", "quantity": "80", "lastPrice": "100000",
          "averagePurchasePrice": "100000", "currency": "KRW"},
         {"symbol": "BND", "name": "BND", "quantity": "10", "lastPrice": "100000",
          "averagePurchasePrice": "100000", "currency": "KRW"},
@@ -1088,7 +1088,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     ]}
 
     def buying_power(_client, currency):
-        return 2_000_000 if currency == "KRW" else 0
+        return 500_000 if currency == "KRW" else 0
 
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
@@ -1120,7 +1120,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     body = baseline.json()
     assert body["observation"]["total_value_krw"] == 10_000_000
     assert body["observation"]["values_krw"] == {
-        "equity": 6_500_000, "bond": 1_000_000, "gold": 500_000, "cash": 2_000_000,
+        "equity": 8_000_000, "bond": 1_000_000, "gold": 500_000, "cash": 500_000,
     }
     assert body["observation"]["data_source"] == "toss_account_query"
     assert body["observation"]["external_cash_flows"] == []
@@ -1130,6 +1130,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert body["account_pilot"]["policy_fingerprint"] == pilot_fingerprint
     assert pilot_fingerprint != portfolio.operating_policy_fingerprint(profile, confirmed_level)
     assert body["account_pilot"]["status"] == "observing"
+    assert body["account_pilot"]["latest_allocation_within_policy"] is True
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["cumulative_return_pct"] is None
     assert listed.status_code == 200 and len(listed.json()["items"]) == 1
