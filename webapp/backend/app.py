@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException, Query  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
 from pydantic import BaseModel, Field, StrictBool  # noqa: E402
+from starlette.middleware.trustedhost import TrustedHostMiddleware  # noqa: E402
 
 import account_history_store  # noqa: E402
 import brief  # noqa: E402
@@ -32,6 +33,11 @@ from toss import TossClient, account, backtest, cache, market, notify_telegram, 
 from toss.client import TossApiError  # noqa: E402
 
 app = FastAPI(title="toss_bot 대시보드 API")
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"],
+)
 
 DEV_FRONTEND_PORTS = (5173, 5174)
 DEV_FRONTEND_ORIGINS = [

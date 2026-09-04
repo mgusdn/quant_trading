@@ -97,6 +97,16 @@ def test_health():
     print("✅ /api/health OK")
 
 
+def test_backend_rejects_untrusted_host_header():
+    client = TestClient(appmod.app)
+    rejected = client.get("/api/health", headers={"Host": "malicious.example"})
+    assert rejected.status_code == 400
+    assert rejected.text == "Invalid host header"
+    allowed = client.get("/api/health", headers={"Host": "localhost:8000"})
+    assert allowed.status_code == 200
+    print("✅ 로컬 백엔드: 외부 Host 헤더 거부 + localhost 허용 OK")
+
+
 def test_telegram_status_reflects_env_configuration():
     with mock.patch.dict(os.environ, {"TOSS_TELEGRAM_BOT_TOKEN": "tok", "TOSS_TELEGRAM_CHAT_ID": "1"}):
         client = TestClient(appmod.app)
@@ -2624,6 +2634,7 @@ def test_portfolio_review_endpoint_rejects_records_before_next_quarter():
 
 if __name__ == "__main__":
     test_health()
+    test_backend_rejects_untrusted_host_header()
     test_telegram_status_reflects_env_configuration()
     test_backtest_ma_with_benchmark()
     test_backtest_ma_trailing_stop_and_minute_interval()
