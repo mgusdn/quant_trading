@@ -911,6 +911,11 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_krw": 300000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10000000,
+        "total_financial_assets_krw": 19000000,
+        "monthly_essential_expenses_krw": 1000000,
+        "emergency_reserve_krw": 6000000,
+        "near_term_spending_krw": 2000000,
+        "near_term_protected_funds_krw": 2000000,
         "planned_lump_sum_krw": 0,
         "max_loss_budget_krw": 2000000,
         "additional_annual_cost_pct": 1,
@@ -1534,6 +1539,13 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_assets)
     assert rejected.status_code == 422
 
+    invalid_protected_amount = _portfolio_profile(emergency_reserve_krw=-1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put(
+            "/api/portfolio-profile", json=invalid_protected_amount,
+        )
+    assert rejected.status_code == 422
+
     invalid_lump_sum = _portfolio_profile(planned_lump_sum_krw=-1)
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_lump_sum)
@@ -1664,7 +1676,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m7-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m8-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -1694,6 +1706,11 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     profile.pop("inflation_assumption_pct")
     profile.pop("additional_annual_cost_pct")
     profile.pop("rebalance_cost_bps")
+    profile.pop("total_financial_assets_krw")
+    profile.pop("monthly_essential_expenses_krw")
+    profile.pop("emergency_reserve_krw")
+    profile.pop("near_term_spending_krw")
+    profile.pop("near_term_protected_funds_krw")
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -1711,7 +1728,39 @@ def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
     assert response.json()["contribution_plan"]["status"] == "blocked"
     assert sum(response.json()["contribution_plan"]["allocations_krw"].values()) == 0
     assert response.json()["goal_funding"]["status"] == "setup_needed"
+    assert response.json()["protected_capital_guard"]["status"] == "needs_inputs"
     print("✅ /api/portfolio-plan: 기존 프로필의 손실예산·목표 기준 누락 호환 OK")
+
+
+def test_portfolio_plan_blocks_all_amounts_when_protected_capital_does_not_reconcile():
+    profile = _portfolio_profile(
+        experience_level="over_3y",
+        max_loss_budget_krw=4_000_000,
+        total_financial_assets_krw=17_000_000,
+    )
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    guard = body["protected_capital_guard"]
+    assert guard["status"] == "overallocated"
+    assert guard["unallocated_financial_assets_krw"] == -1_000_000
+    assert body["large_allocation_readiness"]["status"] == "blocked"
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert body["entry_plan_comparison"]["status"] == "locked"
+    assert any("중복 계산" in warning for warning in body["warnings"])
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 보호자금·투자자산 중복 시 모든 금액 제안 차단 OK")
 
 
 def test_portfolio_plan_connected_account_classifies_and_suggests():
@@ -2606,6 +2655,7 @@ if __name__ == "__main__":
     test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal()
     test_portfolio_plan_without_account_returns_target_and_no_orders()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
+    test_portfolio_plan_blocks_all_amounts_when_protected_capital_does_not_reconcile()
     test_portfolio_plan_connected_account_classifies_and_suggests()
     test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger()
     test_portfolio_plan_loss_guard_blocks_account_amount_suggestions()

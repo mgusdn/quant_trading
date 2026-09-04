@@ -337,6 +337,11 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_krw": 300_000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10_000_000,
+        "total_financial_assets_krw": 19_000_000,
+        "monthly_essential_expenses_krw": 1_000_000,
+        "emergency_reserve_krw": 6_000_000,
+        "near_term_spending_krw": 2_000_000,
+        "near_term_protected_funds_krw": 2_000_000,
         "planned_lump_sum_krw": 0,
         "max_loss_budget_krw": 2_000_000,
         "additional_annual_cost_pct": 1,
@@ -407,6 +412,56 @@ def test_portfolio_assessment_preparation_blockers_disable_ready_status():
     except ValueError as error:
         assert "투자 가능 자산보다" in str(error)
     print("✅ portfolio.assess_profile: 단기자금/기간/비상금/고금리부채 준비 단계 OK")
+
+
+def test_portfolio_protected_capital_guard_reconciles_actual_amounts():
+    stable = portfolio.build_protected_capital_guard(_portfolio_profile(
+        emergency_fund_months=4,
+        total_financial_assets_krw=15_000_000,
+        monthly_essential_expenses_krw=1_000_000,
+        emergency_reserve_krw=3_000_000,
+        near_term_spending_krw=2_000_000,
+        near_term_protected_funds_krw=2_000_000,
+    ))
+    assert stable["status"] == "ready"
+    assert stable["required_emergency_months"] == 3
+    assert stable["actual_emergency_months"] == 3
+    assert stable["available_investable_assets_krw"] == 10_000_000
+    assert stable["unallocated_financial_assets_krw"] == 0
+
+    variable = portfolio.build_protected_capital_guard(_portfolio_profile(
+        emergency_fund_months=4, income_stability="variable",
+        emergency_reserve_krw=3_000_000,
+    ))
+    assert variable["status"] == "insufficient_emergency"
+    assert variable["required_emergency_months"] == 6
+    assert variable["meets_large_allocation_standard"] is False
+
+    missing = portfolio.build_protected_capital_guard(_portfolio_profile(
+        total_financial_assets_krw=0,
+    ))
+    assert missing["status"] == "needs_inputs"
+
+    near_term_shortfall = portfolio.build_protected_capital_guard(_portfolio_profile(
+        near_term_spending_krw=3_000_000,
+        near_term_protected_funds_krw=2_000_000,
+    ))
+    assert near_term_shortfall["status"] == "insufficient_near_term"
+    assert "1,000,000원" in near_term_shortfall["message"]
+
+    double_counted = portfolio.build_protected_capital_guard(_portfolio_profile(
+        total_financial_assets_krw=17_999_999,
+    ))
+    assert double_counted["status"] == "overallocated"
+    assert double_counted["unallocated_financial_assets_krw"] == -1
+
+    for field, invalid in (("emergency_reserve_krw", -1), ("total_financial_assets_krw", float("nan"))):
+        try:
+            portfolio.build_protected_capital_guard(_portfolio_profile(**{field: invalid}))
+            raise AssertionError("보호자금의 음수·비유한 입력은 거부해야 해요")
+        except ValueError as error:
+            assert "유한한 0 이상" in str(error)
+    print("✅ portfolio.build_protected_capital_guard: 비상금·단기지출·총자산 금액 대조 OK")
 
 
 def test_portfolio_allocations_sum_to_100_for_every_profile_and_regime():
@@ -517,9 +572,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
-    assert methodology_fingerprint.startswith("m7-")
+    assert methodology_fingerprint.startswith("m8-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert policy_fingerprint.startswith("v7-")
+    assert policy_fingerprint.startswith("v8-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -550,6 +605,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(
         {**profile, "rebalance_cost_bps": 30}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "emergency_reserve_krw": 6_500_000}, "moderate",
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(
@@ -1829,6 +1887,21 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert eligible["checks_passed"] == eligible["checks_total"] == 10
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    protected_capital_blocked = portfolio.build_protected_capital_guard({
+        **profile, "total_financial_assets_krw": 0,
+    })
+    protected_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews,
+        protected_capital_guard=protected_capital_blocked,
+    )
+    assert protected_gate["status"] == "blocked"
+    assert protected_gate["can_consider_large_allocation"] is False
+    protected_criterion = next(
+        row for row in protected_gate["criteria"] if row["id"] == "protected_capital"
+    )
+    assert protected_criterion["status"] == "blocked"
+    assert "총 금융자산" in protected_criterion["detail"]
 
     current_profile = portfolio.assess_profile_freshness(
         "2026-09-01T09:00:00+09:00", as_of=date(2026, 9, 4),
@@ -4479,6 +4552,7 @@ if __name__ == "__main__":
     test_portfolio_assessment_uses_more_conservative_axis_and_blocks_upward_override()
     test_portfolio_assessment_score_boundaries()
     test_portfolio_assessment_preparation_blockers_disable_ready_status()
+    test_portfolio_protected_capital_guard_reconciles_actual_amounts()
     test_portfolio_allocations_sum_to_100_for_every_profile_and_regime()
     test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()

@@ -110,6 +110,11 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   monthly_contribution_krw: 0,
   monthly_contribution_day: 25,
   investable_assets_krw: 0,
+  total_financial_assets_krw: 0,
+  monthly_essential_expenses_krw: 0,
+  emergency_reserve_krw: 0,
+  near_term_spending_krw: 0,
+  near_term_protected_funds_krw: 0,
   planned_lump_sum_krw: 0,
   max_loss_budget_krw: 0,
   additional_annual_cost_pct: 1,
@@ -321,6 +326,20 @@ function ProfileForm({
           </select>
         </div>
         <div className="field">
+          <label htmlFor="portfolio-essential-expenses">월 필수생활비</label>
+          <input id="portfolio-essential-expenses" type="number" min={0} step={10000}
+            value={value.monthly_essential_expenses_krw}
+            onChange={(e) => set("monthly_essential_expenses_krw", Number(e.target.value))} />
+          <small className="hint">주거·식비·보험료 등 소득이 끊겨도 나갈 월 금액</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-emergency-reserve">실제 비상금</label>
+          <input id="portfolio-emergency-reserve" type="number" min={0} step={100000}
+            value={value.emergency_reserve_krw}
+            onChange={(e) => set("emergency_reserve_krw", Number(e.target.value))} />
+          <small className="hint">투자하지 않고 즉시 쓸 수 있는 전용 보호자금</small>
+        </div>
+        <div className="field">
           <label htmlFor="portfolio-income">소득 안정성</label>
           <select id="portfolio-income" value={value.income_stability}
             onChange={(e) => set("income_stability", e.target.value as PortfolioProfile["income_stability"])}>
@@ -371,6 +390,27 @@ function ProfileForm({
           <input id="portfolio-contribution" type="number" min={0} step={10000}
             value={value.monthly_contribution_krw}
             onChange={(e) => set("monthly_contribution_krw", Number(e.target.value))} />
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-total-assets">총 금융자산</label>
+          <input id="portfolio-total-assets" type="number" min={0} step={100000}
+            value={value.total_financial_assets_krw}
+            onChange={(e) => set("total_financial_assets_krw", Number(e.target.value))} />
+          <small className="hint">부동산은 빼고, 비상금·단기자금·투자자산을 모두 포함한 금액</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-near-term-spending">3년 내 예정지출</label>
+          <input id="portfolio-near-term-spending" type="number" min={0} step={100000}
+            value={value.near_term_spending_krw}
+            onChange={(e) => set("near_term_spending_krw", Number(e.target.value))} />
+          <small className="hint">학비·보증금·차량 등 알려진 지출의 합계</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-near-term-protected">3년 내 자금 별도 보호액</label>
+          <input id="portfolio-near-term-protected" type="number" min={0} step={100000}
+            value={value.near_term_protected_funds_krw}
+            onChange={(e) => set("near_term_protected_funds_krw", Number(e.target.value))} />
+          <small className="hint">비상금과 중복하지 않게 별도로 분리한 금액</small>
         </div>
         <div className="field">
           <label htmlFor="portfolio-investable-assets">투자 가능 자산</label>
@@ -789,6 +829,33 @@ export function PortfolioPage() {
               </ol>
             </div>
           )}
+
+          <div className={`card large-allocation-card ${plan.protected_capital_guard.meets_large_allocation_standard ? "eligible_for_review" : "blocked"}`}>
+            <div className="card-title">
+              <span>보호자금 금액 대조</span>
+              <span className={`badge ${plan.protected_capital_guard.meets_large_allocation_standard ? "accent" : "warning"}`}>
+                {plan.protected_capital_guard.meets_large_allocation_standard ? "금액 대조 통과" : "금액 확인 필요"}
+              </span>
+            </div>
+            <p>{plan.protected_capital_guard.message}</p>
+            <div className="regime-evidence">
+              <span>필수생활비 {formatWon(plan.protected_capital_guard.monthly_essential_expenses_krw)}/월</span>
+              <span>비상금 {formatWon(plan.protected_capital_guard.emergency_reserve_krw)}</span>
+              <span>필요 비상금 {formatWon(plan.protected_capital_guard.required_emergency_reserve_krw)} · {plan.protected_capital_guard.required_emergency_months}개월</span>
+              <span>3년 내 예정지출 {formatWon(plan.protected_capital_guard.near_term_spending_krw)}</span>
+              <span>단기 보호자금 {formatWon(plan.protected_capital_guard.near_term_protected_funds_krw)}</span>
+              <span>보호자금 차감 후 최대 투자 가능액 {formatWon(plan.protected_capital_guard.available_investable_assets_krw)}</span>
+            </div>
+            {plan.protected_capital_guard.issues.length > 1 && (
+              <ol className="portfolio-action-list" style={{ marginTop: 14 }}>
+                {plan.protected_capital_guard.issues.map((item) => <li key={item}>{item}</li>)}
+              </ol>
+            )}
+            <div className="surface-note warning-note" style={{ marginTop: 12 }}>
+              <span className="surface-note-dot" />
+              <span>{plan.protected_capital_guard.methodology_note}</span>
+            </div>
+          </div>
 
           <div className={`card large-allocation-card ${plan.large_allocation_readiness.status}`}>
             <div className="card-title">

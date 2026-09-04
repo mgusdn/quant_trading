@@ -713,6 +713,11 @@ class PortfolioProfileRequest(BaseModel):
     monthly_contribution_krw: float = Field(default=0, ge=0)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     investable_assets_krw: float = Field(default=0, ge=0)
+    total_financial_assets_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    monthly_essential_expenses_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    emergency_reserve_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    near_term_spending_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    near_term_protected_funds_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     planned_lump_sum_krw: float = Field(default=0, ge=0)
     max_loss_budget_krw: float = Field(default=0, ge=0)
     additional_annual_cost_pct: float = Field(default=1, ge=0, le=20)
@@ -1169,21 +1174,27 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             saved, allocation["final"], assessment["confirmed_risk_level"],
             forward_baseline_recorded_at=adherence["baseline_recorded_at"],
         )
+        protected_capital_guard = portfolio.build_protected_capital_guard(saved)
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,
             market_regime=market_regime, profile_freshness=profile_freshness,
+            protected_capital_guard=protected_capital_guard,
         )
         fixed_shock_ready = stress_test["capital_guard"]["status"] == "within_limits"
         historical_conflict = (
             historical_evidence["historical_guard"]["status"] == "over_observed_limits"
         )
         capital_ready = (
-            fixed_shock_ready
+            assessment["status"] == "ready"
+            and protected_capital_guard["meets_large_allocation_standard"]
+            and fixed_shock_ready
             and not historical_conflict
             and profile_freshness["is_current"]
         )
         if assessment["status"] != "ready":
             capital_pause_reason = "투자 준비 항목을 해결하기 전에는 신규 투입과 리밸런싱 금액 제안을 만들지 않아요."
+        elif not protected_capital_guard["meets_large_allocation_standard"]:
+            capital_pause_reason = protected_capital_guard["message"]
         elif not profile_freshness["is_current"]:
             capital_pause_reason = profile_freshness["message"]
         elif not fixed_shock_ready:
@@ -1335,12 +1346,15 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             warnings.append(stress_test["capital_guard"]["message"])
         if historical_conflict:
             warnings.append(historical_evidence["historical_guard"]["message"])
+        if not protected_capital_guard["meets_large_allocation_standard"]:
+            warnings.append(protected_capital_guard["message"])
         if not profile_freshness["is_current"]:
             warnings.append(profile_freshness["message"])
         return {
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
             "profile_freshness": profile_freshness,
+            "protected_capital_guard": protected_capital_guard,
             "allocation": allocation,
             "market_regime": market_regime,
             "review": review,

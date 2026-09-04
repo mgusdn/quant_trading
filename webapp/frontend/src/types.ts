@@ -303,6 +303,11 @@ export interface PortfolioProfile {
   monthly_contribution_krw: number
   monthly_contribution_day: number
   investable_assets_krw: number
+  total_financial_assets_krw: number
+  monthly_essential_expenses_krw: number
+  emergency_reserve_krw: number
+  near_term_spending_krw: number
+  near_term_protected_funds_krw: number
   planned_lump_sum_krw: number
   max_loss_budget_krw: number
   additional_annual_cost_pct: number
@@ -354,6 +359,25 @@ export interface PortfolioProfileFreshness {
   valid_months: number
   is_current: boolean
   message: string
+}
+
+export interface PortfolioProtectedCapitalGuard {
+  status: "needs_inputs" | "insufficient_emergency" | "insufficient_near_term" | "overallocated" | "ready"
+  meets_large_allocation_standard: boolean
+  total_financial_assets_krw: number
+  monthly_essential_expenses_krw: number
+  emergency_reserve_krw: number
+  actual_emergency_months: number | null
+  required_emergency_months: number
+  required_emergency_reserve_krw: number
+  near_term_spending_krw: number
+  near_term_protected_funds_krw: number
+  available_investable_assets_krw: number | null
+  declared_investable_assets_krw: number
+  unallocated_financial_assets_krw: number | null
+  issues: string[]
+  message: string
+  methodology_note: string
 }
 
 export interface PortfolioProfileResponse {
@@ -1014,6 +1038,7 @@ export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
   profile_freshness: PortfolioProfileFreshness
+  protected_capital_guard: PortfolioProtectedCapitalGuard
   allocation: AllocationSet
   market_regime: PortfolioMarketRegime
   review: {

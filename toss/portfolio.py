@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 7
+OPERATING_POLICY_VERSION = 8
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -328,6 +328,141 @@ def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
         "recommended_risk_level": recommended,
         "confirmed_risk_level": confirmed,
         "reasons": reasons,
+    }
+
+
+def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
+    """큰 비중 투자 전에 실제 생활·단기자금이 금액으로 분리됐는지 대조한다.
+
+    3~6개월 비상금은 보편적 범위이지만, 여기서는 소득이 변동적이거나
+    불안정하면 6개월을 요구하는 보수적 제품 정책으로 고정한다. 이 검사는
+    수익이나 안전성을 보장하지 않는다.
+    """
+    amount_fields = (
+        "total_financial_assets_krw",
+        "monthly_essential_expenses_krw",
+        "emergency_reserve_krw",
+        "near_term_spending_krw",
+        "near_term_protected_funds_krw",
+        "investable_assets_krw",
+    )
+    values: dict[str, int] = {}
+    for field in amount_fields:
+        try:
+            raw = float(profile.get(field) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} 는 유한한 0 이상의 값이어야 해요.") from exc
+        if not math.isfinite(raw) or raw < 0:
+            raise ValueError(f"{field} 는 유한한 0 이상의 값이어야 해요.")
+        values[field] = int(round(raw))
+
+    total_assets = values["total_financial_assets_krw"]
+    monthly_expenses = values["monthly_essential_expenses_krw"]
+    emergency_reserve = values["emergency_reserve_krw"]
+    near_term_spending = values["near_term_spending_krw"]
+    near_term_protected = values["near_term_protected_funds_krw"]
+    declared_investable = values["investable_assets_krw"]
+    income = str(profile.get("income_stability") or "")
+    if income not in {"unstable", "variable", "stable"}:
+        raise ValueError("income_stability 값이 올바르지 않아요.")
+    try:
+        declared_emergency_months = float(profile.get("emergency_fund_months") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("emergency_fund_months 는 유한한 0 이상의 값이어야 해요.") from exc
+    if not math.isfinite(declared_emergency_months) or declared_emergency_months < 0:
+        raise ValueError("emergency_fund_months 는 유한한 0 이상의 값이어야 해요.")
+
+    declared_floor = (
+        6 if declared_emergency_months >= 6
+        else 3 if declared_emergency_months >= 3
+        else math.ceil(declared_emergency_months)
+    )
+    income_floor = 3 if income == "stable" else 6
+    required_months = max(declared_floor, income_floor)
+    required_reserve = math.ceil(monthly_expenses * required_months)
+    actual_months = (
+        round(emergency_reserve / monthly_expenses, 2)
+        if monthly_expenses > 0 else None
+    )
+    protected_total = emergency_reserve + near_term_protected
+    reconciled_total = declared_investable + protected_total
+    unallocated_assets = total_assets - reconciled_total if total_assets > 0 else None
+    available_investable = (
+        max(total_assets - protected_total, 0) if total_assets > 0 else None
+    )
+
+    issues: list[str] = []
+    missing_inputs = total_assets <= 0 or monthly_expenses <= 0
+    if total_assets <= 0:
+        issues.append("총 금융자산을 입력하세요.")
+    if monthly_expenses <= 0:
+        issues.append("월 필수생활비를 입력하세요.")
+    if not missing_inputs and emergency_reserve < required_reserve:
+        issues.append(
+            f"실제 비상금을 최소 {required_reserve:,}원({required_months}개월치)까지 "
+            f"마련하세요. 현재 {emergency_reserve:,}원이에요."
+        )
+    near_term_separated = bool(profile.get("near_term_funds_separated"))
+    if not near_term_separated:
+        issues.append("비상금과 3년 내 사용 자금을 투자자금에서 분리했다고 확인하세요.")
+    if near_term_protected < near_term_spending:
+        issues.append(
+            f"3년 내 예정지출 {near_term_spending:,}원 중 {near_term_spending - near_term_protected:,}원을 "
+            "더 투자위험 밖으로 분리하세요."
+        )
+    overallocated = total_assets > 0 and reconciled_total > total_assets
+    if overallocated:
+        issues.append(
+            f"투자 가능 자산·비상금·단기 보호자금 합계 {reconciled_total:,}원이 "
+            f"총 금융자산 {total_assets:,}원보다 커요. 중복 계산을 수정하세요."
+        )
+
+    emergency_ready = not missing_inputs and emergency_reserve >= required_reserve
+    near_term_ready = near_term_separated and near_term_protected >= near_term_spending
+    ready = not missing_inputs and emergency_ready and near_term_ready and not overallocated
+    if missing_inputs:
+        status = "needs_inputs"
+        message = "총 금융자산과 월 필수생활비를 입력해야 큰 비중 금액 검토를 시작할 수 있어요."
+    elif overallocated:
+        status = "overallocated"
+        message = issues[-1]
+    elif not emergency_ready:
+        status = "insufficient_emergency"
+        message = next(issue for issue in issues if "실제 비상금" in issue)
+    elif not near_term_ready:
+        status = "insufficient_near_term"
+        message = next(
+            issue for issue in issues
+            if "3년 내" in issue or "투자자금에서 분리" in issue
+        )
+    else:
+        status = "ready"
+        message = (
+            f"실제 비상금 {emergency_reserve:,}원이 필요액 {required_reserve:,}원을 충족하고, "
+            f"3년 내 예정지출 {near_term_spending:,}원을 별도로 보호했어요."
+        )
+
+    return {
+        "status": status,
+        "meets_large_allocation_standard": ready,
+        "total_financial_assets_krw": total_assets,
+        "monthly_essential_expenses_krw": monthly_expenses,
+        "emergency_reserve_krw": emergency_reserve,
+        "actual_emergency_months": actual_months,
+        "required_emergency_months": required_months,
+        "required_emergency_reserve_krw": required_reserve,
+        "near_term_spending_krw": near_term_spending,
+        "near_term_protected_funds_krw": near_term_protected,
+        "available_investable_assets_krw": available_investable,
+        "declared_investable_assets_krw": declared_investable,
+        "unallocated_financial_assets_krw": unallocated_assets,
+        "issues": issues,
+        "message": message,
+        "methodology_note": (
+            "3~6개월 범위를 금액으로 대조하는 제품 가드예요. 변동·불안정 소득은 "
+            "6개월을 적용하며, 비상금과 3년 내 자금은 투자위험 밖의 안전하고 "
+            "즉시 접근 가능한 곳에 둔다고 가정해요. 이는 수익·원금 보장이 아니에요."
+        ),
     }
 
 
@@ -738,6 +873,12 @@ def operating_policy_methodology() -> dict[str, Any]:
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
         },
+        "protected_capital": {
+            "stable_income_emergency_months": 3,
+            "variable_or_unstable_income_emergency_months": 6,
+            "near_term_spending_years": 3,
+            "requires_actual_asset_reconciliation": True,
+        },
     }
 
 
@@ -804,6 +945,21 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
             "monthly_contribution_day": int(profile.get("monthly_contribution_day") or 25),
             "investable_assets_krw": int(round(
                 float(profile.get("investable_assets_krw") or 0),
+            )),
+            "total_financial_assets_krw": int(round(
+                float(profile.get("total_financial_assets_krw") or 0),
+            )),
+            "monthly_essential_expenses_krw": int(round(
+                float(profile.get("monthly_essential_expenses_krw") or 0),
+            )),
+            "emergency_reserve_krw": int(round(
+                float(profile.get("emergency_reserve_krw") or 0),
+            )),
+            "near_term_spending_krw": int(round(
+                float(profile.get("near_term_spending_krw") or 0),
+            )),
+            "near_term_protected_funds_krw": int(round(
+                float(profile.get("near_term_protected_funds_krw") or 0),
             )),
             "max_loss_budget_krw": int(round(
                 float(profile.get("max_loss_budget_krw") or 0),
@@ -1113,6 +1269,7 @@ def build_large_allocation_readiness(
     review_schedule: dict[str, Any] | None = None,
     market_regime: dict[str, Any] | None = None,
     profile_freshness: dict[str, Any] | None = None,
+    protected_capital_guard: dict[str, Any] | None = None,
     *,
     required_review_streak: int = REQUIRED_REVIEW_STREAK,
 ) -> dict[str, Any]:
@@ -1129,6 +1286,20 @@ def build_large_allocation_readiness(
         "비상금·3년 내 사용 자금·고금리 부채·투자기간 조건을 통과했어요."
         if assessment_ready else
         "투자 준비 항목을 먼저 해결해야 해요."
+    )
+    protected_guard_required = protected_capital_guard is not None
+    protected_amounts_ready = (
+        not protected_guard_required
+        or bool(protected_capital_guard.get("meets_large_allocation_standard"))
+    )
+    protected_ready = assessment_ready and protected_amounts_ready
+    protected_detail = (
+        assessment_detail
+        if not assessment_ready else
+        str(
+            protected_capital_guard.get("message")
+            if protected_capital_guard is not None else assessment_detail
+        )
     )
     profile_freshness_required = profile_freshness is not None
     profile_freshness_ready = (
@@ -1327,9 +1498,9 @@ def build_large_allocation_readiness(
 
     criteria = [
         {
-            "id": "protected_capital", "label": "생활·단기자금 분리",
-            "status": "passed" if assessment_ready else "blocked",
-            "detail": assessment_detail,
+            "id": "protected_capital", "label": "생활·단기자금 정량 분리",
+            "status": "passed" if protected_ready else "blocked",
+            "detail": protected_detail,
         },
         *([{
             "id": "profile_freshness", "label": "최근 재무상태 재확인",
@@ -1395,7 +1566,7 @@ def build_large_allocation_readiness(
     checks_passed = sum(1 for criterion in criteria if criterion["status"] == "passed")
 
     if (
-        not assessment_ready or not profile_freshness_ready or not stress_ready or integrity_blocked
+        not protected_ready or not profile_freshness_ready or not stress_ready or integrity_blocked
         or history_blocked or overlay_blocked or forward_blocked or path_blocked or goal_blocked
     ):
         status = "blocked"
