@@ -957,8 +957,13 @@ export function PortfolioPage() {
           <div className="card rulebook-card">
             <div className="card-title">
               <span>내 포트폴리오 운용 규칙</span>
-              <span className="hint" title={plan.operating_policy.policy_fingerprint}>
-                정책 v{plan.operating_policy.policy_version} · {plan.operating_policy.policy_fingerprint.slice(-8)}
+              <span
+                className="hint"
+                title={`개인 정책: ${plan.operating_policy.policy_fingerprint}\n검증 방법: ${plan.operating_policy.methodology_fingerprint}`}
+              >
+                정책 v{plan.operating_policy.policy_version}
+                {' · '}개인 {plan.operating_policy.policy_fingerprint.slice(-8)}
+                {' · '}방법 {plan.operating_policy.methodology_fingerprint.slice(-8)}
               </span>
             </div>
             <div className="rulebook-boundary">

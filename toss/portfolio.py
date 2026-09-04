@@ -19,11 +19,17 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 4
+OPERATING_POLICY_VERSION = 5
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
 DEFAULT_REBALANCE_COST_BPS = 25.0
+PORTFOLIO_REBALANCE_THRESHOLD_PCT = 5.0
+MARKET_TREND_LOOKBACK_MONTHS = 10
+MARKET_TREND_CONFIRMATION_MONTHS = 2
+MIN_TOTAL_RETURN_EVIDENCE_MONTHS = 120
+MIN_HISTORICAL_GOAL_WINDOWS = 12
+REQUIRED_REVIEW_STREAK = 4
 MIN_DISTINCT_RISKY_RETURNS = 6
 PLACEHOLDER_SOURCE_HOSTS = {"example.com", "example.org", "example.net", "invalid", "test"}
 GOAL_TARGET_BASES = ("today", "future_nominal")
@@ -75,6 +81,27 @@ REGIME_TILTS: dict[str, dict[str, float]] = {
     "risk_off": {"equity": -5.0, "bond": 3.0, "gold": 2.0, "cash": 0.0},
     "unavailable": {asset: 0.0 for asset in ASSET_CLASSES},
 }
+
+FIXED_STRESS_SCENARIOS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "equity_correction",
+        "name": "주식 조정",
+        "description": "주식만 20% 하락하고 다른 자산은 제자리인 단순 충격",
+        "shocks_pct": {"equity": -20.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+    },
+    {
+        "id": "inflation_rate_shock",
+        "name": "인플레이션·금리 충격",
+        "description": "주식과 채권이 함께 하락하고 금이 일부 완충하는 충격",
+        "shocks_pct": {"equity": -15.0, "bond": -12.0, "gold": 8.0, "cash": 0.0},
+    },
+    {
+        "id": "diversification_failure",
+        "name": "분산효과 약화",
+        "description": "주식·채권·금이 동시에 하락하는 강한 충격",
+        "shocks_pct": {"equity": -35.0, "bond": -15.0, "gold": -10.0, "cash": 0.0},
+    },
+)
 
 # 상품을 자동 선택하지 않고, 자산군 분류와 "구현 예시"에만 쓰는 고정 레지스트리다.
 # 상품 정보가 바뀔 수 있으므로 확인일과 공식 페이지를 함께 둔다.
@@ -365,18 +392,23 @@ def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = No
             f"최신 완료 월({expected[0]}-{expected[1]:02d}) 데이터가 없어 시장 조정을 적용하지 않았어요.",
             data_as_of=ordered[-1][1].date().isoformat(),
         )
-    if len(ordered) < 11:
+    required_months = MARKET_TREND_LOOKBACK_MONTHS + MARKET_TREND_CONFIRMATION_MONTHS - 1
+    if len(ordered) < required_months:
         return _unavailable_regime(
-            f"10개월 추세를 두 번 확인하려면 완료 월 11개가 필요한데 {len(ordered)}개뿐이에요.",
+            f"{MARKET_TREND_LOOKBACK_MONTHS}개월 추세를 "
+            f"{MARKET_TREND_CONFIRMATION_MONTHS}번 확인하려면 완료 월 {required_months}개가 "
+            f"필요한데 {len(ordered)}개뿐이에요.",
             data_as_of=ordered[-1][1].date().isoformat(),
         )
 
     evidence = []
     states: list[str] = []
-    for index in (-2, -1):
+    for index in range(-MARKET_TREND_CONFIRMATION_MONTHS, 0):
         absolute = len(ordered) + index
-        window = ordered[absolute - 9:absolute + 1]
-        sma = sum(row[2] for row in window) / 10
+        window = ordered[
+            absolute - MARKET_TREND_LOOKBACK_MONTHS + 1:absolute + 1
+        ]
+        sma = sum(row[2] for row in window) / MARKET_TREND_LOOKBACK_MONTHS
         key, timestamp, close = ordered[absolute]
         state = _trend_position(close, sma)
         states.append(state)
@@ -387,10 +419,10 @@ def analyze_market_regime(candles: list[dict[str, Any]], as_of: date | None = No
             "position": state,
         })
 
-    if states == ["above", "above"]:
+    if all(state == "above" for state in states):
         regime = "risk_on"
         reason = "완료된 두 달의 VT 월말 종가가 모두 10개월 이동평균 위라 주식 비중을 5%p만 높였어요."
-    elif states == ["below", "below"]:
+    elif all(state == "below" for state in states):
         regime = "risk_off"
         reason = "완료된 두 달의 VT 월말 종가가 모두 10개월 이동평균 아래라 주식 비중을 5%p만 낮췄어요."
     else:
@@ -419,17 +451,27 @@ def _unavailable_regime(reason: str, data_as_of: str | None = None) -> dict[str,
 
 def _historical_regime(month_ends: list[tuple[tuple[int, int], datetime, float]], signal_index: int) -> str:
     """signal_index까지 나온 정보만 써서 다음 달에 적용할 국면을 계산한다."""
-    if signal_index < 10:
-        raise ValueError("두 달 확인을 포함한 10개월 추세에는 완료 월 11개가 필요해요.")
+    minimum_signal_index = MARKET_TREND_LOOKBACK_MONTHS + MARKET_TREND_CONFIRMATION_MONTHS - 2
+    if signal_index < minimum_signal_index:
+        raise ValueError(
+            f"{MARKET_TREND_CONFIRMATION_MONTHS}번 확인을 포함한 "
+            f"{MARKET_TREND_LOOKBACK_MONTHS}개월 추세에는 완료 월 "
+            f"{minimum_signal_index + 1}개가 필요해요."
+        )
     states: list[str] = []
-    for index in (signal_index - 1, signal_index):
-        window = month_ends[index - 9:index + 1]
-        sma = sum(row[2] for row in window) / 10
+    for index in range(
+        signal_index - MARKET_TREND_CONFIRMATION_MONTHS + 1,
+        signal_index + 1,
+    ):
+        window = month_ends[
+            index - MARKET_TREND_LOOKBACK_MONTHS + 1:index + 1
+        ]
+        sma = sum(row[2] for row in window) / MARKET_TREND_LOOKBACK_MONTHS
         close = month_ends[index][2]
         states.append(_trend_position(close, sma))
-    if states == ["above", "above"]:
+    if all(state == "above" for state in states):
         return "risk_on"
-    if states == ["below", "below"]:
+    if all(state == "below" for state in states):
         return "risk_off"
     return "neutral"
 
@@ -475,9 +517,13 @@ def evaluate_market_overlay(
         if previous is None or timestamp > previous[0]:
             by_month[key] = (timestamp, close)
     month_ends = [(key, *by_month[key]) for key in sorted(by_month)]
-    if len(month_ends) < 12:
+    minimum_diagnostic_months = (
+        MARKET_TREND_LOOKBACK_MONTHS + MARKET_TREND_CONFIRMATION_MONTHS
+    )
+    if len(month_ends) < minimum_diagnostic_months:
         raise ValueError(
-            f"시장 조정 회귀 진단에는 완료 월 12개가 필요한데 {len(month_ends)}개뿐이에요."
+            f"시장 조정 회귀 진단에는 완료 월 {minimum_diagnostic_months}개가 필요한데 "
+            f"{len(month_ends)}개뿐이에요."
         )
 
     strategic = BASE_ALLOCATIONS[risk_level]
@@ -488,7 +534,7 @@ def evaluate_market_overlay(
     observations: list[dict[str, Any]] = []
 
     # i월 수익에는 i-1월까지 확정된 신호만 적용한다.
-    for i in range(11, len(month_ends)):
+    for i in range(minimum_diagnostic_months - 1, len(month_ends)):
         regime = _historical_regime(month_ends, i - 1)
         weights = target_allocation(risk_level, regime)["final"]
         vt_return = month_ends[i][2] / month_ends[i - 1][2] - 1
@@ -605,6 +651,102 @@ def build_contribution_plan(
     }
 
 
+def operating_policy_methodology() -> dict[str, Any]:
+    """행동 기록과 검증 결과의 의미를 바꾸는 고정 방법론을 정규화한다.
+
+    반환값은 상수의 복사본이므로 호출자가 수정해도 실제 운용 규칙은 바뀌지 않는다.
+    이 명세와 지문은 서로 다른 검증 방법의 기록을 섞지 않기 위한 것이며, 수익이나
+    안전성을 인증하는 전자서명이 아니다.
+    """
+    return {
+        "policy_version": OPERATING_POLICY_VERSION,
+        "allocations": {
+            risk: {asset: float(weights[asset]) for asset in ASSET_CLASSES}
+            for risk, weights in BASE_ALLOCATIONS.items()
+        },
+        "market_rule": {
+            "signal_symbol": "VT",
+            "signal_basis": "completed_month_end_close",
+            "lookback_months": MARKET_TREND_LOOKBACK_MONTHS,
+            "confirmation_months": MARKET_TREND_CONFIRMATION_MONTHS,
+            "apply_from_next_month": True,
+            "tilts_pct": {
+                regime: {asset: float(tilt[asset]) for asset in ASSET_CLASSES}
+                for regime, tilt in REGIME_TILTS.items()
+            },
+        },
+        "rebalancing": {
+            "cadence": "quarterly",
+            "threshold_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+            "cash_first": True,
+        },
+        "fixed_stress_scenarios": [
+            {
+                "id": str(scenario["id"]),
+                "name": str(scenario["name"]),
+                "description": str(scenario["description"]),
+                "shocks_pct": {
+                    asset: float(scenario["shocks_pct"][asset])
+                    for asset in ASSET_CLASSES
+                },
+            }
+            for scenario in FIXED_STRESS_SCENARIOS
+        ],
+        "historical_evidence": {
+            "minimum_months": MIN_TOTAL_RETURN_EVIDENCE_MONTHS,
+            "maximum_lag_months": MAX_EVIDENCE_LAG_MONTHS,
+            "minimum_goal_windows": MIN_HISTORICAL_GOAL_WINDOWS,
+            "minimum_distinct_risky_returns": MIN_DISTINCT_RISKY_RETURNS,
+            "material_equity_drawdown_pct": MATERIAL_EQUITY_DRAWDOWN_PCT,
+            "requires_negative_bond_12m": True,
+            "requires_joint_equity_bond_down_month": True,
+            "provenance_schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+        },
+        "path_resampling": {
+            "count": PATH_RESAMPLE_COUNT,
+            "block_months": PATH_RESAMPLE_BLOCK_MONTHS,
+            "seed": PATH_RESAMPLE_SEED,
+            "mdd_percentile": PATH_RESAMPLE_MDD_PERCENTILE,
+            "goal_percentile": PATH_RESAMPLE_GOAL_PERCENTILE,
+            "dominance_block_pct": PATH_DOMINANCE_BLOCK_PCT,
+        },
+        "goal": {
+            "additional_cost_stress_pct": GOAL_COST_STRESS_PCT,
+            "cost_headroom_cap_pct": GOAL_COST_HEADROOM_CAP_PCT,
+        },
+        "cost_defaults": {
+            "additional_annual_cost_pct": DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
+            "rebalance_cost_bps": DEFAULT_REBALANCE_COST_BPS,
+        },
+        "forward_observation": {
+            "minimum_months": MIN_FORWARD_OBSERVATION_MONTHS,
+            "latest_completed_month_required": True,
+        },
+        "behavior": {
+            "required_review_streak": REQUIRED_REVIEW_STREAK,
+            "baseline_before_reviews": True,
+        },
+        "profile": {
+            "reconfirmation_months": PROFILE_RECONFIRMATION_MONTHS,
+        },
+        "account": {
+            "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
+            "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
+        },
+    }
+
+
+def operating_policy_methodology_fingerprint() -> str:
+    """현재 고정 방법론의 결정적 SHA-256 식별자를 반환한다."""
+    encoded = json.dumps(
+        operating_policy_methodology(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"m{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
 def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> str:
     """현재 운용 규칙과 중요한 개인 조건을 재현 가능한 요약 식별자로 묶는다.
 
@@ -620,9 +762,10 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
         "version": OPERATING_POLICY_VERSION,
         "risk_level": risk_level,
         "fixed_rules": {
+            "methodology_fingerprint": operating_policy_methodology_fingerprint(),
             "base_allocation": BASE_ALLOCATIONS[risk_level],
             "market_tilts": REGIME_TILTS,
-            "rebalance_threshold_pct": 5.0,
+            "rebalance_threshold_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
             "review_cadence": "quarterly",
             "baseline_before_quarterly_reviews": True,
             "single_security_warning_pct": SINGLE_SECURITY_LIMIT_PCT,
@@ -962,7 +1105,7 @@ def build_large_allocation_readiness(
     market_regime: dict[str, Any] | None = None,
     profile_freshness: dict[str, Any] | None = None,
     *,
-    required_review_streak: int = 4,
+    required_review_streak: int = REQUIRED_REVIEW_STREAK,
 ) -> dict[str, Any]:
     """큰 비중 투입을 '안전'으로 판정하지 않고 사전 검토 조건만 고정한다.
 
@@ -1622,6 +1765,7 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
     return {
         "policy_version": OPERATING_POLICY_VERSION,
         "policy_fingerprint": operating_policy_fingerprint(profile, risk_level),
+        "methodology_fingerprint": operating_policy_methodology_fingerprint(),
         "title": "내가 믿을 것은 수익률이 아니라 이 운용 규칙이에요",
         "investable_asset_boundary": (
             "큰 비중을 투자한다는 뜻은 총자산 전부가 아니라, 비상금과 3년 안에 쓸 돈을 뺀 "
@@ -1655,14 +1799,23 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
             },
             {
                 "id": "rebalance", "title": "매매는 정해진 조건에서만",
-                "when": "분기 점검일이면서 목표에서 5%p 이상 이탈",
+                "when": (
+                    "분기 점검일이면서 목표에서 "
+                    f"{PORTFOLIO_REBALANCE_THRESHOLD_PCT:g}%p 이상 이탈"
+                ),
                 "action": "새 투자금과 초과 현금을 먼저 쓰고, 그래도 부족할 때만 매도를 검토해요.",
             },
             {
-                "id": "market", "title": "시장 의견은 ±5%p로 제한",
-                "when": "완료된 두 달의 VT 추세가 같은 방향일 때",
+                "id": "market", "title": (
+                    f"시장 의견은 ±{abs(REGIME_TILTS['risk_on']['equity']):g}%p로 제한"
+                ),
+                "when": (
+                    f"완료된 {MARKET_TREND_CONFIRMATION_MONTHS}개 월의 VT 추세가 "
+                    "같은 방향일 때"
+                ),
                 "action": (
-                    "주식 비중만 ±5%p 범위에서 조정하고 진행 중인 달에는 반응하지 않아요. "
+                    f"주식 비중만 ±{abs(REGIME_TILTS['risk_on']['equity']):g}%p 범위에서 조정하고 "
+                    "진행 중인 달에는 반응하지 않아요. "
                     f"과거 재생에는 추가 연 {cost_assumptions['additional_annual_cost_pct']:.2f}%와 "
                     f"거래 {cost_assumptions['rebalance_cost_bps']:.1f}bp를 차감해요."
                 ),
@@ -1711,35 +1864,18 @@ def build_stress_test(
         raise ValueError("declared_loss_tolerance 값이 올바르지 않아요.")
     tolerance_ceiling = tolerance_ceilings.get(declared_loss_tolerance)
 
-    definitions = [
-        {
-            "id": "equity_correction",
-            "name": "주식 조정",
-            "description": "주식만 20% 하락하고 다른 자산은 제자리인 단순 충격",
-            "shocks_pct": {"equity": -20.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
-        },
-        {
-            "id": "inflation_rate_shock",
-            "name": "인플레이션·금리 충격",
-            "description": "주식과 채권이 함께 하락하고 금이 일부 완충하는 충격",
-            "shocks_pct": {"equity": -15.0, "bond": -12.0, "gold": 8.0, "cash": 0.0},
-        },
-        {
-            "id": "diversification_failure",
-            "name": "분산효과 약화",
-            "description": "주식·채권·금이 동시에 하락하는 강한 충격",
-            "shocks_pct": {"equity": -35.0, "bond": -15.0, "gold": -10.0, "cash": 0.0},
-        },
-    ]
     scenarios = []
-    for definition in definitions:
+    for definition in FIXED_STRESS_SCENARIOS:
         portfolio_return = sum(
             target_weights[asset] / 100 * definition["shocks_pct"][asset]
             for asset in ASSET_CLASSES
         )
         loss_amount = int(round(principal * abs(min(portfolio_return, 0.0)) / 100)) if principal else None
         scenarios.append({
-            **definition,
+            "id": definition["id"],
+            "name": definition["name"],
+            "description": definition["description"],
+            "shocks_pct": dict(definition["shocks_pct"]),
             "portfolio_return_pct": portfolio_return,
             "loss_amount_krw": loss_amount,
             "remaining_amount_krw": principal - loss_amount if loss_amount is not None else None,
@@ -1869,7 +2005,7 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "maximum_data_lag_months": MAX_EVIDENCE_LAG_MONTHS,
         "is_stale": False,
         "observation_months": 0,
-        "minimum_months": 120,
+        "minimum_months": MIN_TOTAL_RETURN_EVIDENCE_MONTHS,
         "quality_issues": [
             "배당·분배금 재투자를 포함한 월별 총수익률 CSV가 없어 장기 변동성과 낙폭을 검증하지 않았어요."
         ],
@@ -2880,7 +3016,7 @@ def _historical_market_regimes(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
     signal_prices: list[float] | None,
 ) -> tuple[list[str], list[list[dict[str, Any]]], str]:
-    """과거 재생과 전진 관찰이 같은 VT 10개월 선 규칙을 쓰게 한다."""
+    """과거 재생과 전진 관찰이 같은 VT 추세 규칙을 쓰게 한다."""
     if signal_prices is not None:
         if len(signal_prices) != len(parsed_rows):
             raise ValueError("VT 월말 가격 신호와 총수익 자료의 월 개수가 같아야 해요.")
@@ -2898,15 +3034,21 @@ def _historical_market_regimes(
 
     regimes: list[str] = []
     signal_evidence_by_index: list[list[dict[str, Any]]] = []
+    warmup_months = MARKET_TREND_LOOKBACK_MONTHS + MARKET_TREND_CONFIRMATION_MONTHS - 1
     for index in range(len(parsed_rows)):
-        if index < 11:
+        if index < warmup_months:
             regimes.append("neutral")
             signal_evidence_by_index.append([])
             continue
         states = []
         signal_evidence: list[dict[str, Any]] = []
-        for completed_index in (index - 2, index - 1):
-            average = sum(equity_index[completed_index - 9:completed_index + 1]) / 10
+        for completed_index in range(
+            index - MARKET_TREND_CONFIRMATION_MONTHS,
+            index,
+        ):
+            average = sum(equity_index[
+                completed_index - MARKET_TREND_LOOKBACK_MONTHS + 1:completed_index + 1
+            ]) / MARKET_TREND_LOOKBACK_MONTHS
             position = _trend_position(equity_index[completed_index], average)
             states.append(position)
             month_key = parsed_rows[completed_index][0]
@@ -2917,8 +3059,8 @@ def _historical_market_regimes(
                 "position": position,
             })
         regimes.append(
-            "risk_on" if states == ["above", "above"] else
-            "risk_off" if states == ["below", "below"] else
+            "risk_on" if all(state == "above" for state in states) else
+            "risk_off" if all(state == "below" for state in states) else
             "neutral"
         )
         signal_evidence_by_index.append(signal_evidence)
@@ -3175,8 +3317,11 @@ def _evaluate_total_return_market_overlay(
             "상대 우월성이나 미래 재현을 입증한 것은 아니에요."
         )
 
+    signal_warmup_months = (
+        MARKET_TREND_LOOKBACK_MONTHS + MARKET_TREND_CONFIRMATION_MONTHS - 1
+    )
     regime_months = {
-        regime: sum(1 for value in regimes[11:] if value == regime)
+        regime: sum(1 for value in regimes[signal_warmup_months:] if value == regime)
         for regime in ("risk_on", "neutral", "risk_off")
     }
     signal_description = (
@@ -3187,7 +3332,7 @@ def _evaluate_total_return_market_overlay(
     result = {
         "status": "evaluated" if evidence_status == "analyzed" else "limited",
         "observation_months": len(parsed_rows),
-        "signal_observation_months": max(len(parsed_rows) - 11, 0),
+        "signal_observation_months": max(len(parsed_rows) - signal_warmup_months, 0),
         "data_from": f"{parsed_rows[0][0][0]:04d}-{parsed_rows[0][0][1]:02d}",
         "data_to": f"{parsed_rows[-1][0][0]:04d}-{parsed_rows[-1][0][1]:02d}",
         "signal_basis": signal_basis,
@@ -4120,13 +4265,13 @@ def analyze_total_return_history(
     goal_target_krw: float = 0,
     goal_monthly_contribution_krw: float = 0,
     goal_horizon_months: int = 0,
-    minimum_goal_windows: int = 12,
+    minimum_goal_windows: int = MIN_HISTORICAL_GOAL_WINDOWS,
     forward_baseline_recorded_at: str | None = None,
     require_forward_observation: bool = False,
     minimum_forward_months: int = MIN_FORWARD_OBSERVATION_MONTHS,
-    minimum_months: int = 120,
+    minimum_months: int = MIN_TOTAL_RETURN_EVIDENCE_MONTHS,
     maximum_data_lag_months: int = MAX_EVIDENCE_LAG_MONTHS,
-    threshold_pct: float = 5.0,
+    threshold_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
     additional_annual_cost_pct: float = DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
     rebalance_cost_bps: float = DEFAULT_REBALANCE_COST_BPS,
     as_of: date | None = None,
@@ -4534,8 +4679,8 @@ def compare_base_allocation_history(
     investable_assets_krw: float = 0,
     max_loss_budget_krw: float = 0,
     declared_loss_tolerance: str | None = None,
-    minimum_months: int = 120,
-    threshold_pct: float = 5.0,
+    minimum_months: int = MIN_TOTAL_RETURN_EVIDENCE_MONTHS,
+    threshold_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
     as_of: date | None = None,
 ) -> list[dict[str, Any]]:
     """세 가지 고정 기본비중을 같은 과거 경로에서 비교하되 우열을 선정하지 않는다."""
@@ -4799,7 +4944,7 @@ def analyze_account(
     *,
     security_types: dict[str, str] | None = None,
     classification_overrides: dict[str, str] | None = None,
-    threshold_pct: float = 5.0,
+    threshold_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
     can_rebalance: bool = True,
     blocked_reason: str | None = None,
 ) -> dict[str, Any]:

@@ -511,11 +511,19 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert blocked["reason"] == "손실 기준 확인 필요"
 
     profile = _portfolio_profile()
+    methodology = portfolio.operating_policy_methodology()
+    methodology_fingerprint = portfolio.operating_policy_methodology_fingerprint()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
-    assert policy_fingerprint.startswith("v4-")
+    assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
+    assert methodology["rebalancing"]["threshold_pct"] == 5.0
+    assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
+    assert methodology_fingerprint.startswith("m5-")
+    assert len(methodology_fingerprint.split("-", 1)[1]) == 64
+    assert policy_fingerprint.startswith("v5-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
+    assert policy["methodology_fingerprint"] == methodology_fingerprint
     assert "보장하지 않" in policy["guarantee_boundary"]
     assert "총자산 전부가 아니라" in policy["investable_asset_boundary"]
     assert len(policy["rules"]) == 6
@@ -544,6 +552,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
         {**profile, "rebalance_cost_bps": 30}, "moderate",
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
+    with mock.patch.object(
+        portfolio, "PATH_RESAMPLE_COUNT", portfolio.PATH_RESAMPLE_COUNT + 1,
+    ):
+        assert portfolio.operating_policy_methodology_fingerprint() != methodology_fingerprint
+        assert portfolio.operating_policy_fingerprint(profile, "moderate") != policy_fingerprint
 
     adherence = portfolio.summarize_adherence([
         {"reviewed_at": "2026-01-01", "rules_followed": True},
@@ -572,7 +585,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
         {"reviewed_at": "2026-01-01", "rules_followed": True,
          "policy_fingerprint": policy_fingerprint},
     ]
-    reset = portfolio.summarize_adherence(scoped_history, "v1-different")
+    reset = portfolio.summarize_adherence(scoped_history, "v4-legacy-policy")
     assert len(scoped_history) == 1
     assert reset["completed_reviews"] == 0 and reset["latest_reviewed_at"] is None
     assert reset["policy_records"] == 0 and reset["baseline_recorded_at"] is None
