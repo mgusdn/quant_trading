@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 13
+OPERATING_POLICY_VERSION = 14
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -52,6 +52,7 @@ ACCOUNT_PILOT_POLICY_VERSION = 16
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
+EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION = 1
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -950,6 +951,8 @@ def operating_policy_methodology() -> dict[str, Any]:
             "requires_joint_equity_bond_down_month": True,
             "provenance_schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
             "revision_schema_version": EVIDENCE_REVISION_SCHEMA_VERSION,
+            "profile_binding_schema_version": EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION,
+            "profile_evidence_revision_match_required": True,
             "append_only_updates_keep_policy": True,
             "replacement_resets_policy_records": True,
         },
@@ -2839,8 +2842,9 @@ def build_large_allocation_readiness(
     integrity_status = evidence_integrity.get("status", "missing")
     integrity_ready = integrity_status == "source_matched_observed"
     integrity_blocked = integrity_status in {
-        "hypothetical", "suspicious", "fingerprint_mismatch", "source_snapshot_mismatch",
-        "market_signal_mismatch", "provenance_manifest_mismatch",
+        "hypothetical", "suspicious", "profile_revision_mismatch",
+        "fingerprint_mismatch", "source_snapshot_mismatch", "market_signal_mismatch",
+        "provenance_manifest_mismatch",
     }
     integrity_detail = str(
         evidence_integrity.get("message")
@@ -3895,6 +3899,9 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "evaluation_basis": "unavailable",
         "evaluated_weights": None,
         "saved_at": None,
+        "profile_binding_status": "missing",
+        "profile_evidence_revision": None,
+        "stored_evidence_revision": None,
         "return_currency": None,
         "includes_distributions": None,
         "period_from": None,

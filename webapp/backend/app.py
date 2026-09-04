@@ -855,15 +855,55 @@ def _portfolio_evidence_analysis(
     *, forward_baseline_recorded_at: str | None = None,
 ) -> dict[str, Any]:
     raw: dict[str, Any] | None = None
+    profile_evidence_revision = saved_profile.get("evidence_revision", 0)
+    stored_evidence_revision: int | None = None
+    profile_binding_status = "missing"
+    profile_binding_error: str | None = None
     try:
+        if type(profile_evidence_revision) is not int or profile_evidence_revision < 0:
+            raise ValueError("프로필의 총수익 증거 개정 번호가 올바르지 않아요.")
         raw = portfolio_evidence_store.load()
         if raw is None:
             result = portfolio.missing_total_return_evidence()
+            result.update({
+                "profile_binding_status": "missing",
+                "profile_evidence_revision": profile_evidence_revision,
+                "stored_evidence_revision": None,
+            })
             result["forward_observation"]["required_for_large_allocation"] = True
             result["forward_observation"]["baseline_recorded_at"] = (
                 forward_baseline_recorded_at
             )
             return result
+        profile_binding = raw.get("profile_binding")
+        if not isinstance(profile_binding, dict):
+            profile_binding_error = (
+                "저장된 총수익 증거가 프로필 개정 번호와 연결되지 않았어요. "
+                "현재 프로필에서 자료를 다시 확인해 저장하세요."
+            )
+            raise ValueError(profile_binding_error)
+        binding_schema_version = profile_binding.get("schema_version")
+        stored_evidence_revision = profile_binding.get("evidence_revision")
+        if (
+            binding_schema_version != portfolio.EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION
+            or type(stored_evidence_revision) is not int
+            or stored_evidence_revision < 0
+        ):
+            profile_binding_status = "invalid"
+            profile_binding_error = (
+                "저장된 총수익 증거의 프로필 연결 정보가 올바르지 않아요. "
+                "현재 프로필에서 자료를 다시 확인해 저장하세요."
+            )
+            raise ValueError(profile_binding_error)
+        if stored_evidence_revision != profile_evidence_revision:
+            profile_binding_status = "mismatch"
+            profile_binding_error = (
+                f"저장된 총수익 증거 개정 번호({stored_evidence_revision})와 현재 프로필 "
+                f"개정 번호({profile_evidence_revision})가 달라요. 이 자료는 큰 비중 판단에 "
+                "사용하지 않고 다시 저장해야 해요."
+            )
+            raise ValueError(profile_binding_error)
+        profile_binding_status = "match"
         goal_target = portfolio.resolve_goal_target(saved_profile)
         result = portfolio.analyze_total_return_history(
             raw.get("rows", []), target_weights,
@@ -909,6 +949,11 @@ def _portfolio_evidence_analysis(
         )
         result["comparison_note"] = portfolio.ALLOCATION_COMPARISON_NOTE
         result["saved_at"] = raw.get("saved_at")
+        result.update({
+            "profile_binding_status": profile_binding_status,
+            "profile_evidence_revision": profile_evidence_revision,
+            "stored_evidence_revision": stored_evidence_revision,
+        })
         return result
     except (ValueError, TypeError, KeyError) as error:
         result = portfolio.missing_total_return_evidence()
@@ -920,7 +965,19 @@ def _portfolio_evidence_analysis(
             "status": "invalid",
             "data_quality": "invalid",
             "quality_issues": [f"저장된 총수익 데이터를 검증할 수 없어요: {error}"],
+            "profile_binding_status": profile_binding_status,
+            "profile_evidence_revision": (
+                profile_evidence_revision
+                if type(profile_evidence_revision) is int else None
+            ),
+            "stored_evidence_revision": stored_evidence_revision,
         })
+        if profile_binding_status != "match":
+            result["evidence_integrity"].update({
+                "status": "profile_revision_mismatch",
+                "meets_large_allocation_standard": False,
+                "message": profile_binding_error or str(error),
+            })
         result["historical_guard"] = {
             "status": "unavailable",
             "observed_loss_amount_krw": None,
@@ -1088,6 +1145,10 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
                 str(issues[0] if issues else "VT 월말 가격 신호 CSV를 확인하세요.")
             )
         payload["dataset_sha256"] = analysis["dataset_sha256"]
+        payload["profile_binding"] = {
+            "schema_version": portfolio.EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION,
+            "evidence_revision": int(saved.get("evidence_revision", 0)),
+        }
         payload["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(payload)
         analysis["stored_dataset_sha256"] = analysis["dataset_sha256"]
         analysis["provenance_manifest"] = payload["provenance_manifest"]
@@ -1101,6 +1162,11 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         analysis["evidence_integrity"]["stored_provenance_manifest_sha256"] = (
             payload["provenance_manifest"]["manifest_sha256"]
         )
+        analysis.update({
+            "profile_binding_status": "match",
+            "profile_evidence_revision": int(saved.get("evidence_revision", 0)),
+            "stored_evidence_revision": int(saved.get("evidence_revision", 0)),
+        })
         analysis["allocation_comparison"] = portfolio.compare_base_allocation_history(
             payload["rows"],
             selected_risk_level=assessment["confirmed_risk_level"],

@@ -70,6 +70,7 @@ const EVIDENCE_INTEGRITY_LABEL = {
   unverified: "출처 확인 필요",
   hypothetical: "합성자료 · 연습 전용",
   suspicious: "자료 형태 재확인",
+  profile_revision_mismatch: "프로필 개정 연결 불일치",
   traceable_observed: "기존 출처 기록 보완 필요",
   unsealed_observed: "저장 지문 재확인 필요",
   fingerprint_mismatch: "데이터 지문 불일치",
@@ -1467,6 +1468,12 @@ export function PortfolioPage() {
                 {plan.historical_evidence.evidence_integrity.provenance_manifest_status === "match" && (
                   <small>출처 이름·URL·네 원본 스냅샷·결합 CSV가 저장 당시 묶음 지문과 일치합니다.</small>
                 )}
+                {plan.historical_evidence.profile_binding_status === "match" && (
+                  <small>프로필 증거 개정 {plan.historical_evidence.stored_evidence_revision} · 연결 일치</small>
+                )}
+                {plan.historical_evidence.profile_binding_status !== "match" && (
+                  <small className="fall">프로필 개정 연결을 확인할 수 없어 큰 비중 판단에는 사용하지 않습니다.</small>
+                )}
                 <small>출처 기록과 지문은 재현을 돕지만 원문 내용의 진위·정확성을 자동 인증하지 않습니다.</small>
               </div>
             )}
@@ -1474,6 +1481,7 @@ export function PortfolioPage() {
               ? "within_observed_history"
               : plan.historical_evidence.evidence_integrity.status === "hypothetical"
                 || plan.historical_evidence.evidence_integrity.status === "suspicious"
+                || plan.historical_evidence.evidence_integrity.status === "profile_revision_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "fingerprint_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "market_signal_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "provenance_manifest_mismatch"

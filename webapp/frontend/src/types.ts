@@ -945,6 +945,9 @@ export interface PortfolioHistoricalEvidence {
   evaluation_basis: "unavailable" | "provided_target" | "strategic" | "final_target"
   evaluated_weights: Record<AssetClass, number> | null
   saved_at: string | null
+  profile_binding_status: "missing" | "invalid" | "match" | "mismatch"
+  profile_evidence_revision: number | null
+  stored_evidence_revision: number | null
   return_currency: "KRW" | "USD" | null
   includes_distributions: boolean | null
   period_from: string | null
@@ -957,7 +960,7 @@ export interface PortfolioHistoricalEvidence {
   minimum_months: number
   quality_issues: string[]
   evidence_integrity: {
-    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "market_signal_missing" | "market_signal_mismatch" | "provenance_manifest_missing" | "provenance_manifest_mismatch" | "documented_observed" | "source_matched_observed"
+    status: "missing" | "unverified" | "hypothetical" | "suspicious" | "profile_revision_mismatch" | "traceable_observed" | "unsealed_observed" | "fingerprint_mismatch" | "source_snapshot_missing" | "source_snapshot_mismatch" | "market_signal_missing" | "market_signal_mismatch" | "provenance_manifest_missing" | "provenance_manifest_mismatch" | "documented_observed" | "source_matched_observed"
     meets_large_allocation_standard: boolean
     source_url_valid: boolean
     asset_sources_complete: boolean

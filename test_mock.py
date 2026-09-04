@@ -661,11 +661,13 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["reference_loss_recheck"]["aggregation"] == "maximum_loss_pct"
     assert methodology["account"]["entry_comparison"]["each_step_live_recheck_required"] is True
-    assert methodology_fingerprint.startswith("m13-")
+    assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
+    assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
+    assert methodology_fingerprint.startswith("m14-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c13-")
+    assert core_methodology_fingerprint.startswith("c14-")
     assert pilot_methodology_fingerprint.startswith("pm16-")
-    assert policy_fingerprint.startswith("v13-")
+    assert policy_fingerprint.startswith("v14-")
     assert pilot_fingerprint.startswith("p16-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")

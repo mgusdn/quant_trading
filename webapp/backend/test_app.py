@@ -2195,7 +2195,7 @@ def test_portfolio_store_round_trip_and_review_date():
             return portfolio_store.mark_reviewed(
                 review_dates[index], concurrent_path,
                 adherence=checks,
-                policy_fingerprint="v13-concurrent-policy",
+                policy_fingerprint="v14-concurrent-policy",
             )
 
         operations = [
@@ -2228,6 +2228,8 @@ def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
         assert portfolio_evidence_store.load(path) is None
         assert portfolio_evidence_store.save(payload, path) == payload
         assert portfolio_evidence_store.load(path) == payload
+        lock_path = path.parent / f".{path.name}.lock"
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
         path.write_text('{"rows": "not-a-list"}', encoding="utf-8")
         try:
             portfolio_evidence_store.load(path)
@@ -2236,7 +2238,7 @@ def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
             assert "올바르지" in str(error)
         assert portfolio_evidence_store.clear(path) is True
         assert portfolio_evidence_store.clear(path) is False
-    print("✅ portfolio_evidence_store: 총수익 자료 로컬 저장·삭제·오류 검증 OK")
+    print("✅ portfolio_evidence_store: 0600 잠금·총수익 자료 저장·삭제·오류 검증 OK")
 
 
 def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
@@ -2269,6 +2271,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert evidence_body["evidence_integrity"]["asset_sources_complete"] is True
     assert evidence_body["evidence_integrity"]["fingerprint_status"] == "match"
     assert evidence_body["evidence_integrity"]["provenance_manifest_status"] == "match"
+    assert evidence_body["profile_binding_status"] == "match"
+    assert evidence_body["profile_evidence_revision"] == 0
+    assert evidence_body["stored_evidence_revision"] == 0
     assert len(evidence_body["dataset_sha256"]) == 64
     assert len(evidence_body["provenance_manifest"]["manifest_sha256"]) == 64
     overlay = evidence_body["market_overlay_history"]
@@ -2314,6 +2319,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert captured["includes_distributions"] is True and "saved_at" in captured
     assert captured["dataset_sha256"] == evidence_body["dataset_sha256"]
     assert captured["provenance_manifest"] == evidence_body["provenance_manifest"]
+    assert captured["profile_binding"] == {
+        "schema_version": 1, "evidence_revision": 0,
+    }
     fetch.assert_not_called()
 
     with mock.patch.object(portfolio_evidence_store, "load", return_value=captured):
@@ -2398,6 +2406,42 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert unsealed_body["evidence_integrity"]["status"] == "unsealed_observed"
     assert unsealed_body["evidence_integrity"]["fingerprint_status"] == "missing"
     assert unsealed_body["evidence_integrity"]["meets_large_allocation_standard"] is False
+
+    revision_mismatch = json.loads(json.dumps(captured))
+    revision_mismatch["profile_binding"]["evidence_revision"] = 1
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=revision_mismatch), \
+         mock.patch.object(appmod, "_load_market_regime", return_value={
+             "regime": "neutral", "data_as_of": None, "is_stale": True,
+             "reason": "테스트", "policy_note": "테스트", "evidence": [],
+         }):
+        response = TestClient(appmod.app).get("/api/portfolio-evidence")
+    assert response.status_code == 200, response.text
+    mismatch_body = response.json()["evidence"]
+    assert mismatch_body["data_quality"] == "invalid"
+    assert mismatch_body["profile_binding_status"] == "mismatch"
+    assert mismatch_body["profile_evidence_revision"] == 0
+    assert mismatch_body["stored_evidence_revision"] == 1
+    assert mismatch_body["metrics"] is None
+    assert mismatch_body["evidence_integrity"]["status"] == "profile_revision_mismatch"
+    assert mismatch_body["evidence_integrity"]["meets_large_allocation_standard"] is False
+    assert "큰 비중 판단에 사용하지 않고" in mismatch_body["evidence_integrity"]["message"]
+
+    unbound = json.loads(json.dumps(captured))
+    unbound.pop("profile_binding")
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=unbound), \
+         mock.patch.object(appmod, "_load_market_regime", return_value={
+             "regime": "neutral", "data_as_of": None, "is_stale": True,
+             "reason": "테스트", "policy_note": "테스트", "evidence": [],
+         }):
+        response = TestClient(appmod.app).get("/api/portfolio-evidence")
+    assert response.status_code == 200, response.text
+    unbound_body = response.json()["evidence"]
+    assert unbound_body["data_quality"] == "invalid"
+    assert unbound_body["profile_binding_status"] == "missing"
+    assert unbound_body["evidence_integrity"]["status"] == "profile_revision_mismatch"
+    assert "다시 확인해 저장" in unbound_body["quality_issues"][0]
 
     missing_asset_sources = {**payload, "asset_sources": {}}
     with mock.patch.object(portfolio_store, "load", return_value=profile):
@@ -2756,6 +2800,10 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["profile_binding"] = {
+        "schema_version": 1,
+        "evidence_revision": int(profile.get("evidence_revision", 0)),
+    }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
@@ -2831,7 +2879,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m13-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m14-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3218,6 +3266,10 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["profile_binding"] = {
+        "schema_version": 1,
+        "evidence_revision": int(profile.get("evidence_revision", 0)),
+    }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
@@ -3263,6 +3315,31 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert entry["cash_check_status"] == "account_check_required"
     assert "토스 계좌를 연결" in entry["message"]
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    mismatched_evidence = json.loads(json.dumps(evidence))
+    mismatched_evidence["profile_binding"]["evidence_revision"] = 1
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=mismatched_evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        mismatched_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert mismatched_response.status_code == 200, mismatched_response.text
+    mismatched_body = mismatched_response.json()
+    mismatched_checks = {
+        row["id"]: row["status"]
+        for row in mismatched_body["large_allocation_readiness"]["criteria"]
+    }
+    assert mismatched_body["historical_evidence"]["data_quality"] == "invalid"
+    assert mismatched_body["large_allocation_readiness"]["status"] == "blocked"
+    assert mismatched_body["large_allocation_readiness"]["can_consider_large_allocation"] is False
+    assert mismatched_checks["evidence_integrity"] == "blocked"
+    assert mismatched_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
     stale_profile = {**profile, "updated_at": "2025-01-01T09:00:00+09:00"}
@@ -3622,6 +3699,10 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
         "rows": _portfolio_observed_like_evidence_rows(),
         "saved_at": "2026-09-04T10:00:00+09:00",
     }
+    evidence["profile_binding"] = {
+        "schema_version": 1,
+        "evidence_revision": int(profile.get("evidence_revision", 0)),
+    }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
@@ -3674,6 +3755,10 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
         "asset_sources": _portfolio_asset_sources(),
         "evidence_kind": "observed", "includes_distributions": True,
         "rows": evidence_rows, "saved_at": "2026-09-04T10:00:00+09:00",
+    }
+    evidence["profile_binding"] = {
+        "schema_version": 1,
+        "evidence_revision": int(profile.get("evidence_revision", 0)),
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
@@ -3731,6 +3816,10 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
         "evidence_kind": "observed",
         "includes_distributions": True, "rows": evidence_rows,
         "saved_at": "2026-09-04T10:00:00+09:00",
+    }
+    evidence["profile_binding"] = {
+        "schema_version": 1,
+        "evidence_revision": int(profile.get("evidence_revision", 0)),
     }
     evidence["asset_sources"] = _portfolio_asset_sources(evidence["rows"])
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
