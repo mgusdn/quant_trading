@@ -960,6 +960,21 @@
   margin-top: 4px;
 }
 
+.account-pilot-correction-trigger {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+
+.account-pilot-correction {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+
 .account-pilot-metrics {
   display: grid;
   gap: 8px;
@@ -1029,6 +1044,11 @@
 
   .account-cash-flow-row {
     grid-template-columns: 1fr;
+  }
+
+  .account-pilot-correction-trigger {
+    align-items: stretch;
+    flex-direction: column;
   }
 }
 

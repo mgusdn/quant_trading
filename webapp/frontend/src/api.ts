@@ -126,6 +126,16 @@ export const api = {
     items: PortfolioAccountObservation[]
     account_pilot: PortfolioAccountPilot
   }>("/api/portfolio-account-observation", value),
+  correctPortfolioAccountObservation: (value: {
+    recorded_at: string
+    cash_flows_confirmed: true
+    external_cash_flows: PortfolioAccountCashFlow[]
+    reason: string
+  }) => postJson<{
+    observation: PortfolioAccountObservation
+    items: PortfolioAccountObservation[]
+    account_pilot: PortfolioAccountPilot
+  }>("/api/portfolio-account-observation-correction", value),
   refreshPortfolioMarket: () =>
     postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
       "/api/portfolio-market/refresh", {},

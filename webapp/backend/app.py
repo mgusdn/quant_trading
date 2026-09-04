@@ -752,6 +752,13 @@ class PortfolioAccountObservationRequest(BaseModel):
     note: str = Field(default="", max_length=200)
 
 
+class PortfolioAccountObservationCorrectionRequest(BaseModel):
+    recorded_at: str = Field(min_length=10, max_length=50)
+    cash_flows_confirmed: Literal[True]
+    external_cash_flows: list[PortfolioExternalCashFlowRequest] = Field(default_factory=list)
+    reason: str = Field(min_length=1, max_length=200)
+
+
 class PortfolioTotalReturnRow(BaseModel):
     month: str = Field(min_length=7, max_length=7)
     equity: float
@@ -1193,6 +1200,26 @@ def _account_pilot_analysis(
     )
 
 
+def _normalize_portfolio_external_cash_flows(
+    raw_items: list[PortfolioExternalCashFlowRequest] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    normalized = []
+    for item in raw_items:
+        flow = _model_dict(item) if isinstance(item, BaseModel) else item
+        amount = float(flow["amount_krw"])
+        if amount == 0:
+            raise ValueError("외부 입·출금은 0이 아닌 금액으로 입력하세요.")
+        occurred_on = flow["occurred_on"]
+        normalized.append({
+            "occurred_on": (
+                occurred_on.isoformat()
+                if isinstance(occurred_on, date) else str(occurred_on)
+            ),
+            "amount_krw": amount,
+        })
+    return normalized
+
+
 @app.get("/api/portfolio-account-observations")
 def api_portfolio_account_observations() -> dict[str, Any]:
     """현재 정책의 실계좌 파일럿과 로컬 관찰 원본을 보여준다."""
@@ -1242,20 +1269,9 @@ def api_portfolio_account_observation(
             and str(item.get("policy_fingerprint") or "") == policy_fingerprint
         ]
         payload = _model_dict(request)
-        external_cash_flows = []
-        for item in payload["external_cash_flows"]:
-            flow = _model_dict(item) if isinstance(item, BaseModel) else item
-            amount = float(flow["amount_krw"])
-            if amount == 0:
-                raise ValueError("외부 입·출금은 0이 아닌 금액으로 입력하세요.")
-            occurred_on = flow["occurred_on"]
-            external_cash_flows.append({
-                "occurred_on": (
-                    occurred_on.isoformat()
-                    if isinstance(occurred_on, date) else str(occurred_on)
-                ),
-                "amount_krw": amount,
-            })
+        external_cash_flows = _normalize_portfolio_external_cash_flows(
+            payload["external_cash_flows"],
+        )
         if not current_policy_items and external_cash_flows:
             raise ValueError("첫 기준점에는 이전 구간이 없으므로 외부 입·출금을 넣지 않아요.")
 
@@ -1330,6 +1346,85 @@ def api_portfolio_account_observation(
                 declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
                 loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
             ),
+        }
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
+@app.post("/api/portfolio-account-observation-correction")
+def api_portfolio_account_observation_correction(
+    request: PortfolioAccountObservationCorrectionRequest,
+) -> dict[str, Any]:
+    """서버 평가액은 고정하고 사용자 확인 외부 입·출금만 감사이력과 함께 정정한다."""
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        assessment = portfolio.assess_profile(saved)
+        policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        payload = _model_dict(request)
+        target_recorded_at = str(payload["recorded_at"])
+        external_cash_flows = _normalize_portfolio_external_cash_flows(
+            payload["external_cash_flows"],
+        )
+        stored = portfolio_observation_store.load()
+        matching = [
+            item for item in stored
+            if isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+        ]
+        targets = [
+            item for item in matching
+            if str(item.get("recorded_at") or "") == target_recorded_at
+        ]
+        if len(targets) != 1:
+            raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
+        ordered = sorted(matching, key=lambda item: str(item.get("recorded_at") or ""))
+        if ordered and ordered[0] is targets[0] and external_cash_flows:
+            raise ValueError("첫 기준점에는 이전 성과 구간이 없어 외부 입·출금을 넣을 수 없어요.")
+
+        candidate_items = [
+            {
+                **item,
+                "cash_flows_confirmed": True,
+                "external_cash_flows": external_cash_flows,
+            }
+            if item is targets[0] else item
+            for item in stored
+        ]
+        candidate_analysis = portfolio.analyze_account_pilot(
+            candidate_items, policy_fingerprint,
+            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
+            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+        )
+        if targets[0] is not ordered[0]:
+            target_date = target_recorded_at[:10]
+            target_interval = next(
+                (
+                    row for row in candidate_analysis["intervals"]
+                    if row["period_to"] == target_date
+                ),
+                None,
+            )
+            if not target_interval or target_interval["status"] != "valid":
+                raise ValueError(
+                    str((target_interval or {}).get("error") or "정정한 입·출금 구간이 올바르지 않아요.")
+                )
+
+        amended_at = datetime.now(timezone.utc).astimezone().isoformat()
+        items, observation = portfolio_observation_store.amend_external_cash_flows(
+            target_recorded_at,
+            policy_fingerprint,
+            external_cash_flows,
+            str(payload["reason"]).strip(),
+            amended_at,
+        )
+        return {
+            "observation": observation,
+            "items": items,
+            "account_pilot": _account_pilot_analysis(saved, policy_fingerprint),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e

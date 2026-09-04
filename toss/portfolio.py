@@ -1559,6 +1559,8 @@ def analyze_account_pilot(
             "effective_loss_ceiling_pct": ceiling,
             "latest_max_deviation_pct": None,
             "latest_allocation_within_policy": None,
+            "latest_external_cash_flows": [],
+            "latest_amendment_count": 0,
             "intervals": [],
             "latest_interval_status": "baseline_needed",
             "message": (
@@ -1701,6 +1703,8 @@ def analyze_account_pilot(
 
     _latest_at, latest_on, latest_item = matching[-1]
     latest_allocation = allocation_checks[id(latest_item)]
+    latest_flows = latest_item.get("external_cash_flows") or []
+    latest_amendments = latest_item.get("amendment_history") or []
     latest_age_days = (today - latest_on).days
     stale = latest_age_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
     future_dated = latest_age_days < 0
@@ -1790,6 +1794,10 @@ def analyze_account_pilot(
         "effective_loss_ceiling_pct": ceiling,
         "latest_max_deviation_pct": latest_allocation["max_deviation_pct"],
         "latest_allocation_within_policy": latest_allocation["within_policy"],
+        "latest_external_cash_flows": latest_flows if isinstance(latest_flows, list) else [],
+        "latest_amendment_count": (
+            len(latest_amendments) if isinstance(latest_amendments, list) else 0
+        ),
         "intervals": interval_rows,
         "latest_interval_status": latest_interval_status,
         "message": message,

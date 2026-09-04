@@ -558,7 +558,29 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
             "policy_fingerprint": "v10-new-policy",
         }, path=path)
         assert len(items) == 2
-    print("✅ portfolio_observation_store: 0600 보존 + 월 관찰 덮어쓰기 방지 OK")
+        items, amended = portfolio_observation_store.amend_external_cash_flows(
+            first["recorded_at"], first["policy_fingerprint"],
+            [{"occurred_on": "2026-08-01", "amount_krw": 100_000}],
+            "누락 입금 추가", "2026-09-01T10:00:00+09:00", path=path,
+        )
+        assert amended["total_value_krw"] == first["total_value_krw"]
+        assert amended["external_cash_flows"][0]["amount_krw"] == 100_000
+        audit = amended["amendment_history"][0]
+        assert audit["reason"] == "누락 입금 추가"
+        assert audit["previous_external_cash_flows"] == []
+        assert audit["replacement_external_cash_flows"] == amended["external_cash_flows"]
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        try:
+            portfolio_observation_store.amend_external_cash_flows(
+                first["recorded_at"], first["policy_fingerprint"],
+                amended["external_cash_flows"], "같은 값", "2026-09-01T11:00:00+09:00",
+                path=path,
+            )
+        except ValueError as exc:
+            assert "다른 입·출금" in str(exc)
+        else:
+            raise AssertionError("같은 값으로 감사이력을 부풀리면 안 됩니다.")
+    print("✅ portfolio_observation_store: 0600·월 덮어쓰기 방지·입출금 정정 감사이력 OK")
 
 
 def test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok():
@@ -1138,6 +1160,105 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert "0이 아닌" in zero_flow.json()["detail"]
     create_order.assert_not_called()
     print("✅ /api/portfolio-account-observation: 서버 계좌값 기준점 + 주문 미호출 OK")
+
+
+def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows():
+    profile = _portfolio_profile(experience_level="over_3y")
+    level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
+    target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
+    end_on = date.today()
+    start_on = end_on - timedelta(days=30)
+    flow_on = start_on + timedelta(days=15)
+    stored = [
+        {
+            "schema_version": 1,
+            "recorded_at": f"{start_on.isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": pilot_fingerprint,
+            "total_value_krw": 10_000_000,
+            "weights_pct": dict(target), "target_weights_pct": dict(target),
+            "max_deviation_pct": 0, "cash_flows_confirmed": True,
+            "external_cash_flows": [], "note": "기준점", "data_source": "toss_account_query",
+        },
+        {
+            "schema_version": 1,
+            "recorded_at": f"{end_on.isoformat()}T09:00:00+09:00",
+            "policy_fingerprint": pilot_fingerprint,
+            "total_value_krw": 10_200_000,
+            "weights_pct": dict(target), "target_weights_pct": dict(target),
+            "max_deviation_pct": 0, "cash_flows_confirmed": True,
+            "external_cash_flows": [{
+                "occurred_on": flow_on.isoformat(), "amount_krw": 100_000,
+            }],
+            "note": "월 관찰", "data_source": "toss_account_query",
+        },
+    ]
+
+    def load_observations():
+        return list(stored)
+
+    def amend_observation(recorded_at, policy_id, flows, reason, amended_at):
+        index = next(
+            i for i, item in enumerate(stored)
+            if item["recorded_at"] == recorded_at and item["policy_fingerprint"] == policy_id
+        )
+        previous = stored[index]
+        updated = {
+            **previous,
+            "external_cash_flows": flows,
+            "amendment_history": [{
+                "amended_at": amended_at, "reason": reason,
+                "previous_external_cash_flows": previous["external_cash_flows"],
+                "replacement_external_cash_flows": flows,
+            }],
+        }
+        stored[index] = updated
+        return list(stored), updated
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(
+             portfolio_observation_store, "amend_external_cash_flows",
+             side_effect=amend_observation,
+         ) as amend, \
+         mock.patch.object(appmod, "get_client") as get_client, \
+         mock.patch.object(order, "create_market_order") as create_order:
+        client = TestClient(appmod.app)
+        corrected = client.post(
+            "/api/portfolio-account-observation-correction",
+            json={
+                "recorded_at": stored[1]["recorded_at"],
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{
+                    "occurred_on": flow_on.isoformat(), "amount_krw": 200_000,
+                }],
+                "reason": "입금액 오기 수정",
+            },
+        )
+        invalid = client.post(
+            "/api/portfolio-account-observation-correction",
+            json={
+                "recorded_at": stored[1]["recorded_at"],
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{
+                    "occurred_on": start_on.isoformat(), "amount_krw": 300_000,
+                }],
+                "reason": "범위 밖 날짜",
+            },
+        )
+
+    assert corrected.status_code == 200, corrected.text
+    body = corrected.json()
+    assert body["observation"]["total_value_krw"] == 10_200_000
+    assert body["observation"]["external_cash_flows"][0]["amount_krw"] == 200_000
+    assert body["observation"]["amendment_history"][0]["reason"] == "입금액 오기 수정"
+    assert body["account_pilot"]["latest_amendment_count"] == 1
+    assert invalid.status_code == 400
+    assert "이전 관찰일 다음" in invalid.json()["detail"]
+    assert amend.call_count == 1
+    get_client.assert_not_called()
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-account-observation-correction: 평가액 불변·입출금 감사정정·주문 미호출 OK")
 
 
 def test_portfolio_store_round_trip_and_review_date():
@@ -2856,6 +2977,7 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_collects_missing_symbols()
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
+    test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows()
     test_portfolio_store_round_trip_and_review_date()
     test_portfolio_evidence_store_round_trip_clear_and_invalid_file()
     test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data()

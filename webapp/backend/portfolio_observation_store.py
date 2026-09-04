@@ -56,3 +56,67 @@ def append(
         items = items[-max_entries:]
     save(items, path)
     return items
+
+
+def amend_external_cash_flows(
+    recorded_at: str,
+    policy_fingerprint: str,
+    external_cash_flows: list[dict[str, Any]],
+    reason: str,
+    amended_at: str,
+    path: Path | str = DEFAULT_PATH,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """사용자 확인 입·출금만 정정하고 이전 값을 관찰 안에 보존한다.
+
+    서버가 기록한 평가액·현재비중·목표비중은 건드리지 않는다. 원본을 조용히
+    덮어쓰지 않도록 매 정정마다 직전 값과 사유를 `amendment_history`에 남긴다.
+    """
+    target_time = str(recorded_at or "").strip()
+    target_policy = str(policy_fingerprint or "").strip()
+    correction_reason = str(reason or "").strip()
+    correction_time = str(amended_at or "").strip()
+    if not target_time or not target_policy or not correction_reason or not correction_time:
+        raise ValueError("정정 대상·정책 지문·사유·정정 시각이 필요해요.")
+    if len(correction_reason) > 200:
+        raise ValueError("정정 사유는 200자 이하여야 해요.")
+    if not isinstance(external_cash_flows, list):
+        raise ValueError("정정할 외부 입·출금 목록 형식이 올바르지 않아요.")
+
+    items = load(path)
+    matching_indexes = [
+        index for index, item in enumerate(items)
+        if isinstance(item, dict)
+        and str(item.get("recorded_at") or "") == target_time
+        and str(item.get("policy_fingerprint") or "") == target_policy
+    ]
+    if len(matching_indexes) != 1:
+        raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
+    index = matching_indexes[0]
+    original = items[index]
+    previous_flows = original.get("external_cash_flows") or []
+    if not isinstance(previous_flows, list):
+        raise ValueError("기존 외부 입·출금 목록 형식이 올바르지 않아요.")
+    if previous_flows == external_cash_flows:
+        raise ValueError("기존 기록과 다른 입·출금 내용을 입력하세요.")
+    history = original.get("amendment_history") or []
+    if not isinstance(history, list):
+        raise ValueError("기존 정정 이력 형식이 올바르지 않아요.")
+    if len(history) >= 20:
+        raise ValueError("한 관찰의 정정 이력이 20회에 도달했어요. 원본을 별도로 확인하세요.")
+    updated = {
+        **original,
+        "cash_flows_confirmed": True,
+        "external_cash_flows": external_cash_flows,
+        "amendment_history": [
+            *history,
+            {
+                "amended_at": correction_time,
+                "reason": correction_reason,
+                "previous_external_cash_flows": previous_flows,
+                "replacement_external_cash_flows": external_cash_flows,
+            },
+        ],
+    }
+    items[index] = updated
+    save(items, path)
+    return items, updated

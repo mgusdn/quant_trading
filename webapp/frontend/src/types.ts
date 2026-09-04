@@ -511,6 +511,13 @@ export interface PortfolioAccountCashFlow {
   amount_krw: number
 }
 
+export interface PortfolioAccountObservationAmendment {
+  amended_at: string
+  reason: string
+  previous_external_cash_flows: PortfolioAccountCashFlow[]
+  replacement_external_cash_flows: PortfolioAccountCashFlow[]
+}
+
 export interface PortfolioAccountObservation {
   schema_version: number
   recorded_at: string
@@ -524,6 +531,7 @@ export interface PortfolioAccountObservation {
   external_cash_flows: PortfolioAccountCashFlow[]
   note: string
   data_source: "toss_account_query"
+  amendment_history?: PortfolioAccountObservationAmendment[]
 }
 
 export interface PortfolioAccountPilotInterval {
@@ -569,6 +577,8 @@ export interface PortfolioAccountPilot {
   effective_loss_ceiling_pct: number | null
   latest_max_deviation_pct: number | null
   latest_allocation_within_policy: boolean | null
+  latest_external_cash_flows: PortfolioAccountCashFlow[]
+  latest_amendment_count: number
   intervals: PortfolioAccountPilotInterval[]
   latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid"
   return_method: "modified_dietz_estimate"
