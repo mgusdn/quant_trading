@@ -5,6 +5,7 @@ symbol 표기: 국내 6자리 코드("005930"), 미국 티커("AAPL")
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .client import TossClient
@@ -137,59 +138,48 @@ def get_index_candles(
 
 
 def get_exchange_rate(client: TossClient, currency_pair: str = "USD/KRW") -> float:
-    """환율 조회. GET /api/v1/exchange-rate.
+    """공식 `baseCurrency`/`quoteCurrency` 계약으로 환율을 조회한다.
 
-    ⚠️ tossapiguide.md 에는 이 엔드포인트가 경로만 나와 있고(163번째 줄 근처) 요청
-    파라미터·응답 필드 예시가 없다("미국 주식 원화 환산 수익률은 /api/v1/exchange-rate
-    와 조합해서 직접 계산" — 394번째 줄 근처). 그래서 이 함수는 방어적으로 짠다:
-
-    - 요청은 다른 엔드포인트 관례(camelCase)를 따라 `currencyPair` 파라미터로 보낸다.
-    - 응답의 `result` 가 리스트({"result": [...]})로 오든 객체({"result": {...}})로 오든
-      둘 다 처리한다.
-    - 통화쌍을 나타내는 필드명 후보(`currencyPair`/`pair`/`symbol`)와 환율 값을 나타내는
-      필드명 후보(`rate`/`exchangeRate`/`price`)를 순서대로 시도한다.
-    - 후보를 전부 시도해도 값을 못 찾으면 조용히 0/1 같은 잘못된 값을 반환하지 않고
-      `RuntimeError` 로 명확히 실패시킨다(원본 응답 일부를 메시지에 포함).
-
-    실제 필드명은 tossapiguide.md 에 없으므로 사용자가 로컬에서 `python main.py`
-    (또는 이 함수를 직접) 한 번 호출해 실제 응답을 확인한 뒤, 필요하면 위 후보
-    리스트를 조정해야 한다.
+    반환값은 1 base currency의 quote currency 가격이다. 응답의 두 통화가
+    요청과 정확히 같고 `rate`가 양의 유한한 숫자일 때만 사용한다.
     """
-    data = client.get("/api/v1/exchange-rate", params={"currencyPair": currency_pair})
-    result = data.get("result") if isinstance(data, dict) else data
-
-    candidates: list[dict[str, Any]] = []
-    if isinstance(result, list):
-        candidates = [r for r in result if isinstance(r, dict)]
-    elif isinstance(result, dict):
-        candidates = [result]
-
-    pair_keys = ("currencyPair", "pair", "symbol")
-    rate_keys = ("rate", "exchangeRate", "price")
-
-    row: dict[str, Any] | None = None
-    if len(candidates) == 1:
-        row = candidates[0]
-    else:
-        for c in candidates:
-            if any(c.get(pk) == currency_pair for pk in pair_keys):
-                row = c
-                break
-
-    if row is not None:
-        for rk in rate_keys:
-            v = row.get(rk)
-            if v is not None:
-                try:
-                    return float(v)
-                except (TypeError, ValueError):
-                    continue
-
-    raise RuntimeError(
-        f"환율 응답에서 {currency_pair} 값을 찾지 못했어요 — 응답 필드명이 예상(예: "
-        f"currencyPair/pair/symbol, rate/exchangeRate/price)과 다를 수 있어요. "
-        f"원본 응답 일부: {str(data)[:300]}"
+    normalized_pair = str(currency_pair).strip().upper()
+    parts = normalized_pair.split("/")
+    if (
+        len(parts) != 2
+        or any(part not in {"KRW", "USD"} for part in parts)
+        or parts[0] == parts[1]
+    ):
+        raise ValueError("currency_pair 는 USD/KRW 또는 KRW/USD 여야 해요.")
+    base_currency, quote_currency = parts
+    data = client.get(
+        "/api/v1/exchange-rate",
+        params={
+            "baseCurrency": base_currency,
+            "quoteCurrency": quote_currency,
+        },
     )
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, dict):
+        raise RuntimeError(f"환율 응답 형식을 확인할 수 없어요: {str(data)[:300]}")
+
+    response_base = str(result.get("baseCurrency") or "").upper()
+    response_quote = str(result.get("quoteCurrency") or "").upper()
+    if response_base != base_currency or response_quote != quote_currency:
+        raise RuntimeError(
+            f"환율 응답 통화쌍이 요청과 달라요: 요청 {normalized_pair}, "
+            f"응답 {response_base or '누락'}/{response_quote or '누락'}"
+        )
+    raw_rate = result.get("rate")
+    if isinstance(raw_rate, bool) or raw_rate is None:
+        raise RuntimeError("환율 응답에 rate가 없어요.")
+    try:
+        rate = float(raw_rate)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("환율 응답의 rate가 숫자가 아니에요.") from exc
+    if not math.isfinite(rate) or rate <= 0:
+        raise RuntimeError("환율 응답의 rate는 유한한 0보다 큰 값이어야 해요.")
+    return rate
 
 
 def get_all_index_candles(

@@ -593,10 +593,9 @@ def _to_num(v: Any) -> float | None:
 def api_account_history_snapshot() -> dict[str, Any]:
     """클라이언트가 보낸 숫자를 믿지 않고, 서버가 직접 계좌를 조회해 스냅샷을 만든다.
 
-    market_value_krw_converted 는 market_value_usd 를 그날의 환율(/api/v1/exchange-rate)로
-    원화 환산한 값이다 — 환율 조회는 별도 try/except 로 감싸서, 환율 조회가 실패해도
-    (필드명 불확실성으로 실패할 수 있음 — toss/market.py 의 get_exchange_rate 참고)
-    스냅샷 자체는 계속 저장되게 한다.
+    market_value_krw_converted 는 market_value_usd 를 그날의 공식 참고 환율
+    (/api/v1/exchange-rate)로 원화 환산한 값이다. 환율 조회는 별도
+    try/except 로 감싸서, 조회·계약 검증이 실패해도 스냅샷 자체는 계속 저장한다.
     """
     try:
         client = get_client()

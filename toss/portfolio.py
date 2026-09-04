@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 20
+OPERATING_POLICY_VERSION = 21
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 19
+ACCOUNT_PILOT_POLICY_VERSION = 20
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -923,6 +923,9 @@ def account_pilot_methodology() -> dict[str, Any]:
         "buying_power_validation": (
             "required_currency_match_finite_nonnegative_cash_buying_power"
         ),
+        "exchange_rate_validation": (
+            "official_base_quote_match_positive_finite_rate"
+        ),
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
         "known_stock_classification": "equity_even_when_override_conflicts",
@@ -1058,6 +1061,13 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "margin_excluded_by_api_contract": True,
                 "response_currency_must_match_request": True,
                 "finite_nonnegative_required": True,
+            },
+            "exchange_rate": {
+                "request": "baseCurrency_and_quoteCurrency",
+                "response_pair_must_match_request": True,
+                "source": "rate",
+                "positive_finite_required": True,
+                "reference_rate_not_execution_rate": True,
             },
             "classification": {
                 "registered_instrument_precedence": True,

@@ -150,65 +150,59 @@ def test_accounts_and_holdings():
     print("✅ 계좌 목록(헤더 없음) + 보유종목(헤더 있음) 조회 OK")
 
 
-def test_get_exchange_rate_single_dict_result_tries_field_candidates():
-    """result 가 단일 객체로 오고, 우리 첫 번째 후보(rate)가 아니라 두 번째 후보
-    (exchangeRate)로 필드명이 오는 경우도 파싱돼야 한다."""
+def test_get_exchange_rate_uses_official_currency_contract():
+    """공식 요청 통화와 응답 통화·rate가 일치해야 한다."""
     c = make_client()
 
     def fake_request(method, url, **kw):
         if url.endswith("/oauth2/token"):
             return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
         if url.endswith("/api/v1/exchange-rate"):
-            assert kw["params"] == {"currencyPair": "USD/KRW"}
-            return FakeResp(200, {"result": {"pair": "USD/KRW", "exchangeRate": "1350.5"}})
+            assert kw["params"] == {
+                "baseCurrency": "USD", "quoteCurrency": "KRW",
+            }
+            return FakeResp(200, {"result": {
+                "baseCurrency": "USD", "quoteCurrency": "KRW", "rate": "1350.5",
+            }})
         raise AssertionError(f"예상치 못한 URL: {url}")
 
     with mock.patch.object(c.session, "request", side_effect=fake_request):
-        rate = market.get_exchange_rate(c)
+        rate = market.get_exchange_rate(c, " usd/krw ")
     assert rate == 1350.5
-    print("✅ get_exchange_rate: 단일 객체 + exchangeRate 필드 후보 파싱 OK")
+    print("✅ get_exchange_rate: 공식 base/quote 요청·응답 계약 OK")
 
 
-def test_get_exchange_rate_list_result_matches_by_symbol_key():
-    """result 가 리스트로 오고, 통화쌍 필드명이 첫 후보(currencyPair)가 아니라
-    symbol 로 오는 경우 올바른 항목을 골라야 한다."""
-    c = make_client()
+def test_get_exchange_rate_rejects_invalid_request_and_response():
+    class StubClient:
+        def __init__(self, payload):
+            self.payload = payload
 
-    def fake_request(method, url, **kw):
-        if url.endswith("/oauth2/token"):
-            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
-        if url.endswith("/api/v1/exchange-rate"):
-            return FakeResp(200, {"result": [
-                {"symbol": "JPY/KRW", "price": 9.1},
-                {"symbol": "USD/KRW", "price": 1400.0},
-            ]})
-        raise AssertionError(f"예상치 못한 URL: {url}")
+        def get(self, _path, *, params):
+            return self.payload
 
-    with mock.patch.object(c.session, "request", side_effect=fake_request):
-        rate = market.get_exchange_rate(c, "USD/KRW")
-    assert rate == 1400.0
-    print("✅ get_exchange_rate: 리스트 result + symbol 키로 통화쌍 매칭 후 price 파싱 OK")
-
-
-def test_get_exchange_rate_raises_runtime_error_when_no_field_matches():
-    """후보 필드명을 전부 시도해도 못 찾으면 0/1 같은 값을 조용히 반환하지 않고
-    RuntimeError 로 명확히 실패해야 한다."""
-    c = make_client()
-
-    def fake_request(method, url, **kw):
-        if url.endswith("/oauth2/token"):
-            return FakeResp(200, {"access_token": "tok", "expires_in": 3600})
-        if url.endswith("/api/v1/exchange-rate"):
-            return FakeResp(200, {"result": {"unexpectedField": 123}})
-        raise AssertionError(f"예상치 못한 URL: {url}")
-
-    with mock.patch.object(c.session, "request", side_effect=fake_request):
+    for pair in ("EUR/KRW", "USD/USD", "USDKRW", ""):
         try:
-            market.get_exchange_rate(c)
-            raise AssertionError("RuntimeError 가 발생해야 해요")
-        except RuntimeError as e:
-            assert "USD/KRW" in str(e)
-    print("✅ get_exchange_rate: 알 수 없는 응답 형식이면 RuntimeError OK")
+            market.get_exchange_rate(StubClient({}), pair)
+            raise AssertionError(f"지원하지 않는 통화쌍을 거부해야 해요: {pair}")
+        except ValueError:
+            pass
+
+    invalid_payloads = [
+        {"result": []},
+        {"result": {"baseCurrency": "KRW", "quoteCurrency": "USD", "rate": 1400}},
+        {"result": {"baseCurrency": "USD", "quoteCurrency": "KRW"}},
+        {"result": {"baseCurrency": "USD", "quoteCurrency": "KRW", "rate": True}},
+        {"result": {"baseCurrency": "USD", "quoteCurrency": "KRW", "rate": 0}},
+        {"result": {"baseCurrency": "USD", "quoteCurrency": "KRW", "rate": -1}},
+        {"result": {"baseCurrency": "USD", "quoteCurrency": "KRW", "rate": "nan"}},
+    ]
+    for payload in invalid_payloads:
+        try:
+            market.get_exchange_rate(StubClient(payload))
+            raise AssertionError(f"잘못된 환율 응답을 거부해야 해요: {payload}")
+        except RuntimeError:
+            pass
+    print("✅ get_exchange_rate: 통화쌍·필수값·양의 유한 환율 검증 OK")
 
 
 def test_tax_overseas_stock_deduction_status_within_over_and_loss_cases():
@@ -721,7 +715,13 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["pilot"]["buying_power_validation"]
         == "required_currency_match_finite_nonnegative_cash_buying_power"
     )
+    assert (
+        methodology["account"]["pilot"]["exchange_rate_validation"]
+        == "official_base_quote_match_positive_finite_rate"
+    )
     assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
+    assert methodology["account"]["exchange_rate"]["response_pair_must_match_request"] is True
+    assert methodology["account"]["exchange_rate"]["reference_rate_not_execution_rate"] is True
     assert (
         methodology["account"]["current_unrealized_loss_guard"]["source"]
         == "toss_holdings_item_profit_loss_amount_after_cost"
@@ -745,12 +745,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m20-")
+    assert methodology_fingerprint.startswith("m21-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c20-")
-    assert pilot_methodology_fingerprint.startswith("pm19-")
-    assert policy_fingerprint.startswith("v20-")
-    assert pilot_fingerprint.startswith("p19-")
+    assert core_methodology_fingerprint.startswith("c21-")
+    assert pilot_methodology_fingerprint.startswith("pm20-")
+    assert policy_fingerprint.startswith("v21-")
+    assert pilot_fingerprint.startswith("p20-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -6071,7 +6071,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p19-current-policy"
+    current_policy_id = "p20-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
@@ -6152,9 +6152,8 @@ if __name__ == "__main__":
     test_429_retry_and_candles()
     test_401_reauth()
     test_accounts_and_holdings()
-    test_get_exchange_rate_single_dict_result_tries_field_candidates()
-    test_get_exchange_rate_list_result_matches_by_symbol_key()
-    test_get_exchange_rate_raises_runtime_error_when_no_field_matches()
+    test_get_exchange_rate_uses_official_currency_contract()
+    test_get_exchange_rate_rejects_invalid_request_and_response()
     test_tax_overseas_stock_deduction_status_within_over_and_loss_cases()
     test_tax_suggest_sell_for_tax_within_limit_says_no_extra_tax()
     test_tax_suggest_sell_for_tax_over_limit_warns_additional_tax()
