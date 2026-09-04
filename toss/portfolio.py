@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 7
+ACCOUNT_PILOT_POLICY_VERSION = 8
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -841,6 +841,10 @@ def account_pilot_methodology() -> dict[str, Any]:
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
         "long_gap_treatment": "preserve_as_restart_baseline_without_return",
         "long_gap_return_method": "not_calculated",
+        "long_gap_loss_surveillance": (
+            "cash_flow_adjusted_endpoint_return_not_monthly_performance"
+        ),
+        "long_gap_erases_loss_breach": False,
         "cash_flow_dates_required": True,
         "large_cash_flow_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
         "large_cash_flow_basis": "gross_absolute_flows_divided_by_beginning_value",
@@ -1835,8 +1839,9 @@ def analyze_account_pilot(
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
             f"미만이어야 큰 비중용 연속 관찰로 셉니다. {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
-            "넘겨 놓친 구간은 수익률에서 제외하고 새 기준점으로 복구해요. 연결이 끊긴 구간끼리는 "
-            "수익률을 합치지 않지만, 현금흐름을 신뢰할 수 있게 계산한 모든 유효 구간은 목표비중 "
+            "넘겨 놓친 구간은 월간 성과와 연속 횟수에서 제외하고 새 기준점으로 복구해요. 다만 "
+            "확인된 입·출금으로 끝점 수익률을 계산할 수 있으면 손실감시에만 보존하고, 큰 입·출금의 "
+            "직전 서버 평가가 없으면 보존하지 않아요. 현금흐름을 신뢰할 수 있게 계산한 모든 구간은 목표비중 "
             "준수 여부와 별도로 실제 손실 감시에 포함해요. 그 구간 묶음에서 확인된 최대낙폭 중 "
             "최악값은 계속 보존해 손실 위반이 비중 이탈이나 공백으로 사라지지 않게 해요. "
             "각 구간은 시작·종료 관찰 당시 "
@@ -2017,7 +2022,7 @@ def analyze_account_pilot(
             "qualified": False, "return_pct": None,
             "valuation_count": 0, "error": None,
         }
-        if large_cash_flow_detected and not gap_restart and not errors:
+        if large_cash_flow_detected and not errors:
             cash_flow_time_result = _account_pilot_cash_flow_time_return(
                 flows, beginning_value, ending_value, start_at, end_at,
                 current_policy_fingerprint,
@@ -2026,7 +2031,15 @@ def analyze_account_pilot(
                 return_pct = cash_flow_time_result["return_pct"]
         cash_flow_time_valued = bool(cash_flow_time_result["qualified"])
         large_cash_flow_requires_revaluation = bool(
-            large_cash_flow_detected and not gap_restart and not cash_flow_time_valued
+            large_cash_flow_detected and not cash_flow_time_valued
+        )
+        loss_surveillance_return_pct = (
+            return_pct if not errors and not large_cash_flow_requires_revaluation else None
+        )
+        loss_surveillance_qualified = loss_surveillance_return_pct is not None
+        loss_surveillance_return_method = (
+            "cash_flow_time_twr" if cash_flow_time_valued else
+            "modified_dietz_estimate" if loss_surveillance_qualified else None
         )
         if gap_restart:
             return_pct = None
@@ -2055,6 +2068,9 @@ def analyze_account_pilot(
                 "invalid" if errors else "gap_restart" if gap_restart else "valid"
             ),
             "return_pct": return_pct,
+            "loss_surveillance_return_pct": loss_surveillance_return_pct,
+            "loss_surveillance_qualified": loss_surveillance_qualified,
+            "loss_surveillance_return_method": loss_surveillance_return_method,
             "beginning_value_krw": int(round(beginning_value)),
             "ending_value_krw": int(round(ending_value)),
             "external_cash_flow_krw": int(round(cash_flow_total)),
@@ -2076,7 +2092,16 @@ def analyze_account_pilot(
             "error": errors[0] if errors else None,
             "measurement_break_reason": (
                 f"관찰 간격 {duration_days}일이 최대 {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
-                "넘어 이번 구간 수익률을 제외하고 종료 계좌값을 새 기준점으로 사용해요."
+                + (
+                    "넘고 큰 외부 입·출금의 직전 서버 평가액도 없어 월간 성과와 손실감시를 "
+                    "모두 연결하지 못했어요. 종료 계좌값을 새 기준점으로 사용해요."
+                    if large_cash_flow_requires_revaluation else
+                    "넘어 월간 성과와 연속 횟수에서는 제외해요. 다만 확인된 입·출금을 조정한 "
+                    f"끝점 수익률 {loss_surveillance_return_pct:+.1f}%는 손실감시에만 보존하고, "
+                    "종료 계좌값을 새 기준점으로 사용해요."
+                    if loss_surveillance_return_pct is not None else
+                    "넘어 이번 구간 수익률을 제외하고 종료 계좌값을 새 기준점으로 사용해요."
+                )
                 if gap_restart else None
             ),
             "policy_adherent": policy_adherent,
@@ -2110,10 +2135,7 @@ def analyze_account_pilot(
     loss_surveillance_segments: list[list[dict[str, Any]]] = []
     active_loss_surveillance_segment: list[dict[str, Any]] = []
     for row in interval_rows:
-        if (
-            row["status"] == "valid"
-            and not row["large_cash_flow_requires_revaluation"]
-        ):
+        if row["loss_surveillance_qualified"]:
             active_loss_surveillance_segment.append(row)
         else:
             if active_loss_surveillance_segment:
@@ -2122,7 +2144,9 @@ def analyze_account_pilot(
     if active_loss_surveillance_segment:
         loss_surveillance_segments.append(active_loss_surveillance_segment)
 
-    def segment_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def segment_metrics(
+        rows: list[dict[str, Any]], *, return_key: str = "return_pct",
+    ) -> dict[str, Any]:
         wealth = 1.0
         peak = 1.0
         peak_on = str(rows[0]["period_from"]) if rows else None
@@ -2131,7 +2155,7 @@ def analyze_account_pilot(
         drawdown_to = None
         worst_loss_breach = None
         for row in rows:
-            wealth *= 1 + float(row["return_pct"]) / 100
+            wealth *= 1 + float(row[return_key]) / 100
             if wealth > peak:
                 peak = wealth
                 peak_on = str(row["period_to"])
@@ -2169,7 +2193,8 @@ def analyze_account_pilot(
 
     segment_results = [segment_metrics(rows) for rows in qualified_segments]
     loss_surveillance_results = [
-        segment_metrics(rows) for rows in loss_surveillance_segments
+        segment_metrics(rows, return_key="loss_surveillance_return_pct")
+        for rows in loss_surveillance_segments
     ]
     trailing_result = (
         segment_results[-1] if segment_results and latest_interval_is_qualified else {
@@ -2301,8 +2326,7 @@ def analyze_account_pilot(
         ),
         "loss_surveillance_intervals": sum(
             1 for row in interval_rows
-            if row["status"] == "valid"
-            and not row["large_cash_flow_requires_revaluation"]
+            if row["loss_surveillance_qualified"]
         ),
         "current_interval_streak": current_streak,
         "latest_recorded_at": str(latest_item.get("recorded_at")),

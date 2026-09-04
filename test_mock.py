@@ -602,6 +602,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "preserve_as_restart_baseline_without_return"
     )
     assert methodology["account"]["pilot"]["long_gap_return_method"] == "not_calculated"
+    assert (
+        methodology["account"]["pilot"]["long_gap_loss_surveillance"]
+        == "cash_flow_adjusted_endpoint_return_not_monthly_performance"
+    )
+    assert methodology["account"]["pilot"]["long_gap_erases_loss_breach"] is False
     assert methodology["account"]["pilot"]["measurement_breaks_erase_loss_breach"] is False
     assert (
         methodology["account"]["pilot"]["interval_loss_ceiling"]
@@ -618,9 +623,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm7-")
+    assert pilot_methodology_fingerprint.startswith("pm8-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p7-")
+    assert pilot_fingerprint.startswith("p8-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5010,8 +5015,63 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert recovered["valid_intervals"] == 0
     assert recovered["intervals"][0]["return_pct"] is None
     assert recovered["intervals"][0]["return_method"] == "not_calculated"
+    assert recovered["intervals"][0]["loss_surveillance_return_pct"] == 5
+    assert recovered["intervals"][0]["loss_surveillance_qualified"] is True
+    assert recovered["loss_surveillance_intervals"] == 1
     assert recovered["intervals"][0]["measurement_break_reason"] is not None
+    assert "손실감시에만 보존" in recovered["intervals"][0]["measurement_break_reason"]
     assert "새 기준점" in recovered["message"]
+
+    gap_loss_observations = [
+        gap_recovery[0],
+        {**gap_recovery[1], "total_value_krw": 8_000_000},
+    ]
+    gap_loss = portfolio.analyze_account_pilot(
+        gap_loss_observations, policy_id,
+        declared_loss_ceiling_pct=10,
+        as_of=date(2025, 10, 2),
+    )
+    assert gap_loss["status"] == "observing"
+    assert gap_loss["current_interval_streak"] == 0
+    assert gap_loss["intervals"][0]["return_pct"] is None
+    assert gap_loss["intervals"][0]["loss_surveillance_return_pct"] == -20
+    assert gap_loss["intervals"][0]["loss_surveillance_qualified"] is True
+    assert gap_loss["max_drawdown_pct"] == 20
+    assert gap_loss["current_policy_loss_breach"] is True
+    assert gap_loss["loss_breach_period_from"] == "2025-08-01"
+    assert gap_loss["loss_breach_period_to"] == "2025-10-01"
+
+    gap_loss_resumed = portfolio.analyze_account_pilot([
+        *gap_loss_observations,
+        {
+            **observations[2],
+            "recorded_at": "2025-11-01T09:00:00+09:00",
+            "total_value_krw": 8_080_000,
+            "external_cash_flows": [],
+        },
+    ], policy_id, declared_loss_ceiling_pct=10, required_intervals=1,
+       as_of=date(2025, 11, 2))
+    assert gap_loss_resumed["status"] == "loss_limit_exceeded"
+    assert gap_loss_resumed["current_interval_streak"] == 1
+    assert gap_loss_resumed["current_policy_loss_breach"] is True
+
+    unvalued_large_flow_gap = portfolio.analyze_account_pilot([
+        gap_recovery[0],
+        {
+            **gap_recovery[1],
+            "total_value_krw": 9_000_000,
+            "external_cash_flows": [{
+                "occurred_on": "2025-09-01", "amount_krw": 1_000_000,
+            }],
+        },
+    ], policy_id, declared_loss_ceiling_pct=10, as_of=date(2025, 10, 2))
+    assert unvalued_large_flow_gap["status"] == "observing"
+    assert unvalued_large_flow_gap["intervals"][0]["return_pct"] is None
+    assert unvalued_large_flow_gap["intervals"][0]["loss_surveillance_return_pct"] is None
+    assert unvalued_large_flow_gap["intervals"][0]["loss_surveillance_qualified"] is False
+    assert unvalued_large_flow_gap["latest_large_cash_flow_requires_revaluation"] is True
+    assert unvalued_large_flow_gap["loss_surveillance_intervals"] == 0
+    assert "손실감시를 모두 연결하지 못했" in unvalued_large_flow_gap["message"]
 
     resumed = portfolio.analyze_account_pilot([
         *gap_recovery,

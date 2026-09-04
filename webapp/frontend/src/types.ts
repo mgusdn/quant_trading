@@ -575,6 +575,9 @@ export interface PortfolioAccountPilotInterval {
   duration_days: number
   status: "valid" | "invalid" | "gap_restart"
   return_pct: number | null
+  loss_surveillance_return_pct: number | null
+  loss_surveillance_qualified: boolean
+  loss_surveillance_return_method: "modified_dietz_estimate" | "cash_flow_time_twr" | null
   beginning_value_krw: number
   ending_value_krw: number
   external_cash_flow_krw: number
