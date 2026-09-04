@@ -5,10 +5,11 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from private_json_store import read_private_json, write_private_json
+from private_json_store import private_json_lock, read_private_json, write_private_json
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_profile.json"
@@ -19,8 +20,7 @@ REQUIRED_ADHERENCE_CHECKS = (
 )
 
 
-def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
-    path = Path(path)
+def _load_unlocked(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     value = read_private_json(path)
@@ -29,22 +29,62 @@ def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
     return value
 
 
+def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
+    return _load_unlocked(Path(path))
+
+
 def save(profile: dict[str, Any], path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
-    path = Path(path)
-    write_private_json(profile, path)
+    resolved_path = Path(path)
+    with private_json_lock(resolved_path):
+        write_private_json(profile, resolved_path)
     return profile
 
 
-def mark_reviewed(
-    reviewed_at: str,
+def update_profile(
+    transform: Callable[[dict[str, Any]], dict[str, Any]],
     path: Path | str = DEFAULT_PATH,
+) -> dict[str, Any]:
+    """최신 프로필을 잠금 안에서 읽고 수정해 경쟁 요청의 필드 손실을 막는다."""
+    resolved_path = Path(path)
+    with private_json_lock(resolved_path):
+        profile = _load_unlocked(resolved_path)
+        if profile is None:
+            raise ValueError("먼저 투자 프로필을 저장하세요.")
+        updated = transform(dict(profile))
+        if not isinstance(updated, dict):
+            raise ValueError("수정된 포트폴리오 프로필 형식이 올바르지 않아요.")
+        write_private_json(updated, resolved_path)
+        return updated
+
+
+def replace_preserving_operational_state(
+    profile: dict[str, Any], path: Path | str = DEFAULT_PATH,
+) -> dict[str, Any]:
+    """설문을 교체하되 같은 순간에 기록된 점검·증거 개정 상태는 보존한다."""
+    resolved_path = Path(path)
+    with private_json_lock(resolved_path):
+        previous = _load_unlocked(resolved_path)
+        updated = dict(profile)
+        if previous:
+            updated["evidence_revision"] = previous.get("evidence_revision", 0)
+            if previous.get("last_reviewed_at"):
+                updated["last_reviewed_at"] = previous["last_reviewed_at"]
+            if previous.get("review_history"):
+                updated["review_history"] = previous["review_history"]
+        write_private_json(updated, resolved_path)
+        return updated
+
+
+def apply_review(
+    profile: dict[str, Any],
+    reviewed_at: str,
+    *,
     adherence: dict[str, bool] | None = None,
     policy_fingerprint: str | None = None,
     baseline_only: bool = False,
 ) -> dict[str, Any]:
-    profile = load(path)
-    if profile is None:
-        raise ValueError("먼저 투자 프로필을 저장하세요.")
+    """이미 잠긴 최신 프로필에 검증된 분기 점검 한 건을 적용한다."""
+    updated = dict(profile)
     if not isinstance(adherence, dict) or set(adherence) != set(REQUIRED_ADHERENCE_CHECKS):
         raise ValueError("분기 점검의 세 가지 운용 규칙을 모두 명시적으로 확인해야 해요.")
     if any(type(adherence[key]) is not bool for key in REQUIRED_ADHERENCE_CHECKS):
@@ -65,11 +105,33 @@ def mark_reviewed(
         if not normalized_fingerprint:
             raise ValueError("운용정책 식별자가 비어 있어요.")
         record["policy_fingerprint"] = normalized_fingerprint
+    raw_history = updated.get("review_history", [])
+    if not isinstance(raw_history, list) or any(not isinstance(row, dict) for row in raw_history):
+        raise ValueError("저장된 분기 점검 이력 형식이 올바르지 않아요.")
     history = [
-        row for row in profile.get("review_history", [])
+        row for row in raw_history
         if str(row.get("reviewed_at")) != reviewed_at
     ]
     history.append(record)
-    profile["review_history"] = history[-40:]
-    profile["last_reviewed_at"] = reviewed_at
-    return save(profile, path)
+    updated["review_history"] = history[-40:]
+    updated["last_reviewed_at"] = reviewed_at
+    return updated
+
+
+def mark_reviewed(
+    reviewed_at: str,
+    path: Path | str = DEFAULT_PATH,
+    adherence: dict[str, bool] | None = None,
+    policy_fingerprint: str | None = None,
+    baseline_only: bool = False,
+) -> dict[str, Any]:
+    return update_profile(
+        lambda profile: apply_review(
+            profile,
+            reviewed_at,
+            adherence=adherence,
+            policy_fingerprint=policy_fingerprint,
+            baseline_only=baseline_only,
+        ),
+        path,
+    )

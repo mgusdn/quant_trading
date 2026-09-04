@@ -2160,7 +2160,61 @@ def test_portfolio_store_round_trip_and_review_date():
         except ValueError as error:
             assert "모두 확인" in str(error)
         assert portfolio_store.load(path) == before_rejected
-    print("✅ portfolio_store: 프로필 저장/조회/분기 점검일 기록 OK")
+
+        concurrent_path = Path(td) / "profile-concurrent.json"
+        concurrent_profile = {
+            **_portfolio_profile(),
+            "evidence_revision": 7,
+        }
+        portfolio_store.save(concurrent_profile, concurrent_path)
+        original_load_unlocked = portfolio_store._load_unlocked
+
+        def slow_load_unlocked(target):
+            loaded = original_load_unlocked(target)
+            time.sleep(0.005)
+            return loaded
+
+        review_dates = [f"2025-{month:02d}-15" for month in range(1, 13)]
+        checks = {
+            "no_impulse_trades": True,
+            "protected_funds_untouched": True,
+            "allocation_based_decisions": True,
+        }
+
+        def replace_profile(index):
+            replacement = {
+                **_portfolio_profile(),
+                "age": 20 + index,
+                "updated_at": f"2026-09-05T09:{index:02d}:00+09:00",
+            }
+            return portfolio_store.replace_preserving_operational_state(
+                replacement, concurrent_path,
+            )
+
+        def append_review(index):
+            return portfolio_store.mark_reviewed(
+                review_dates[index], concurrent_path,
+                adherence=checks,
+                policy_fingerprint="v13-concurrent-policy",
+            )
+
+        operations = [
+            *(lambda index=index: replace_profile(index) for index in range(12)),
+            *(lambda index=index: append_review(index) for index in range(12)),
+        ]
+        with mock.patch.object(
+            portfolio_store, "_load_unlocked", side_effect=slow_load_unlocked,
+        ), ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(lambda operation: operation(), operations))
+        concurrent_saved = portfolio_store.load(concurrent_path)
+        assert concurrent_saved is not None
+        assert concurrent_saved["evidence_revision"] == 7
+        assert {
+            row["reviewed_at"] for row in concurrent_saved["review_history"]
+        } == set(review_dates)
+        profile_lock_path = concurrent_path.parent / f".{concurrent_path.name}.lock"
+        assert stat.S_IMODE(profile_lock_path.stat().st_mode) == 0o600
+    print("✅ portfolio_store: 0600·프로필/점검 동시쓰기 직렬화·저장/조회 OK")
 
 
 def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
@@ -2502,7 +2556,7 @@ def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
     }
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_store, "save") as save_profile, \
+         mock.patch.object(portfolio_store, "update_profile") as update_profile, \
          mock.patch.object(portfolio_evidence_store, "load", return_value=previous), \
          mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime):
@@ -2515,14 +2569,18 @@ def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
     assert append_update["requires_policy_reset"] is False
     assert append_update["evidence_revision"] == 0
     assert appended.json()["evidence"]["forward_observation"]["baseline_recorded_at"] == "2026-07-01"
-    save_profile.assert_not_called()
+    update_profile.assert_not_called()
 
     corrected_rows = json.loads(json.dumps(candidate_rows))
     corrected_rows[0]["equity"] += 0.01
     reset_profile = {}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_store, "save",
-                           side_effect=lambda value: reset_profile.update(value) or value), \
+         mock.patch.object(
+             portfolio_store, "update_profile",
+             side_effect=lambda transform: (
+                 reset_profile.update(transform(profile.copy())) or reset_profile
+             ),
+         ), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=previous), \
          mock.patch.object(portfolio_evidence_store, "save", side_effect=lambda value: value), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime):
@@ -2537,10 +2595,30 @@ def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
     assert reset_profile["evidence_revision"] == 1
     assert replaced.json()["evidence"]["forward_observation"]["status"] == "baseline_needed"
 
+    changed_profile = {**profile, "horizon_years": profile["horizon_years"] + 1}
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_store, "update_profile",
+             side_effect=lambda transform: transform(changed_profile.copy()),
+         ), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=previous), \
+         mock.patch.object(portfolio_evidence_store, "save") as save_changed, \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime):
+        changed_during_validation = TestClient(appmod.app).put(
+            "/api/portfolio-evidence", json=evidence(corrected_rows),
+        )
+    assert changed_during_validation.status_code == 400
+    assert "최신 화면에서 다시 저장" in changed_during_validation.json()["detail"]
+    save_changed.assert_not_called()
+
     cleared_profile = {}
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_store, "save",
-                           side_effect=lambda value: cleared_profile.update(value) or value), \
+         mock.patch.object(
+             portfolio_store, "update_profile",
+             side_effect=lambda transform: (
+                 cleared_profile.update(transform(profile.copy())) or cleared_profile
+             ),
+         ), \
          mock.patch.object(portfolio_evidence_store, "clear", return_value=True):
         cleared = TestClient(appmod.app).delete("/api/portfolio-evidence")
     assert cleared.status_code == 200, cleared.text
@@ -2558,8 +2636,10 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     assert missing.json()["profile"] is None
     assert missing.json()["profile_freshness"]["status"] == "missing"
 
-    with mock.patch.object(portfolio_store, "load", return_value=None), \
-         mock.patch.object(portfolio_store, "save", side_effect=lambda value: captured.update(value) or value):
+    with mock.patch.object(
+        portfolio_store, "replace_preserving_operational_state",
+        side_effect=lambda value: captured.update(value) or value,
+    ):
         client = TestClient(appmod.app)
         response = client.put("/api/portfolio-profile", json=_portfolio_profile())
     assert response.status_code == 200, response.text
@@ -2570,9 +2650,12 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
 
     preserved = {}
     existing = _portfolio_profile(evidence_revision=3)
-    with mock.patch.object(portfolio_store, "load", return_value=existing), \
-         mock.patch.object(portfolio_store, "save",
-                           side_effect=lambda value: preserved.update(value) or value):
+    with mock.patch.object(
+        portfolio_store, "replace_preserving_operational_state",
+        side_effect=lambda value: preserved.update({
+            **value, "evidence_revision": existing["evidence_revision"],
+        }) or preserved,
+    ):
         response = TestClient(appmod.app).put(
             "/api/portfolio-profile", json=_portfolio_profile(),
         )
@@ -3721,16 +3804,10 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
 
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
-    recorded = {
-        **profile,
-        "last_reviewed_at": "2026-09-04",
-        "review_history": [{
-            "reviewed_at": "2026-09-04", "rules_followed": False,
-            "baseline_only": True, "policy_fingerprint": policy_fingerprint,
-        }],
-    }
-    with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_store, "mark_reviewed", return_value=recorded) as mark:
+    with mock.patch.object(
+        portfolio_store, "update_profile",
+        side_effect=lambda transform: transform(profile.copy()),
+    ) as update:
         client = TestClient(appmod.app)
         reviewed = client.post("/api/portfolio-review-completed", json={
             "no_impulse_trades": True,
@@ -3738,22 +3815,21 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
             "allocation_based_decisions": True,
         })
     assert reviewed.status_code == 200
-    assert mark.call_args.kwargs["adherence"]["no_impulse_trades"] is True
-    assert mark.call_args.kwargs["policy_fingerprint"] == policy_fingerprint
-    assert mark.call_args.kwargs["baseline_only"] is True
+    update.assert_called_once()
+    assert reviewed.json()["profile"]["review_history"][0]["no_impulse_trades"] is True
+    assert reviewed.json()["profile"]["review_history"][0]["policy_fingerprint"] == policy_fingerprint
+    assert reviewed.json()["profile"]["review_history"][0]["baseline_only"] is True
     assert reviewed.json()["review"]["last_reviewed_at"] is not None
     assert reviewed.json()["adherence"]["current_streak"] == 0
     assert reviewed.json()["adherence"]["policy_records"] == 1
     assert reviewed.json()["adherence"]["completed_reviews"] == 0
-    assert reviewed.json()["adherence"]["baseline_recorded_at"] == "2026-09-04"
+    assert reviewed.json()["adherence"]["baseline_recorded_at"] == date.today().isoformat()
     assert reviewed.json()["adherence"]["excluded_policy_reviews"] == 0
     print("✅ 포트폴리오 시장 수동 갱신 + 분기 점검 완료 기록 OK")
 
 
 def test_portfolio_review_endpoint_requires_explicit_boolean_checks():
-    profile = _portfolio_profile()
-    with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_store, "mark_reviewed") as mark:
+    with mock.patch.object(portfolio_store, "update_profile") as update:
         client = TestClient(appmod.app)
         responses = [
             client.post("/api/portfolio-review-completed"),
@@ -3769,7 +3845,7 @@ def test_portfolio_review_endpoint_requires_explicit_boolean_checks():
             }),
         ]
     assert all(response.status_code == 422 for response in responses)
-    mark.assert_not_called()
+    update.assert_not_called()
     print("✅ /api/portfolio-review-completed: 빈·부분·문자열 점검값으로 준수 기록 우회 차단 OK")
 
 
@@ -3781,8 +3857,10 @@ def test_portfolio_review_endpoint_rejects_records_before_next_quarter():
         "baseline_only": True, "policy_fingerprint": policy_fingerprint,
     }]
     profile["last_reviewed_at"] = "2026-09-04"
-    with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_store, "mark_reviewed") as mark:
+    with mock.patch.object(
+        portfolio_store, "update_profile",
+        side_effect=lambda transform: transform(profile.copy()),
+    ) as update:
         response = TestClient(appmod.app).post("/api/portfolio-review-completed", json={
             "no_impulse_trades": True,
             "protected_funds_untouched": True,
@@ -3790,7 +3868,7 @@ def test_portfolio_review_endpoint_rejects_records_before_next_quarter():
         })
     assert response.status_code == 400
     assert "다음 정책 점검일은 2026-12-04" in response.json()["detail"]
-    mark.assert_not_called()
+    update.assert_called_once()
     print("✅ /api/portfolio-review-completed: 시작점은 미집계 + 예정일 전 우회 기록 거부 OK")
 
 

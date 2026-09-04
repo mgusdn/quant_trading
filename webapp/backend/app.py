@@ -955,15 +955,8 @@ def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
         assessment = portfolio.assess_profile(payload)
         # "추천 결과 그대로"로 저장해도 실제로 확인한 등급을 프로필에 명시적으로 남긴다.
         payload["confirmed_risk_level"] = assessment["confirmed_risk_level"]
-        previous = portfolio_store.load()
-        if previous:
-            payload["evidence_revision"] = previous.get("evidence_revision", 0)
-            if previous.get("last_reviewed_at"):
-                payload["last_reviewed_at"] = previous["last_reviewed_at"]
-            if previous.get("review_history"):
-                payload["review_history"] = previous["review_history"]
         payload["updated_at"] = datetime.now(timezone.utc).astimezone().isoformat()
-        portfolio_store.save(payload)
+        payload = portfolio_store.replace_preserving_operational_state(payload)
         return {
             "profile": payload,
             "assessment": assessment,
@@ -1006,6 +999,8 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         policy_fingerprint = portfolio.operating_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
+        pre_update_policy_fingerprint = policy_fingerprint
+        pre_update_evidence_revision = int(saved.get("evidence_revision", 0))
         adherence = portfolio.summarize_adherence(
             saved.get("review_history"), policy_fingerprint,
         )
@@ -1123,7 +1118,26 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         }
         payload["saved_at"] = datetime.now(timezone.utc).astimezone().isoformat()
         if profile_to_save is not None:
-            portfolio_store.save(profile_to_save)
+            def reset_evidence_policy(current: dict[str, Any]) -> dict[str, Any]:
+                current_assessment = portfolio.assess_profile(current)
+                current_fingerprint = portfolio.operating_policy_fingerprint(
+                    current, current_assessment["confirmed_risk_level"],
+                )
+                if (
+                    current_fingerprint != pre_update_policy_fingerprint
+                    or int(current.get("evidence_revision", 0))
+                    != pre_update_evidence_revision
+                ):
+                    raise ValueError(
+                        "검증 자료를 확인하는 동안 투자 프로필 또는 자료 개정 상태가 "
+                        "바뀌었어요. 최신 화면에서 다시 저장하세요."
+                    )
+                return {
+                    **current,
+                    "evidence_revision": pre_update_evidence_revision + 1,
+                }
+
+            portfolio_store.update_profile(reset_evidence_policy)
         portfolio_evidence_store.save(payload)
         analysis["saved_at"] = payload["saved_at"]
         return {"evidence": analysis}
@@ -1169,11 +1183,10 @@ def api_portfolio_evidence_clear() -> dict[str, Any]:
             reset_policy = adherence["policy_records"] > 0
         removed = portfolio_evidence_store.clear()
         if removed and reset_policy and saved is not None:
-            saved = {
-                **saved,
-                "evidence_revision": int(saved.get("evidence_revision", 0)) + 1,
-            }
-            portfolio_store.save(saved)
+            saved = portfolio_store.update_profile(lambda current: {
+                **current,
+                "evidence_revision": int(current.get("evidence_revision", 0)) + 1,
+            })
         return {
             "evidence": portfolio.missing_total_return_evidence(),
             "policy_reset": bool(removed and reset_policy),
@@ -2137,29 +2150,36 @@ def api_portfolio_review_completed(req: PortfolioReviewRequest) -> dict[str, Any
     try:
         reviewed_at = datetime.now(timezone.utc).astimezone().date().isoformat()
         checks = _model_dict(req)
-        current = portfolio_store.load()
-        if current is None:
-            raise ValueError("먼저 투자 프로필을 저장하세요.")
-        assessment = portfolio.assess_profile(current)
-        policy_fingerprint = portfolio.operating_policy_fingerprint(
-            current, assessment["confirmed_risk_level"],
-        )
-        current_adherence = portfolio.summarize_adherence(
-            current.get("review_history"), policy_fingerprint,
-        )
-        current_schedule = portfolio.next_quarterly_review(
-            current_adherence["latest_reviewed_at"],
-        )
-        if current_adherence["policy_records"] > 0 and not current_schedule["is_due"]:
-            raise ValueError(
-                f"다음 정책 점검일은 {current_schedule['next_review_date']}이에요. "
-                "예정일 전 기록은 분기 준수 증거로 저장하지 않아요."
+        review_context: dict[str, Any] = {}
+
+        def append_review(current: dict[str, Any]) -> dict[str, Any]:
+            assessment = portfolio.assess_profile(current)
+            policy_fingerprint = portfolio.operating_policy_fingerprint(
+                current, assessment["confirmed_risk_level"],
             )
-        baseline_only = current_adherence["policy_records"] == 0
-        saved = portfolio_store.mark_reviewed(
-            reviewed_at, adherence=checks, policy_fingerprint=policy_fingerprint,
-            baseline_only=baseline_only,
-        )
+            current_adherence = portfolio.summarize_adherence(
+                current.get("review_history"), policy_fingerprint,
+            )
+            current_schedule = portfolio.next_quarterly_review(
+                current_adherence["latest_reviewed_at"],
+            )
+            if current_adherence["policy_records"] > 0 and not current_schedule["is_due"]:
+                raise ValueError(
+                    f"다음 정책 점검일은 {current_schedule['next_review_date']}이에요. "
+                    "예정일 전 기록은 분기 준수 증거로 저장하지 않아요."
+                )
+            baseline_only = current_adherence["policy_records"] == 0
+            review_context["policy_fingerprint"] = policy_fingerprint
+            return portfolio_store.apply_review(
+                current,
+                reviewed_at,
+                adherence=checks,
+                policy_fingerprint=policy_fingerprint,
+                baseline_only=baseline_only,
+            )
+
+        saved = portfolio_store.update_profile(append_review)
+        policy_fingerprint = str(review_context["policy_fingerprint"])
         return {
             "profile": saved,
             "review": portfolio.next_quarterly_review(reviewed_at),
