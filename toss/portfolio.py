@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 8
+OPERATING_POLICY_VERSION = 9
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -341,10 +341,13 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
     amount_fields = (
         "total_financial_assets_krw",
         "monthly_essential_expenses_krw",
+        "monthly_net_income_krw",
+        "monthly_debt_payments_krw",
         "emergency_reserve_krw",
         "near_term_spending_krw",
         "near_term_protected_funds_krw",
         "investable_assets_krw",
+        "monthly_contribution_krw",
     )
     values: dict[str, int] = {}
     for field in amount_fields:
@@ -358,10 +361,13 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
 
     total_assets = values["total_financial_assets_krw"]
     monthly_expenses = values["monthly_essential_expenses_krw"]
+    monthly_income = values["monthly_net_income_krw"]
+    monthly_debt_payments = values["monthly_debt_payments_krw"]
     emergency_reserve = values["emergency_reserve_krw"]
     near_term_spending = values["near_term_spending_krw"]
     near_term_protected = values["near_term_protected_funds_krw"]
     declared_investable = values["investable_assets_krw"]
+    monthly_contribution = values["monthly_contribution_krw"]
     income = str(profile.get("income_stability") or "")
     if income not in {"unstable", "variable", "stable"}:
         raise ValueError("income_stability 값이 올바르지 않아요.")
@@ -390,13 +396,18 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
     available_investable = (
         max(total_assets - protected_total, 0) if total_assets > 0 else None
     )
+    monthly_surplus_before_investing = monthly_income - monthly_expenses - monthly_debt_payments
+    monthly_cashflow_after_contribution = monthly_surplus_before_investing - monthly_contribution
+    available_monthly_contribution = max(monthly_surplus_before_investing, 0)
 
     issues: list[str] = []
-    missing_inputs = total_assets <= 0 or monthly_expenses <= 0
+    missing_inputs = total_assets <= 0 or monthly_expenses <= 0 or monthly_income <= 0
     if total_assets <= 0:
         issues.append("총 금융자산을 입력하세요.")
     if monthly_expenses <= 0:
         issues.append("월 필수생활비를 입력하세요.")
+    if monthly_income <= 0:
+        issues.append("보수적으로 잡은 월 실수령액을 입력하세요.")
     if not missing_inputs and emergency_reserve < required_reserve:
         issues.append(
             f"실제 비상금을 최소 {required_reserve:,}원({required_months}개월치)까지 "
@@ -416,16 +427,36 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
             f"투자 가능 자산·비상금·단기 보호자금 합계 {reconciled_total:,}원이 "
             f"총 금융자산 {total_assets:,}원보다 커요. 중복 계산을 수정하세요."
         )
+    cashflow_ready = not missing_inputs and monthly_cashflow_after_contribution >= 0
+    if not missing_inputs and monthly_surplus_before_investing < 0:
+        issues.append(
+            f"필수생활비·의무부채상환액 합계 {monthly_expenses + monthly_debt_payments:,}원이 "
+            f"월 실수령액 {monthly_income:,}원을 {abs(monthly_surplus_before_investing):,}원 넘어요."
+        )
+    elif not missing_inputs and monthly_contribution > monthly_surplus_before_investing:
+        issues.append(
+            f"월 적립금 {monthly_contribution:,}원이 필수지출 후 가능액 "
+            f"{available_monthly_contribution:,}원보다 {monthly_contribution - available_monthly_contribution:,}원 커요."
+        )
 
     emergency_ready = not missing_inputs and emergency_reserve >= required_reserve
     near_term_ready = near_term_separated and near_term_protected >= near_term_spending
-    ready = not missing_inputs and emergency_ready and near_term_ready and not overallocated
+    ready = (
+        not missing_inputs and emergency_ready and near_term_ready
+        and not overallocated and cashflow_ready
+    )
     if missing_inputs:
         status = "needs_inputs"
-        message = "총 금융자산과 월 필수생활비를 입력해야 큰 비중 금액 검토를 시작할 수 있어요."
+        message = "총 금융자산·월 필수생활비·보수적 월 실수령액을 입력해야 큰 비중 금액 검토를 시작할 수 있어요."
     elif overallocated:
         status = "overallocated"
-        message = issues[-1]
+        message = next(issue for issue in issues if "중복 계산" in issue)
+    elif not cashflow_ready:
+        status = "cashflow_shortfall"
+        message = next(
+            issue for issue in issues
+            if "월 실수령액" in issue or "월 적립금" in issue
+        )
     elif not emergency_ready:
         status = "insufficient_emergency"
         message = next(issue for issue in issues if "실제 비상금" in issue)
@@ -439,7 +470,8 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
         status = "ready"
         message = (
             f"실제 비상금 {emergency_reserve:,}원이 필요액 {required_reserve:,}원을 충족하고, "
-            f"3년 내 예정지출 {near_term_spending:,}원을 별도로 보호했어요."
+            f"3년 내 예정지출 {near_term_spending:,}원을 별도로 보호했으며, "
+            f"월 적립 후에도 {monthly_cashflow_after_contribution:,}원이 남아요."
         )
 
     return {
@@ -447,6 +479,12 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
         "meets_large_allocation_standard": ready,
         "total_financial_assets_krw": total_assets,
         "monthly_essential_expenses_krw": monthly_expenses,
+        "monthly_net_income_krw": monthly_income,
+        "monthly_debt_payments_krw": monthly_debt_payments,
+        "monthly_surplus_before_investing_krw": monthly_surplus_before_investing,
+        "monthly_contribution_krw": monthly_contribution,
+        "available_monthly_contribution_krw": available_monthly_contribution,
+        "monthly_cashflow_after_contribution_krw": monthly_cashflow_after_contribution,
         "emergency_reserve_krw": emergency_reserve,
         "actual_emergency_months": actual_months,
         "required_emergency_months": required_months,
@@ -459,7 +497,8 @@ def build_protected_capital_guard(profile: dict[str, Any]) -> dict[str, Any]:
         "issues": issues,
         "message": message,
         "methodology_note": (
-            "3~6개월 범위를 금액으로 대조하는 제품 가드예요. 변동·불안정 소득은 "
+            "3~6개월 범위와 월 실수령액·필수지출·적립금을 금액으로 대조하는 제품 가드예요. "
+            "변동·불안정 소득은 "
             "6개월을 적용하며, 비상금과 3년 내 자금은 투자위험 밖의 안전하고 "
             "즉시 접근 가능한 곳에 둔다고 가정해요. 이는 수익·원금 보장이 아니에요."
         ),
@@ -878,6 +917,7 @@ def operating_policy_methodology() -> dict[str, Any]:
             "variable_or_unstable_income_emergency_months": 6,
             "near_term_spending_years": 3,
             "requires_actual_asset_reconciliation": True,
+            "requires_nonnegative_cashflow_after_contribution": True,
         },
     }
 
@@ -951,6 +991,12 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
             )),
             "monthly_essential_expenses_krw": int(round(
                 float(profile.get("monthly_essential_expenses_krw") or 0),
+            )),
+            "monthly_net_income_krw": int(round(
+                float(profile.get("monthly_net_income_krw") or 0),
+            )),
+            "monthly_debt_payments_krw": int(round(
+                float(profile.get("monthly_debt_payments_krw") or 0),
             )),
             "emergency_reserve_krw": int(round(
                 float(profile.get("emergency_reserve_krw") or 0),

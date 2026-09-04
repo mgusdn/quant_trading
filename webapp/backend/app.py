@@ -721,6 +721,8 @@ class PortfolioProfileRequest(BaseModel):
     investable_assets_krw: float = Field(default=0, ge=0)
     total_financial_assets_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     monthly_essential_expenses_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    monthly_net_income_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    monthly_debt_payments_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     emergency_reserve_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     near_term_spending_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     near_term_protected_funds_krw: float = Field(default=0, ge=0, allow_inf_nan=False)

@@ -112,6 +112,8 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   investable_assets_krw: 0,
   total_financial_assets_krw: 0,
   monthly_essential_expenses_krw: 0,
+  monthly_net_income_krw: 0,
+  monthly_debt_payments_krw: 0,
   emergency_reserve_krw: 0,
   near_term_spending_krw: 0,
   near_term_protected_funds_krw: 0,
@@ -349,6 +351,13 @@ function ProfileForm({
           </select>
         </div>
         <div className="field">
+          <label htmlFor="portfolio-net-income">보수적 월 실수령액</label>
+          <input id="portfolio-net-income" type="number" min={0} step={10000}
+            value={value.monthly_net_income_krw}
+            onChange={(e) => set("monthly_net_income_krw", Number(e.target.value))} />
+          <small className="hint">세금 후 실제 받는 금액을, 변동 소득이면 낮은 달 기준으로 입력</small>
+        </div>
+        <div className="field">
           <label htmlFor="portfolio-debt">부채 상태</label>
           <select id="portfolio-debt" value={value.debt_status}
             onChange={(e) => set("debt_status", e.target.value as PortfolioProfile["debt_status"])}>
@@ -356,6 +365,13 @@ function ProfileForm({
             <option value="manageable">관리 가능한 부채 있음</option>
             <option value="high_interest">카드론·리볼빙 등 고금리 부채</option>
           </select>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-debt-payments">월 의무부채상환액</label>
+          <input id="portfolio-debt-payments" type="number" min={0} step={10000}
+            value={value.monthly_debt_payments_krw}
+            onChange={(e) => set("monthly_debt_payments_krw", Number(e.target.value))} />
+          <small className="hint">대출 원금·이자 등 매달 반드시 나가는 금액</small>
         </div>
         <div className="field">
           <label htmlFor="portfolio-loss">감당할 수 있는 최대 손실</label>
@@ -839,7 +855,11 @@ export function PortfolioPage() {
             </div>
             <p>{plan.protected_capital_guard.message}</p>
             <div className="regime-evidence">
+              <span>보수적 실수령액 {formatWon(plan.protected_capital_guard.monthly_net_income_krw)}/월</span>
               <span>필수생활비 {formatWon(plan.protected_capital_guard.monthly_essential_expenses_krw)}/월</span>
+              <span>의무부채상환 {formatWon(plan.protected_capital_guard.monthly_debt_payments_krw)}/월</span>
+              <span>적립 전 월 여력 {formatWon(plan.protected_capital_guard.monthly_surplus_before_investing_krw)}</span>
+              <span>적립 후 월 잔액 {formatWon(plan.protected_capital_guard.monthly_cashflow_after_contribution_krw)}</span>
               <span>비상금 {formatWon(plan.protected_capital_guard.emergency_reserve_krw)}</span>
               <span>필요 비상금 {formatWon(plan.protected_capital_guard.required_emergency_reserve_krw)} · {plan.protected_capital_guard.required_emergency_months}개월</span>
               <span>3년 내 예정지출 {formatWon(plan.protected_capital_guard.near_term_spending_krw)}</span>

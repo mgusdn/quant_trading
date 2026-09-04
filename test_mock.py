@@ -339,6 +339,8 @@ def _portfolio_profile(**overrides):
         "investable_assets_krw": 10_000_000,
         "total_financial_assets_krw": 19_000_000,
         "monthly_essential_expenses_krw": 1_000_000,
+        "monthly_net_income_krw": 3_000_000,
+        "monthly_debt_payments_krw": 200_000,
         "emergency_reserve_krw": 6_000_000,
         "near_term_spending_krw": 2_000_000,
         "near_term_protected_funds_krw": 2_000_000,
@@ -428,6 +430,8 @@ def test_portfolio_protected_capital_guard_reconciles_actual_amounts():
     assert stable["actual_emergency_months"] == 3
     assert stable["available_investable_assets_krw"] == 10_000_000
     assert stable["unallocated_financial_assets_krw"] == 0
+    assert stable["monthly_surplus_before_investing_krw"] == 1_800_000
+    assert stable["monthly_cashflow_after_contribution_krw"] == 1_500_000
 
     variable = portfolio.build_protected_capital_guard(_portfolio_profile(
         emergency_fund_months=4, income_stability="variable",
@@ -441,6 +445,22 @@ def test_portfolio_protected_capital_guard_reconciles_actual_amounts():
         total_financial_assets_krw=0,
     ))
     assert missing["status"] == "needs_inputs"
+
+    missing_income = portfolio.build_protected_capital_guard(_portfolio_profile(
+        monthly_net_income_krw=0,
+    ))
+    assert missing_income["status"] == "needs_inputs"
+
+    cashflow_shortfall = portfolio.build_protected_capital_guard(_portfolio_profile(
+        monthly_net_income_krw=1_400_000,
+        monthly_essential_expenses_krw=1_000_000,
+        monthly_debt_payments_krw=200_000,
+        monthly_contribution_krw=300_000,
+    ))
+    assert cashflow_shortfall["status"] == "cashflow_shortfall"
+    assert cashflow_shortfall["available_monthly_contribution_krw"] == 200_000
+    assert cashflow_shortfall["monthly_cashflow_after_contribution_krw"] == -100_000
+    assert "100,000원 커요" in cashflow_shortfall["message"]
 
     near_term_shortfall = portfolio.build_protected_capital_guard(_portfolio_profile(
         near_term_spending_krw=3_000_000,
@@ -572,9 +592,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
-    assert methodology_fingerprint.startswith("m8-")
+    assert methodology_fingerprint.startswith("m9-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert policy_fingerprint.startswith("v8-")
+    assert policy_fingerprint.startswith("v9-")
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
@@ -608,6 +628,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(
         {**profile, "emergency_reserve_krw": 6_500_000}, "moderate",
+    ) != policy_fingerprint
+    assert portfolio.operating_policy_fingerprint(
+        {**profile, "monthly_debt_payments_krw": 300_000}, "moderate",
     ) != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(profile, "defensive") != policy_fingerprint
     assert portfolio.operating_policy_fingerprint(

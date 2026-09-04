@@ -305,6 +305,8 @@ export interface PortfolioProfile {
   investable_assets_krw: number
   total_financial_assets_krw: number
   monthly_essential_expenses_krw: number
+  monthly_net_income_krw: number
+  monthly_debt_payments_krw: number
   emergency_reserve_krw: number
   near_term_spending_krw: number
   near_term_protected_funds_krw: number
@@ -362,10 +364,16 @@ export interface PortfolioProfileFreshness {
 }
 
 export interface PortfolioProtectedCapitalGuard {
-  status: "needs_inputs" | "insufficient_emergency" | "insufficient_near_term" | "overallocated" | "ready"
+  status: "needs_inputs" | "cashflow_shortfall" | "insufficient_emergency" | "insufficient_near_term" | "overallocated" | "ready"
   meets_large_allocation_standard: boolean
   total_financial_assets_krw: number
   monthly_essential_expenses_krw: number
+  monthly_net_income_krw: number
+  monthly_debt_payments_krw: number
+  monthly_surplus_before_investing_krw: number
+  monthly_contribution_krw: number
+  available_monthly_contribution_krw: number
+  monthly_cashflow_after_contribution_krw: number
   emergency_reserve_krw: number
   actual_emergency_months: number | null
   required_emergency_months: number
