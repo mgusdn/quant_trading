@@ -911,6 +911,7 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_krw": 300000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10000000,
+        "planned_lump_sum_krw": 0,
         "max_loss_budget_krw": 2000000,
         "additional_annual_cost_pct": 1,
         "rebalance_cost_bps": 25,
@@ -1391,6 +1392,17 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_assets)
     assert rejected.status_code == 422
 
+    invalid_lump_sum = _portfolio_profile(planned_lump_sum_krw=-1)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_lump_sum)
+    assert rejected.status_code == 422
+
+    oversized_lump_sum = _portfolio_profile(planned_lump_sum_krw=10_000_001)
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=oversized_lump_sum)
+    assert rejected.status_code == 400
+    assert "투자 가능 자산보다" in rejected.json()["detail"]
+
     invalid_loss_budget = _portfolio_profile(max_loss_budget_krw=-1)
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_loss_budget)
@@ -1793,6 +1805,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     profile = _portfolio_profile(
         experience_level="over_3y", max_loss_budget_krw=4_000_000,
         horizon_years=10, target_amount_krw=90_000_000,
+        planned_lump_sum_krw=2_000_000,
     )
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "aggressive")
     profile["review_history"] = [{
@@ -1849,9 +1862,51 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert [row["id"] for row in entry["options"]] == [
         "immediate", "three_month_cost_averaging",
     ]
-    assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 10_000_000
+    assert entry["portfolio_scope_amount_krw"] == 10_000_000
+    assert entry["total_amount_krw"] == 2_000_000
+    assert entry["cash_check_status"] == "self_declared"
+    assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 2_000_000
     assert all(not ({"recommended", "rank"} & set(row)) for row in entry["options"])
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    cash_limited_profile = {**profile, "planned_lump_sum_krw": 2_100_000}
+    diversified_holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "6.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "0.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "0.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+    ]}
+
+    def diversified_buying_power(_client, currency):
+        return 2_500_000 if currency == "KRW" else 0
+
+    with mock.patch.object(portfolio_store, "load", return_value=cash_limited_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=diversified_holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        cash_limited_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert cash_limited_response.status_code == 200, cash_limited_response.text
+    cash_limited_body = cash_limited_response.json()
+    assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 16
+    cash_entry = cash_limited_body["entry_plan_comparison"]
+    assert cash_entry["status"] == "locked"
+    assert cash_entry["cash_check_status"] == "over_available_excess"
+    assert cash_entry["account_cash_krw"] == 2_500_000
+    assert cash_entry["required_cash_reserve_krw"] == 500_000
+    assert cash_entry["available_excess_cash_krw"] == 2_000_000
+    assert "여유 현금 2,000,000원보다 커요" in cash_entry["message"]
     create_order.assert_not_called()
 
     stale_regime = {

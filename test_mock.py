@@ -337,6 +337,7 @@ def _portfolio_profile(**overrides):
         "monthly_contribution_krw": 300_000,
         "monthly_contribution_day": 25,
         "investable_assets_krw": 10_000_000,
+        "planned_lump_sum_krw": 0,
         "max_loss_budget_krw": 2_000_000,
         "additional_annual_cost_pct": 1,
         "rebalance_cost_bps": 25,
@@ -399,6 +400,12 @@ def test_portfolio_assessment_preparation_blockers_disable_ready_status():
     ))
     assert result["status"] == "action_required"
     assert len(result["blockers"]) == 4
+
+    try:
+        portfolio.assess_profile(_portfolio_profile(planned_lump_sum_krw=10_000_001))
+        raise AssertionError("신규 투입 검토액이 투자 가능 자산을 넘으면 거부해야 해요")
+    except ValueError as error:
+        assert "투자 가능 자산보다" in str(error)
     print("✅ portfolio.assess_profile: 단기자금/기간/비상금/고금리부채 준비 단계 OK")
 
 
@@ -1929,6 +1936,37 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     assert phased["steps"][-1]["cumulative_amount_krw"] == 10_000_001
     assert phased["steps"][-1]["cumulative_pct"] == 100.0
     assert "기대" in phased["tradeoff"] and "보장하지 않" in result["message"]
+
+    separated = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=2_000_000,
+        account_cash_krw=3_000_000,
+        required_cash_reserve_krw=500_000,
+        as_of=date(2026, 9, 4),
+    )
+    assert separated["status"] == "review_options"
+    assert separated["portfolio_scope_amount_krw"] == 10_000_000
+    assert separated["total_amount_krw"] == 2_000_000
+    assert separated["available_excess_cash_krw"] == 2_500_000
+    assert separated["cash_check_status"] == "within_available_excess"
+    assert separated["options"][0]["steps"][0]["amount_krw"] == 2_000_000
+
+    over_cash = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=2_500_001,
+        account_cash_krw=3_000_000,
+        required_cash_reserve_krw=500_000,
+    )
+    assert over_cash["status"] == "locked" and over_cash["options"] == []
+    assert over_cash["cash_check_status"] == "over_available_excess"
+    assert "여유 현금 2,500,000원보다 커요" in over_cash["message"]
+
+    no_new_cash = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000, planned_lump_sum_krw=0,
+    )
+    assert no_new_cash["status"] == "locked"
+    assert no_new_cash["cash_check_status"] == "setup_needed"
+    assert "이미 투자된 자산을 제외" in no_new_cash["message"]
 
     locked = portfolio.build_entry_plan_comparison(
         {"status": "practice_period", "next_action": "분기 기록을 쌓으세요."},

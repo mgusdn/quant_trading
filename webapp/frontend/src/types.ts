@@ -303,6 +303,7 @@ export interface PortfolioProfile {
   monthly_contribution_krw: number
   monthly_contribution_day: number
   investable_assets_krw: number
+  planned_lump_sum_krw: number
   max_loss_budget_krw: number
   additional_annual_cost_pct: number
   rebalance_cost_bps: number
@@ -526,7 +527,12 @@ export interface PortfolioLargeAllocationReadiness {
 
 export interface PortfolioEntryPlanComparison {
   status: "locked" | "review_options"
+  portfolio_scope_amount_krw: number
   total_amount_krw: number
+  account_cash_krw: number | null
+  required_cash_reserve_krw: number | null
+  available_excess_cash_krw: number | null
+  cash_check_status: "not_checked" | "setup_needed" | "self_declared" | "within_available_excess" | "over_available_excess"
   reference_loss_pct: number | null
   reference_inputs: Array<{ label: string; loss_pct: number }>
   research_url: string

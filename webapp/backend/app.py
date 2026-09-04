@@ -713,6 +713,7 @@ class PortfolioProfileRequest(BaseModel):
     monthly_contribution_krw: float = Field(default=0, ge=0)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
     investable_assets_krw: float = Field(default=0, ge=0)
+    planned_lump_sum_krw: float = Field(default=0, ge=0)
     max_loss_budget_krw: float = Field(default=0, ge=0)
     additional_annual_cost_pct: float = Field(default=1, ge=0, le=20)
     rebalance_cost_bps: float = Field(default=25, ge=0, le=500)
@@ -1190,11 +1191,28 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_analysis,
                 )
             )
+        account_cash_krw: float | None = None
+        required_cash_reserve_krw: float | None = None
+        if (
+            account_analysis
+            and account_analysis.get("connected")
+            and account_analysis.get("account_complete")
+            and isinstance(account_analysis.get("values_krw"), dict)
+        ):
+            account_cash_krw = float(account_analysis["values_krw"].get("cash") or 0)
+            required_cash_reserve_krw = (
+                float(account_analysis.get("total_value_krw") or 0)
+                * float(allocation["final"]["cash"])
+                / 100
+            )
         entry_plan_comparison = portfolio.build_entry_plan_comparison(
             large_allocation_readiness,
             stress_test,
             historical_evidence,
             saved.get("investable_assets_krw", 0),
+            planned_lump_sum_krw=saved.get("planned_lump_sum_krw", 0),
+            account_cash_krw=account_cash_krw,
+            required_cash_reserve_krw=required_cash_reserve_krw,
         )
         account_values = None
         if (account_analysis and account_analysis.get("connected")

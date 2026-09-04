@@ -211,6 +211,17 @@ def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("horizon_years 는 0~80 사이여야 해요.")
     if emergency < 0:
         raise ValueError("emergency_fund_months 는 0 이상이어야 해요.")
+    investable_assets = float(profile.get("investable_assets_krw") or 0)
+    planned_lump_sum = float(profile.get("planned_lump_sum_krw") or 0)
+    if not math.isfinite(investable_assets) or investable_assets < 0:
+        raise ValueError("investable_assets_krw 는 유한한 0 이상의 값이어야 해요.")
+    if not math.isfinite(planned_lump_sum) or planned_lump_sum < 0:
+        raise ValueError("planned_lump_sum_krw 는 유한한 0 이상의 값이어야 해요.")
+    if planned_lump_sum > investable_assets:
+        raise ValueError(
+            "신규 투입 검토액은 비상금·3년 내 사용 자금을 뺀 투자 가능 자산보다 "
+            "클 수 없어요."
+        )
     resolve_goal_target(profile)
     resolve_cost_assumptions(profile)
 
@@ -1261,12 +1272,46 @@ def build_entry_plan_comparison(
     historical_evidence: dict[str, Any],
     investable_assets_krw: float,
     *,
+    planned_lump_sum_krw: float | None = None,
+    account_cash_krw: float | None = None,
+    required_cash_reserve_krw: float | None = None,
     as_of: date | None = None,
 ) -> dict[str, Any]:
-    """큰 비중 게이트 뒤 일시 투입과 3개월 분할의 행동상 절충만 비교한다."""
-    principal = int(round(float(investable_assets_krw)))
-    if principal < 0:
-        raise ValueError("investable_assets_krw 는 0 이상이어야 해요.")
+    """큰 비중 게이트 뒤 신규 현금의 일시·3개월 분할 절충만 비교한다.
+
+    `investable_assets_krw`는 전체 투자 범위이고 `planned_lump_sum_krw`는 그중 아직
+    투자하지 않은 신규 투입 검토액이다. 직접 호출의 기존 동작을 깨지 않기 위해
+    후자를 생략하면 전체 투자 범위를 검토액으로 사용한다. 제품 API는 항상
+    둘을 분리해 전달한다.
+    """
+    scope_value = float(investable_assets_krw)
+    requested_value = (
+        scope_value if planned_lump_sum_krw is None else float(planned_lump_sum_krw)
+    )
+    if not math.isfinite(scope_value) or scope_value < 0:
+        raise ValueError("investable_assets_krw 는 유한한 0 이상의 값이어야 해요.")
+    if not math.isfinite(requested_value) or requested_value < 0:
+        raise ValueError("planned_lump_sum_krw 는 유한한 0 이상의 값이어야 해요.")
+    portfolio_scope = int(round(scope_value))
+    requested = int(round(requested_value))
+    if requested > portfolio_scope:
+        raise ValueError("신규 투입 검토액은 전체 투자 가능 자산보다 클 수 없어요.")
+    if (account_cash_krw is None) != (required_cash_reserve_krw is None):
+        raise ValueError("계좌 현금과 목표 현금 유지액은 함께 제공해야 해요.")
+
+    account_cash: int | None = None
+    cash_reserve: int | None = None
+    available_excess_cash: int | None = None
+    if account_cash_krw is not None and required_cash_reserve_krw is not None:
+        cash_value = float(account_cash_krw)
+        reserve_value = float(required_cash_reserve_krw)
+        if not all(math.isfinite(value) and value >= 0 for value in (cash_value, reserve_value)):
+            raise ValueError("계좌 현금과 목표 현금 유지액은 유한한 0 이상의 값이어야 해요.")
+        account_cash = int(round(cash_value))
+        cash_reserve = int(round(reserve_value))
+        available_excess_cash = max(account_cash - cash_reserve, 0)
+
+    principal = requested
 
     capital_guard = stress_test.get("capital_guard")
     capital_guard = capital_guard if isinstance(capital_guard, dict) else {}
@@ -1307,7 +1352,11 @@ def build_entry_plan_comparison(
         if valid_references else None
     )
     common = {
+        "portfolio_scope_amount_krw": portfolio_scope,
         "total_amount_krw": principal,
+        "account_cash_krw": account_cash,
+        "required_cash_reserve_krw": cash_reserve,
+        "available_excess_cash_krw": available_excess_cash,
         "reference_loss_pct": reference_loss_pct,
         "reference_inputs": valid_references,
         "research_url": (
@@ -1319,14 +1368,38 @@ def build_entry_plan_comparison(
             "고정 충격을 같은 비율로 단순 환산한 값이지 미래 손실 예측이나 상한이 아니에요."
         ),
     }
-    if readiness.get("status") != "eligible_for_review" or principal <= 0:
+    if readiness.get("status") != "eligible_for_review":
         return {
             **common,
             "status": "locked",
+            "cash_check_status": "not_checked",
             "options": [],
             "message": str(
                 readiness.get("next_action")
                 or "큰 비중 사전 조건을 모두 확인한 뒤 진입 방식을 비교할 수 있어요."
+            ),
+        }
+    if principal <= 0:
+        return {
+            **common,
+            "status": "locked",
+            "cash_check_status": "setup_needed",
+            "options": [],
+            "message": (
+                "이미 투자된 자산을 제외하고, 앞으로 새로 투입할 현금 검토액을 "
+                "프로필에 입력하세요."
+            ),
+        }
+    if available_excess_cash is not None and principal > available_excess_cash:
+        return {
+            **common,
+            "status": "locked",
+            "cash_check_status": "over_available_excess",
+            "options": [],
+            "message": (
+                f"신규 투입 검토액 {principal:,}원이 계좌 현금에서 목표 현금 유지액 "
+                f"{cash_reserve:,}원을 뺀 여유 현금 {available_excess_cash:,}원보다 커요. 이미 투자된 "
+                "자산을 다시 투입하는 것처럼 계산하지 않도록 검토액을 낮추세요."
             ),
         }
 
@@ -1365,6 +1438,9 @@ def build_entry_plan_comparison(
     return {
         **common,
         "status": "review_options",
+        "cash_check_status": (
+            "within_available_excess" if available_excess_cash is not None else "self_declared"
+        ),
         "options": [
             {
                 "id": "immediate",
@@ -1390,7 +1466,12 @@ def build_entry_plan_comparison(
         "message": (
             "역사적으로 일시 투입이 평균적으로 더 자주 높은 종료금액을 보였지만, 분할 투입은 "
             "손실회피 성향이 큰 사람이 계획을 지키는 데 도움이 될 수 있어요. 어느 방식도 미래 "
-            "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요."
+            "성과를 보장하지 않으며 이 화면은 선택을 자동 결정하지 않아요. "
+            + (
+                "계좌 현금에서 목표 현금 유지액을 뺀 여유 범위를 확인했어요."
+                if available_excess_cash is not None else
+                "계좌를 연결하지 않았다면 입력액이 이미 투자된 자산이 아닌 실제 신규 현금인지 직접 확인하세요."
+            )
         ),
     }
 

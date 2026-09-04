@@ -110,6 +110,7 @@ const DEFAULT_PROFILE: PortfolioProfile = {
   monthly_contribution_krw: 0,
   monthly_contribution_day: 25,
   investable_assets_krw: 0,
+  planned_lump_sum_krw: 0,
   max_loss_budget_krw: 0,
   additional_annual_cost_pct: 1,
   rebalance_cost_bps: 25,
@@ -377,6 +378,14 @@ function ProfileForm({
             value={value.investable_assets_krw}
             onChange={(e) => set("investable_assets_krw", Number(e.target.value))} />
           <small className="hint">비상금과 3년 내 사용할 돈을 제외한 금액</small>
+        </div>
+        <div className="field">
+          <label htmlFor="portfolio-planned-lump-sum">신규 투입 검토액</label>
+          <input id="portfolio-planned-lump-sum" type="number" min={0} step={100000}
+            max={value.investable_assets_krw}
+            value={value.planned_lump_sum_krw}
+            onChange={(e) => set("planned_lump_sum_krw", Number(e.target.value))} />
+          <small className="hint">이미 투자된 자산은 빼고, 앞으로 새로 투입할 현금만 입력</small>
         </div>
         <div className="field">
           <label htmlFor="portfolio-additional-cost">연 추가 지속비용 가정</label>
@@ -791,6 +800,30 @@ export function PortfolioPage() {
             </div>
           </div>
 
+          {plan.entry_plan_comparison.status === "locked"
+            && plan.large_allocation_readiness.can_consider_large_allocation && (
+            <div className="card">
+              <div className="card-title">
+                <span>신규 투입액 확인</span>
+                <span className="badge warning">진입 비교 잠금</span>
+              </div>
+              <p>{plan.entry_plan_comparison.message}</p>
+              <div className="regime-evidence" style={{ marginTop: 10 }}>
+                <span>신규 투입 검토액 {formatWon(plan.entry_plan_comparison.total_amount_krw)}</span>
+                <span>전체 투자 범위 {formatWon(plan.entry_plan_comparison.portfolio_scope_amount_krw)}</span>
+                {plan.entry_plan_comparison.account_cash_krw !== null && (
+                  <span>계좌 현금 {formatWon(plan.entry_plan_comparison.account_cash_krw)}</span>
+                )}
+                {plan.entry_plan_comparison.required_cash_reserve_krw !== null && (
+                  <span>목표 현금 유지액 {formatWon(plan.entry_plan_comparison.required_cash_reserve_krw)}</span>
+                )}
+                {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
+                  <span>현재 여유 현금 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
+                )}
+              </div>
+            </div>
+          )}
+
           {plan.entry_plan_comparison.status === "review_options" && (
             <div className="card">
               <div className="card-title">
@@ -799,7 +832,14 @@ export function PortfolioPage() {
               </div>
               <p>{plan.entry_plan_comparison.message}</p>
               <div className="regime-evidence" style={{ marginTop: 10 }}>
-                <span>검토 금액 {formatWon(plan.entry_plan_comparison.total_amount_krw)}</span>
+                <span>신규 투입 검토액 {formatWon(plan.entry_plan_comparison.total_amount_krw)}</span>
+                <span>전체 투자 범위 {formatWon(plan.entry_plan_comparison.portfolio_scope_amount_krw)}</span>
+                {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
+                  <span>목표 현금 유지 후 여유 현금 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
+                )}
+                {plan.entry_plan_comparison.cash_check_status === "self_declared" && (
+                  <span>계좌 미연결 · 신규 현금 여부 직접 확인</span>
+                )}
                 {plan.entry_plan_comparison.reference_loss_pct !== null && (
                   <span>비교용 손실비율 {plan.entry_plan_comparison.reference_loss_pct.toFixed(1)}%</span>
                 )}
