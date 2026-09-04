@@ -344,9 +344,21 @@ export interface PortfolioAssessment {
   reasons: string[]
 }
 
+export interface PortfolioProfileFreshness {
+  status: "current" | "stale" | "missing" | "invalid"
+  updated_at: string | null
+  updated_date: string | null
+  next_confirmation_date: string | null
+  age_days: number | null
+  valid_months: number
+  is_current: boolean
+  message: string
+}
+
 export interface PortfolioProfileResponse {
   profile: PortfolioProfile | null
   assessment: PortfolioAssessment | null
+  profile_freshness: PortfolioProfileFreshness
 }
 
 export interface AllocationSet {
@@ -993,6 +1005,7 @@ export interface PortfolioHistoricalEvidence {
 export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
+  profile_freshness: PortfolioProfileFreshness
   allocation: AllocationSet
   market_regime: PortfolioMarketRegime
   review: {

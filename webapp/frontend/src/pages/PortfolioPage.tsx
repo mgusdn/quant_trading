@@ -713,6 +713,9 @@ export function PortfolioPage() {
       && Boolean(evidenceMarketSignalFile)
     )
   )
+  const profileStatusReady = Boolean(
+    plan?.assessment.status === "ready" && plan.profile_freshness.is_current,
+  )
 
   return (
     <div className="page-enter">
@@ -741,12 +744,17 @@ export function PortfolioPage() {
 
       {!editing && plan && (
         <>
-          <div className={`portfolio-status ${plan.assessment.status === "ready" ? "ready" : "blocked"}`}>
+          <div className={`portfolio-status ${profileStatusReady ? "ready" : "blocked"}`}>
             <div>
               <span className="eyebrow">투자 준비 상태</span>
-              <h2>{plan.assessment.status === "ready" ? "자산배분을 시작할 수 있어요" : "투자 전에 먼저 준비할 항목이 있어요"}</h2>
+              <h2>{plan.assessment.status !== "ready"
+                ? "투자 전에 먼저 준비할 항목이 있어요"
+                : plan.profile_freshness.is_current
+                  ? "자산배분을 시작할 수 있어요"
+                  : "현재 재무상태를 다시 확인해야 해요"}</h2>
+              <div className="page-sub">{plan.profile_freshness.message}</div>
             </div>
-            <span className={`badge lg ${plan.assessment.status === "ready" ? "accent" : "warning"}`}>
+            <span className={`badge lg ${profileStatusReady ? "accent" : "warning"}`}>
               {RISK_LABEL[plan.assessment.confirmed_risk_level]}
             </span>
           </div>

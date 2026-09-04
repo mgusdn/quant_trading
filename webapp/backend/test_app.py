@@ -917,6 +917,7 @@ def _portfolio_profile(**overrides):
         "rebalance_cost_bps": 25,
         "confirmed_risk_level": None,
         "classification_overrides": {},
+        "updated_at": date.today().isoformat(),
     }
     result.update(overrides)
     return result
@@ -1364,14 +1365,27 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
 
 def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     captured = {}
+    with mock.patch.object(portfolio_store, "load", return_value=None):
+        missing = TestClient(appmod.app).get("/api/portfolio-profile")
+    assert missing.status_code == 200
+    assert missing.json()["profile"] is None
+    assert missing.json()["profile_freshness"]["status"] == "missing"
+
     with mock.patch.object(portfolio_store, "load", return_value=None), \
          mock.patch.object(portfolio_store, "save", side_effect=lambda value: captured.update(value) or value):
         client = TestClient(appmod.app)
         response = client.put("/api/portfolio-profile", json=_portfolio_profile())
     assert response.status_code == 200, response.text
     assert response.json()["assessment"]["recommended_risk_level"] == "moderate"
+    assert response.json()["profile_freshness"]["status"] == "current"
     assert captured["schema_version"] == 1 and "updated_at" in captured
     assert captured["confirmed_risk_level"] == "moderate"
+
+    stale_profile = _portfolio_profile(updated_at="2025-01-01T09:00:00+09:00")
+    with mock.patch.object(portfolio_store, "load", return_value=stale_profile):
+        stale = TestClient(appmod.app).get("/api/portfolio-profile")
+    assert stale.status_code == 200
+    assert stale.json()["profile_freshness"]["status"] == "stale"
 
     with mock.patch.object(portfolio_store, "load", return_value=None):
         client = TestClient(appmod.app)
@@ -1627,6 +1641,25 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert account_body["current_weights"]["equity"] == 80.0
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
     create_order.assert_not_called()
+
+    stale_profile = {**profile, "updated_at": "2025-01-01T09:00:00+09:00"}
+    with mock.patch.object(portfolio_store, "load", return_value=stale_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as stale_order:
+        stale_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert stale_response.status_code == 200, stale_response.text
+    stale_body = stale_response.json()
+    assert stale_body["profile_freshness"]["status"] == "stale"
+    assert stale_body["account"]["actionable"] is False
+    assert stale_body["account"]["suggestions"] == []
+    assert stale_body["contribution_plan"]["status"] == "blocked"
+    stale_order.assert_not_called()
     print("✅ /api/portfolio-plan: 연결 계좌 자산군 집계/제안 + 주문 호출 없음 OK")
 
 
@@ -1848,7 +1881,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 12
+    assert gate["checks_passed"] == gate["checks_total"] == 13
     assert response.json()["historical_evidence"]["forward_observation"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["forward_observation"]["observation_months"] >= 12
     assert response.json()["historical_evidence"]["forward_observation"]["meets_large_allocation_standard"] is True
@@ -1871,6 +1904,30 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 2_000_000
     assert all(not ({"recommended", "rank"} & set(row)) for row in entry["options"])
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    stale_profile = {**profile, "updated_at": "2025-01-01T09:00:00+09:00"}
+    with mock.patch.object(portfolio_store, "load", return_value=stale_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        stale_profile_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert stale_profile_response.status_code == 200, stale_profile_response.text
+    stale_profile_body = stale_profile_response.json()
+    assert stale_profile_body["profile_freshness"]["status"] == "stale"
+    assert stale_profile_body["large_allocation_readiness"]["status"] == "blocked"
+    assert stale_profile_body["entry_plan_comparison"]["status"] == "locked"
+    assert stale_profile_body["contribution_plan"]["status"] == "blocked"
+    assert sum(stale_profile_body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert any(
+        row["id"] == "profile_freshness" and row["status"] == "blocked"
+        for row in stale_profile_body["large_allocation_readiness"]["criteria"]
+    )
     create_order.assert_not_called()
 
     lagged_evidence = json.loads(json.dumps(evidence))
@@ -1964,7 +2021,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 17
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 18
     cash_entry = cash_limited_body["entry_plan_comparison"]
     assert cash_entry["status"] == "locked"
     assert cash_entry["cash_check_status"] == "over_available_excess"
@@ -2050,8 +2107,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 16
-    assert concentrated_gate["checks_total"] == 17
+    assert concentrated_gate["checks_passed"] == 17
+    assert concentrated_gate["checks_total"] == 18
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"

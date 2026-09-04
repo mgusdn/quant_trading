@@ -891,6 +891,9 @@ def api_portfolio_profile() -> dict[str, Any]:
         return {
             "profile": saved,
             "assessment": portfolio.assess_profile(saved) if saved else None,
+            "profile_freshness": portfolio.assess_profile_freshness(
+                saved.get("updated_at") if saved else None,
+            ),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -914,7 +917,11 @@ def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
                 payload["review_history"] = previous["review_history"]
         payload["updated_at"] = datetime.now(timezone.utc).astimezone().isoformat()
         portfolio_store.save(payload)
-        return {"profile": payload, "assessment": assessment}
+        return {
+            "profile": payload,
+            "assessment": assessment,
+            "profile_freshness": portfolio.assess_profile_freshness(payload["updated_at"]),
+        }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -1084,6 +1091,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         if saved is None:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
+        profile_freshness = portfolio.assess_profile_freshness(saved.get("updated_at"))
         market_regime = _load_market_regime()
         allocation = portfolio.target_allocation(
             assessment["confirmed_risk_level"], market_regime["regime"],
@@ -1107,15 +1115,21 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         )
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,
-            market_regime=market_regime,
+            market_regime=market_regime, profile_freshness=profile_freshness,
         )
         fixed_shock_ready = stress_test["capital_guard"]["status"] == "within_limits"
         historical_conflict = (
             historical_evidence["historical_guard"]["status"] == "over_observed_limits"
         )
-        capital_ready = fixed_shock_ready and not historical_conflict
+        capital_ready = (
+            fixed_shock_ready
+            and not historical_conflict
+            and profile_freshness["is_current"]
+        )
         if assessment["status"] != "ready":
             capital_pause_reason = "투자 준비 항목을 해결하기 전에는 신규 투입과 리밸런싱 금액 제안을 만들지 않아요."
+        elif not profile_freshness["is_current"]:
+            capital_pause_reason = profile_freshness["message"]
         elif not fixed_shock_ready:
             capital_pause_reason = stress_test["capital_guard"]["message"]
         elif historical_conflict:
@@ -1264,9 +1278,12 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             warnings.append(stress_test["capital_guard"]["message"])
         if historical_conflict:
             warnings.append(historical_evidence["historical_guard"]["message"])
+        if not profile_freshness["is_current"]:
+            warnings.append(profile_freshness["message"])
         return {
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
+            "profile_freshness": profile_freshness,
             "allocation": allocation,
             "market_regime": market_regime,
             "review": review,

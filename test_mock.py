@@ -589,6 +589,36 @@ def test_portfolio_contribution_policy_and_adherence_history():
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
 
 
+def test_portfolio_profile_freshness_requires_quarterly_reconfirmation():
+    current = portfolio.assess_profile_freshness(
+        "2026-06-05T09:00:00+09:00", as_of=date(2026, 9, 4),
+    )
+    assert current["status"] == "current" and current["is_current"] is True
+    assert current["next_confirmation_date"] == "2026-09-05"
+    assert current["age_days"] == 91
+
+    due = portfolio.assess_profile_freshness(
+        "2026-06-05T09:00:00+09:00", as_of=date(2026, 9, 5),
+    )
+    assert due["status"] == "stale" and due["is_current"] is False
+    assert "금액 제안을 잠갔" in due["message"]
+
+    month_end = portfolio.assess_profile_freshness(
+        "2025-11-30", as_of=date(2026, 2, 27),
+    )
+    assert month_end["next_confirmation_date"] == "2026-02-28"
+    assert month_end["status"] == "current"
+    assert portfolio.assess_profile_freshness(None, as_of=date(2026, 9, 5))["status"] == "missing"
+    assert portfolio.assess_profile_freshness("not-a-date", as_of=date(2026, 9, 5))["status"] == "invalid"
+    assert portfolio.assess_profile_freshness("2026-09-06", as_of=date(2026, 9, 5))["status"] == "invalid"
+    try:
+        portfolio.assess_profile_freshness("2026-09-05", valid_months=0)
+        raise AssertionError("0개월 재확인 주기는 거부해야 해요")
+    except ValueError as error:
+        assert "1~24개월" in str(error)
+    print("✅ portfolio.assess_profile_freshness: 3개월 경계·누락·미래 날짜 검증 OK")
+
+
 def test_portfolio_goal_funding_quantifies_required_return_without_recommending_it():
     profile = _portfolio_profile(horizon_years=20)
     result = portfolio.build_goal_funding_plan(profile)
@@ -1727,6 +1757,30 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert eligible["checks_passed"] == eligible["checks_total"] == 10
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    current_profile = portfolio.assess_profile_freshness(
+        "2026-09-01T09:00:00+09:00", as_of=date(2026, 9, 4),
+    )
+    eligible_with_profile = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews,
+        profile_freshness=current_profile,
+    )
+    assert eligible_with_profile["status"] == "eligible_for_review"
+    assert eligible_with_profile["checks_passed"] == eligible_with_profile["checks_total"] == 11
+
+    stale_profile = portfolio.assess_profile_freshness(
+        "2026-05-01T09:00:00+09:00", as_of=date(2026, 9, 4),
+    )
+    stale_profile_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, four_reviews,
+        profile_freshness=stale_profile,
+    )
+    assert stale_profile_gate["status"] == "blocked"
+    assert stale_profile_gate["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "profile_freshness" and row["status"] == "blocked"
+        for row in stale_profile_gate["criteria"]
+    )
 
     forward_breached_history = json.loads(json.dumps(history))
     forward_breached_history["forward_observation"] = {
@@ -4347,6 +4401,7 @@ if __name__ == "__main__":
     test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
     test_portfolio_contribution_policy_and_adherence_history()
+    test_portfolio_profile_freshness_requires_quarterly_reconfirmation()
     test_portfolio_goal_funding_quantifies_required_return_without_recommending_it()
     test_portfolio_goal_target_distinguishes_purchasing_power_and_nominal_amounts()
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()

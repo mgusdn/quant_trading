@@ -38,6 +38,7 @@ PATH_RESAMPLE_MDD_PERCENTILE = 90
 PATH_RESAMPLE_GOAL_PERCENTILE = 10
 PATH_DOMINANCE_BLOCK_PCT = 50.0
 MIN_FORWARD_OBSERVATION_MONTHS = 12
+PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 
 RISK_LABELS = {
@@ -867,6 +868,91 @@ def summarize_adherence(
     }
 
 
+def assess_profile_freshness(
+    updated_at: str | None,
+    *,
+    as_of: date | None = None,
+    valid_months: int = PROFILE_RECONFIRMATION_MONTHS,
+) -> dict[str, Any]:
+    """큰 비중 판단에 쓰는 재무상태 설문이 최근에 다시 확인됐는지 검사한다.
+
+    같은 설문을 다시 저장하는 것은 운용정책 지문을 바꾸지 않는다. 실제 답변이 바뀌면
+    기존 지문 규칙에 따라 전진 관찰과 분기 준수 기록이 새 정책으로 분리된다.
+    """
+    if valid_months < 1 or valid_months > 24:
+        raise ValueError("프로필 재확인 주기는 1~24개월이어야 해요.")
+
+    today = as_of or date.today()
+    common = {
+        "updated_at": str(updated_at).strip() if updated_at else None,
+        "updated_date": None,
+        "next_confirmation_date": None,
+        "age_days": None,
+        "valid_months": valid_months,
+        "is_current": False,
+    }
+    if not updated_at or not str(updated_at).strip():
+        return {
+            **common,
+            "status": "missing",
+            "message": (
+                "재무상태 설문을 언제 확인했는지 기록이 없어요. 프로필 다시 평가에서 현재 "
+                "비상금·소득·부채·손실 감내도를 확인하세요."
+            ),
+        }
+
+    try:
+        updated_date = date.fromisoformat(str(updated_at).strip()[:10])
+    except (TypeError, ValueError):
+        return {
+            **common,
+            "status": "invalid",
+            "message": "프로필 확인 날짜를 읽을 수 없어요. 프로필을 다시 저장하세요.",
+        }
+
+    if updated_date > today:
+        return {
+            **common,
+            "status": "invalid",
+            "updated_date": updated_date.isoformat(),
+            "age_days": (today - updated_date).days,
+            "message": "프로필 확인 날짜가 미래예요. 기기 날짜를 확인한 뒤 프로필을 다시 저장하세요.",
+        }
+
+    month_index = updated_date.year * 12 + updated_date.month - 1 + valid_months
+    due_year, due_zero_based_month = divmod(month_index, 12)
+    due_month = due_zero_based_month + 1
+    next_confirmation = date(
+        due_year,
+        due_month,
+        min(updated_date.day, monthrange(due_year, due_month)[1]),
+    )
+    age_days = (today - updated_date).days
+    is_current = today < next_confirmation
+    if is_current:
+        message = (
+            f"재무상태를 {updated_date.isoformat()}에 확인했어요. "
+            f"{next_confirmation.isoformat()} 전에 다시 확인하세요."
+        )
+        status = "current"
+    else:
+        message = (
+            f"재무상태를 마지막으로 확인한 날이 {updated_date.isoformat()}예요. "
+            f"재확인일 {next_confirmation.isoformat()}이 지나 큰 비중 투입과 금액 제안을 잠갔어요. "
+            "프로필 다시 평가에서 현재 상황을 확인하세요."
+        )
+        status = "stale"
+    return {
+        **common,
+        "status": status,
+        "updated_date": updated_date.isoformat(),
+        "next_confirmation_date": next_confirmation.isoformat(),
+        "age_days": age_days,
+        "is_current": is_current,
+        "message": message,
+    }
+
+
 def build_large_allocation_readiness(
     assessment: dict[str, Any],
     stress_test: dict[str, Any],
@@ -874,6 +960,7 @@ def build_large_allocation_readiness(
     adherence: dict[str, Any],
     review_schedule: dict[str, Any] | None = None,
     market_regime: dict[str, Any] | None = None,
+    profile_freshness: dict[str, Any] | None = None,
     *,
     required_review_streak: int = 4,
 ) -> dict[str, Any]:
@@ -890,6 +977,15 @@ def build_large_allocation_readiness(
         "비상금·3년 내 사용 자금·고금리 부채·투자기간 조건을 통과했어요."
         if assessment_ready else
         "투자 준비 항목을 먼저 해결해야 해요."
+    )
+    profile_freshness_required = profile_freshness is not None
+    profile_freshness_ready = (
+        not profile_freshness_required or bool(profile_freshness.get("is_current"))
+    )
+    profile_freshness_detail = str(
+        profile_freshness.get("message")
+        if profile_freshness is not None else
+        "이 호출에서는 프로필 확인 시점 검사를 생략했어요."
     )
     stress_status = stress_test.get("capital_guard", {}).get("status")
     stress_ready = stress_status == "within_limits"
@@ -1083,6 +1179,11 @@ def build_large_allocation_readiness(
             "status": "passed" if assessment_ready else "blocked",
             "detail": assessment_detail,
         },
+        *([{
+            "id": "profile_freshness", "label": "최근 재무상태 재확인",
+            "status": "passed" if profile_freshness_ready else "blocked",
+            "detail": profile_freshness_detail,
+        }] if profile_freshness_required else []),
         {
             "id": "fixed_shock", "label": "고정 충격과 손실예산",
             "status": "passed" if stress_ready else ("blocked" if stress_blocked else "pending"),
@@ -1142,7 +1243,7 @@ def build_large_allocation_readiness(
     checks_passed = sum(1 for criterion in criteria if criterion["status"] == "passed")
 
     if (
-        not assessment_ready or not stress_ready or integrity_blocked
+        not assessment_ready or not profile_freshness_ready or not stress_ready or integrity_blocked
         or history_blocked or overlay_blocked or forward_blocked or path_blocked or goal_blocked
     ):
         status = "blocked"
