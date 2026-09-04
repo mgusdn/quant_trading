@@ -1239,6 +1239,54 @@ def api_portfolio_account_observations() -> dict[str, Any]:
         raise api_error(e) from e
 
 
+@app.get("/api/portfolio-account-observations/export")
+def api_portfolio_account_observations_export() -> Response:
+    """관찰·정정 감사이력·방법 지문을 읽기 전용 재현 JSON으로 내보낸다."""
+    try:
+        saved = portfolio_store.load()
+        if saved is None:
+            raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
+        items = portfolio_observation_store.load()
+        if not items:
+            raise ValueError("내보낼 실계좌 관찰 기록이 없어요.")
+        assessment = portfolio.assess_profile(saved)
+        policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        account_pilot = portfolio.analyze_account_pilot(
+            items, policy_fingerprint,
+            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
+            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+        )
+        bundle = {
+            "schema_version": 1,
+            "exported_at": datetime.now(timezone.utc).astimezone().isoformat(),
+            "current_policy_fingerprint": policy_fingerprint,
+            "methodology_fingerprint": portfolio.account_pilot_methodology_fingerprint(),
+            "methodology": portfolio.account_pilot_methodology(),
+            "observations_sha256": portfolio.account_observations_fingerprint(items),
+            "items": items,
+            "account_pilot": account_pilot,
+            "import_supported": False,
+            "boundary": (
+                "이 파일은 개인 관찰의 백업·재현·감사용이며 서비스로 다시 가져오거나 "
+                "수익·원금·성과 정확성을 인증하는 문서가 아니에요."
+            ),
+        }
+        body = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": (
+                    'attachment; filename="portfolio_account_observations_bundle.json"'
+                ),
+            },
+        )
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from e
+
+
 @app.post("/api/portfolio-account-observation")
 def api_portfolio_account_observation(
     request: PortfolioAccountObservationRequest,

@@ -136,6 +136,8 @@ export const api = {
     items: PortfolioAccountObservation[]
     account_pilot: PortfolioAccountPilot
   }>("/api/portfolio-account-observation-correction", value),
+  exportPortfolioAccountObservations: () =>
+    fetch("/api/portfolio-account-observations/export").then(handleBlobResponse),
   refreshPortfolioMarket: () =>
     postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
       "/api/portfolio-market/refresh", {},

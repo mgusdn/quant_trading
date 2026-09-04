@@ -878,6 +878,26 @@ export function PortfolioPage() {
     }
   }
 
+  const exportAccountObservations = async () => {
+    setWorking(true)
+    setError(null)
+    try {
+      const blob = await api.exportPortfolioAccountObservations()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = "portfolio_account_observations_bundle.json"
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setWorking(false)
+    }
+  }
+
   if (loading) return <div className="empty">포트폴리오 프로필을 불러오는 중...</div>
 
   const allReviewChecksPassed = Object.values(reviewChecks).every(Boolean)
@@ -2176,6 +2196,12 @@ export function PortfolioPage() {
                     {plan.account_pilot.methodology_note} {plan.account_pilot.guarantee_boundary}{" "}
                     <a href={plan.account_pilot.research_url} target="_blank" rel="noreferrer">계산 기준</a>
                   </div>
+                  {plan.account_pilot.stored_observations > 0 && (
+                    <div className="btn-row" style={{ marginTop: 10 }}>
+                      <button type="button" className="btn btn-secondary" disabled={working}
+                        onClick={exportAccountObservations}>관찰·감사이력 JSON 내보내기</button>
+                    </div>
+                  )}
                 </div>
                 <div className="table-wrap mobile-cards">
                   <table>

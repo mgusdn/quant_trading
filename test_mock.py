@@ -4678,6 +4678,12 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
         "cash_flows_confirmed": True,
         "external_cash_flows": [],
     }]
+    observation_fingerprint = portfolio.account_observations_fingerprint(observations)
+    assert len(observation_fingerprint) == 64
+    assert portfolio.account_observations_fingerprint(observations) == observation_fingerprint
+    assert portfolio.account_observations_fingerprint([
+        {**observations[0], "amendment_history": [{"reason": "정정"}]},
+    ]) != observation_fingerprint
     value = 10_000_000.0
     for index, observed_on in enumerate(observation_dates[1:], start=1):
         start_on = date.fromisoformat(observation_dates[index - 1])

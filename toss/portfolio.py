@@ -1111,6 +1111,18 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
     return f"p{ACCOUNT_PILOT_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
 
 
+def account_observations_fingerprint(observations: list[dict[str, Any]]) -> str:
+    """관찰·정정 감사이력 전체의 재현 가능한 내용 SHA-256을 반환한다."""
+    if not isinstance(observations, list) or any(
+        not isinstance(item, dict) for item in observations
+    ):
+        raise ValueError("실계좌 관찰 목록 형식이 올바르지 않아요.")
+    encoded = json.dumps(
+        observations, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
     """목표금액에 필요한 적립과 수익률을 예측 없이 수학적으로 역산한다."""
     goal_target = resolve_goal_target(profile)

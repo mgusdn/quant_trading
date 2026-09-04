@@ -1261,6 +1261,77 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
     print("✅ /api/portfolio-account-observation-correction: 평가액 불변·입출금 감사정정·주문 미호출 OK")
 
 
+def test_portfolio_account_observations_export_is_read_only_and_reproducible():
+    profile = _portfolio_profile(experience_level="over_3y")
+    level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
+    target = {
+        asset: float(weight)
+        for asset, weight in portfolio.BASE_ALLOCATIONS[level].items()
+    }
+    observations = [{
+        "schema_version": 1,
+        "recorded_at": f"{date.today().isoformat()}T09:00:00+09:00",
+        "policy_fingerprint": pilot_fingerprint,
+        "total_value_krw": 10_000_000,
+        "weights_pct": dict(target),
+        "target_weights_pct": dict(target),
+        "max_deviation_pct": 0,
+        "cash_flows_confirmed": True,
+        "external_cash_flows": [],
+        "note": "감사 기준점",
+        "data_source": "toss_account_query",
+        "amendment_history": [{
+            "amended_at": f"{date.today().isoformat()}T10:00:00+09:00",
+            "reason": "입출금 없음 재확인",
+            "previous_external_cash_flows": [],
+            "replacement_external_cash_flows": [],
+        }],
+    }]
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_observation_store, "load", return_value=observations,
+         ), \
+         mock.patch.object(appmod, "get_client") as get_client, \
+         mock.patch.object(order, "create_market_order") as create_order:
+        exported = TestClient(appmod.app).get(
+            "/api/portfolio-account-observations/export",
+        )
+
+    assert exported.status_code == 200, exported.text
+    assert exported.headers["content-type"].startswith("application/json")
+    assert (
+        'filename="portfolio_account_observations_bundle.json"'
+        in exported.headers["content-disposition"]
+    )
+    body = exported.json()
+    assert body["schema_version"] == 1
+    assert body["items"] == observations
+    assert body["observations_sha256"] == portfolio.account_observations_fingerprint(
+        observations,
+    )
+    assert body["current_policy_fingerprint"] == pilot_fingerprint
+    assert body["methodology_fingerprint"].startswith("pm2-")
+    assert body["methodology"] == portfolio.account_pilot_methodology()
+    assert body["account_pilot"]["current_policy_observations"] == 1
+    assert body["account_pilot"]["latest_amendment_count"] == 1
+    assert body["import_supported"] is False
+    assert "다시 가져오거나" in body["boundary"]
+    assert "인증" in body["boundary"]
+    get_client.assert_not_called()
+    create_order.assert_not_called()
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", return_value=[]):
+        empty = TestClient(appmod.app).get(
+            "/api/portfolio-account-observations/export",
+        )
+    assert empty.status_code == 400
+    assert "관찰 기록이 없어요" in empty.json()["detail"]
+    print("✅ /api/portfolio-account-observations/export: 감사 묶음·SHA-256·가져오기 금지·무주문 OK")
+
+
 def test_portfolio_store_round_trip_and_review_date():
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "profile.json"
@@ -2978,6 +3049,7 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
     test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows()
+    test_portfolio_account_observations_export_is_read_only_and_reproducible()
     test_portfolio_store_round_trip_and_review_date()
     test_portfolio_evidence_store_round_trip_clear_and_invalid_file()
     test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data()
