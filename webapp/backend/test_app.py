@@ -596,7 +596,33 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
             assert "다른 입·출금" in str(exc)
         else:
             raise AssertionError("같은 값으로 감사이력을 부풀리면 안 됩니다.")
-    print("✅ portfolio_observation_store: 0600·월 관찰/일일 체크포인트 중복 방지·입출금 정정 감사이력 OK")
+        capacity_path = Path(tmpdir) / "portfolio_observations_capacity.json"
+        kept = [
+            {
+                "recorded_at": "2026-01-01T09:00:00+09:00",
+                "policy_fingerprint": "capacity-a",
+                "observation_role": "initial_baseline",
+            },
+            {
+                "recorded_at": "2026-02-01T09:00:00+09:00",
+                "policy_fingerprint": "capacity-b",
+                "observation_role": "initial_baseline",
+            },
+        ]
+        portfolio_observation_store.append(kept[0], path=capacity_path, max_entries=2)
+        portfolio_observation_store.append(kept[1], path=capacity_path, max_entries=2)
+        try:
+            portfolio_observation_store.append({
+                "recorded_at": "2026-03-01T09:00:00+09:00",
+                "policy_fingerprint": "capacity-c",
+                "observation_role": "initial_baseline",
+            }, path=capacity_path, max_entries=2)
+        except ValueError as exc:
+            assert "자동 삭제하지 않습니다" in str(exc)
+        else:
+            raise AssertionError("저장 상한에서 과거 관찰을 잘라내면 안 됩니다.")
+        assert portfolio_observation_store.load(capacity_path) == kept
+    print("✅ portfolio_observation_store: 0600·중복 방지·자동삭제 금지·입출금 정정 감사이력 OK")
 
 
 def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks():
@@ -608,7 +634,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p11-current",
+            "policy_fingerprint": "p12-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1784,7 +1810,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm11-")
+    assert body["methodology_fingerprint"].startswith("pm12-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["latest_amendment_count"] == 1

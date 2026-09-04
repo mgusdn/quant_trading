@@ -600,6 +600,10 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["account"]["pilot"]["early_loss_checkpoint_supported"] is True
     assert methodology["account"]["pilot"]["early_loss_checkpoint_counts_as_monthly_return"] is False
     assert (
+        methodology["account"]["pilot"]["observation_retention"]
+        == "append_only_no_automatic_truncation"
+    )
+    assert (
         methodology["account"]["pilot"]["long_gap_treatment"]
         == "preserve_as_restart_baseline_without_return"
     )
@@ -629,9 +633,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m13-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c13-")
-    assert pilot_methodology_fingerprint.startswith("pm11-")
+    assert pilot_methodology_fingerprint.startswith("pm12-")
     assert policy_fingerprint.startswith("v13-")
-    assert pilot_fingerprint.startswith("p11-")
+    assert pilot_fingerprint.startswith("p12-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION

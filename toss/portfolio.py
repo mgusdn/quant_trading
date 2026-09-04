@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 11
+ACCOUNT_PILOT_POLICY_VERSION = 12
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -841,6 +841,8 @@ def account_pilot_methodology() -> dict[str, Any]:
         "early_loss_checkpoint_supported": True,
         "early_loss_checkpoint_counts_as_monthly_return": False,
         "early_loss_checkpoint_resets_monthly_baseline": True,
+        "observation_retention": "append_only_no_automatic_truncation",
+        "observation_capacity_behavior": "reject_new_write_without_deleting_history",
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
         "long_gap_treatment": "preserve_as_restart_baseline_without_return",
         "long_gap_return_method": "not_calculated",
