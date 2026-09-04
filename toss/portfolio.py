@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 10
+OPERATING_POLICY_VERSION = 11
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -47,6 +47,8 @@ MIN_FORWARD_OBSERVATION_MONTHS = 12
 ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
+ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
+ACCOUNT_PILOT_POLICY_VERSION = 2
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -829,6 +831,26 @@ def build_contribution_plan(
     }
 
 
+def account_pilot_methodology() -> dict[str, Any]:
+    """실계좌 관찰만 재시작시키는 독립 측정 방법을 정규화한다."""
+    return {
+        "pilot_policy_version": ACCOUNT_PILOT_POLICY_VERSION,
+        "return_method": "modified_dietz_estimate",
+        "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
+        "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
+        "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
+        "cash_flow_dates_required": True,
+        "large_cash_flow_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
+        "large_cash_flow_basis": "gross_absolute_flows_divided_by_beginning_value",
+        "large_cash_flow_requires_subperiod_valuation": True,
+        "subperiod_valuation_supported": False,
+        "policy_fingerprint_scope": "risk_level_and_asset_classification",
+        "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+        "target_deviation_trigger": "greater_than_or_equal",
+        "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
+    }
+
+
 def operating_policy_methodology() -> dict[str, Any]:
     """행동 기록과 검증 결과의 의미를 바꾸는 고정 방법론을 정규화한다.
 
@@ -914,17 +936,7 @@ def operating_policy_methodology() -> dict[str, Any]:
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
             "single_security_limit_pct": SINGLE_SECURITY_LIMIT_PCT,
             "connected_cash_required_for_large_entry_amounts": True,
-            "pilot": {
-                "return_method": "modified_dietz_estimate",
-                "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
-                "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
-                "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
-                "cash_flow_dates_required": True,
-                "policy_fingerprint_scope": "risk_level_and_asset_classification",
-                "maximum_target_deviation_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
-                "target_deviation_trigger": "greater_than_or_equal",
-                "loss_ceiling": "minimum_of_declared_pct_and_krw_budget_pct",
-            },
+            "pilot": account_pilot_methodology(),
         },
         "protected_capital": {
             "stable_income_emergency_months": 3,
@@ -947,6 +959,35 @@ def operating_policy_methodology_fingerprint() -> str:
     return f"m{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
 
 
+def operating_policy_core_methodology_fingerprint() -> str:
+    """분기 행동·정책 모형 관찰에만 해당하는 방법 지문을 반환한다."""
+    methodology = operating_policy_methodology()
+    account_methodology = {
+        key: value for key, value in methodology["account"].items()
+        if key != "pilot"
+    }
+    canonical = {
+        **methodology,
+        "account": account_methodology,
+        "separate_methodology_fingerprints": {"account_pilot": True},
+    }
+    encoded = json.dumps(
+        canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return f"c{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
+def account_pilot_methodology_fingerprint() -> str:
+    """실계좌 파일럿 계산 방법의 독립 SHA-256 식별자를 반환한다."""
+    encoded = json.dumps(
+        account_pilot_methodology(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"pm{ACCOUNT_PILOT_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
 def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> str:
     """현재 운용 규칙과 중요한 개인 조건을 재현 가능한 요약 식별자로 묶는다.
 
@@ -965,7 +1006,7 @@ def operating_policy_fingerprint(profile: dict[str, Any], risk_level: str) -> st
         "version": OPERATING_POLICY_VERSION,
         "risk_level": risk_level,
         "fixed_rules": {
-            "methodology_fingerprint": operating_policy_methodology_fingerprint(),
+            "methodology_fingerprint": operating_policy_core_methodology_fingerprint(),
             "base_allocation": BASE_ALLOCATIONS[risk_level],
             "market_tilts": REGIME_TILTS,
             "rebalance_threshold_pct": PORTFOLIO_REBALANCE_THRESHOLD_PCT,
@@ -1052,8 +1093,8 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
     if not isinstance(overrides, dict):
         raise ValueError("자산군 분류 수정값이 올바르지 않아요.")
     canonical = {
-        "policy_version": OPERATING_POLICY_VERSION,
-        "methodology_fingerprint": operating_policy_methodology_fingerprint(),
+        "pilot_policy_version": ACCOUNT_PILOT_POLICY_VERSION,
+        "methodology_fingerprint": account_pilot_methodology_fingerprint(),
         "risk_level": risk_level,
         "registered_instruments": {
             str(item["symbol"]).upper(): str(item["asset_class"])
@@ -1067,7 +1108,7 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
     encoded = json.dumps(
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
-    return f"p{OPERATING_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+    return f"p{ACCOUNT_PILOT_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
 
 
 def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
@@ -1447,6 +1488,7 @@ def analyze_account_pilot(
     loss_budget_ceiling_pct: float | None = None,
     required_intervals: int = ACCOUNT_PILOT_REQUIRED_INTERVALS,
     maximum_target_deviation_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
+    large_cash_flow_pct: float = ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """외부 현금흐름을 분리한 실계좌 월 관찰을 분석한다.
@@ -1466,6 +1508,9 @@ def analyze_account_pilot(
     ):
         raise ValueError("목표비중 최대 이탈 기준은 유한한 0 초과 비율이어야 해요.")
     maximum_target_deviation_pct = float(maximum_target_deviation_pct)
+    if not math.isfinite(float(large_cash_flow_pct)) or float(large_cash_flow_pct) <= 0:
+        raise ValueError("큰 외부 현금흐름 기준은 유한한 0 초과 비율이어야 해요.")
+    large_cash_flow_pct = float(large_cash_flow_pct)
     ceilings: list[float] = []
     declared_ceiling = None
     budget_ceiling = None
@@ -1515,6 +1560,7 @@ def analyze_account_pilot(
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
         "maximum_target_deviation_pct": maximum_target_deviation_pct,
+        "large_cash_flow_pct": large_cash_flow_pct,
         "stored_observations": len(stored),
         "excluded_policy_observations": sum(
             1 for item in stored
@@ -1532,6 +1578,7 @@ def analyze_account_pilot(
             "입·출금 직전·직후마다 계좌를 평가하는 정확한 TWR보다 오차가 클 수 있고, "
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
+            f"미만이고 외부 입·출금 절대액 합계가 시작 평가액의 {large_cash_flow_pct:.1f}% "
             "미만일 때만 큰 비중용 연속 관찰로 셉니다."
         ),
         "guarantee_boundary": (
@@ -1547,6 +1594,7 @@ def analyze_account_pilot(
             "current_policy_observations": 0,
             "valid_intervals": 0,
             "allocation_adherent_intervals": 0,
+            "measurement_qualified_intervals": 0,
             "current_interval_streak": 0,
             "latest_recorded_at": None,
             "earliest_next_observation_date": None,
@@ -1561,6 +1609,8 @@ def analyze_account_pilot(
             "latest_allocation_within_policy": None,
             "latest_external_cash_flows": [],
             "latest_amendment_count": 0,
+            "latest_gross_cash_flow_pct": None,
+            "latest_large_cash_flow_requires_revaluation": False,
             "intervals": [],
             "latest_interval_status": "baseline_needed",
             "message": (
@@ -1619,10 +1669,13 @@ def analyze_account_pilot(
             flows = []
             errors.append("외부 입·출금 목록 형식이 올바르지 않아요.")
         cash_flow_total = 0.0
+        gross_cash_flow = 0.0
         weighted_cash_flow = 0.0
+        cash_flow_inputs_valid = isinstance(end.get("external_cash_flows") or [], list)
         for flow in flows:
             if not isinstance(flow, dict):
                 errors.append("외부 입·출금 항목 형식이 올바르지 않아요.")
+                cash_flow_inputs_valid = False
                 continue
             try:
                 occurred_on = date.fromisoformat(str(flow.get("occurred_on") or ""))
@@ -1631,11 +1684,14 @@ def analyze_account_pilot(
                     raise ValueError
             except (TypeError, ValueError):
                 errors.append("입·출금 날짜와 0이 아닌 유한한 금액을 확인하세요.")
+                cash_flow_inputs_valid = False
                 continue
             if not start_on < occurred_on <= end_on:
                 errors.append("입·출금일은 이전 관찰일 다음부터 현재 관찰일까지여야 해요.")
+                cash_flow_inputs_valid = False
                 continue
             cash_flow_total += amount
+            gross_cash_flow += abs(amount)
             if duration_days > 0:
                 remaining_days = (end_on - occurred_on).days
                 weighted_cash_flow += amount * remaining_days / duration_days
@@ -1653,6 +1709,14 @@ def analyze_account_pilot(
                     errors.append("계좌 가치와 현금흐름을 재확인하세요. 유효한 수익률을 계산할 수 없어요.")
                 else:
                     return_pct = round(interval_return * 100, 6)
+        gross_cash_flow_pct = (
+            gross_cash_flow / beginning_value * 100
+            if cash_flow_inputs_valid and beginning_value > 0 else None
+        )
+        large_cash_flow_requires_revaluation = bool(
+            gross_cash_flow_pct is not None
+            and gross_cash_flow_pct + 1e-9 >= large_cash_flow_pct
+        )
         policy_adherent = (
             not start_allocation["error"] and not end_allocation["error"]
             and bool(start_allocation["within_policy"])
@@ -1679,6 +1743,12 @@ def analyze_account_pilot(
             "beginning_value_krw": int(round(beginning_value)),
             "ending_value_krw": int(round(ending_value)),
             "external_cash_flow_krw": int(round(cash_flow_total)),
+            "gross_external_cash_flow_krw": int(round(gross_cash_flow)),
+            "gross_cash_flow_pct": (
+                round(gross_cash_flow_pct, 6)
+                if gross_cash_flow_pct is not None else None
+            ),
+            "large_cash_flow_requires_revaluation": large_cash_flow_requires_revaluation,
             "error": errors[0] if errors else None,
             "policy_adherent": policy_adherent,
             "start_max_deviation_pct": start_allocation["max_deviation_pct"],
@@ -1688,7 +1758,10 @@ def analyze_account_pilot(
 
     trailing_valid: list[dict[str, Any]] = []
     for row in interval_rows:
-        if row["status"] == "valid" and row["policy_adherent"]:
+        if (
+            row["status"] == "valid" and row["policy_adherent"]
+            and not row["large_cash_flow_requires_revaluation"]
+        ):
             trailing_valid.append(row)
         else:
             trailing_valid = []
@@ -1705,6 +1778,7 @@ def analyze_account_pilot(
     latest_allocation = allocation_checks[id(latest_item)]
     latest_flows = latest_item.get("external_cash_flows") or []
     latest_amendments = latest_item.get("amendment_history") or []
+    latest_interval = interval_rows[-1] if interval_rows else None
     latest_age_days = (today - latest_on).days
     stale = latest_age_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
     future_dated = latest_age_days < 0
@@ -1737,6 +1811,14 @@ def analyze_account_pilot(
             f"현재 계좌가 목표비중에서 최대 {latest_allocation['max_deviation_pct']:.1f}%p "
             f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요. 기록은 "
             "보존하지만 큰 비중용 연속 관찰은 다시 시작해요."
+        )
+    elif latest_interval and latest_interval["large_cash_flow_requires_revaluation"]:
+        status = "large_cash_flow_unvalued"
+        message = (
+            "이번 구간의 외부 입·출금 절대액 합계가 시작 평가액의 "
+            f"{latest_interval['gross_cash_flow_pct']:.1f}%로 내부 큰 현금흐름 기준 "
+            f"{large_cash_flow_pct:.1f}% 이상이에요. 현금흐름 시점 재평가가 없어 Modified "
+            "Dietz 추정치는 참고로만 남기고 큰 비중용 연속 관찰은 다시 시작해요."
         )
     elif loss_exceeded:
         status = "loss_limit_exceeded"
@@ -1776,6 +1858,11 @@ def analyze_account_pilot(
             1 for row in interval_rows
             if row["status"] == "valid" and row["policy_adherent"]
         ),
+        "measurement_qualified_intervals": sum(
+            1 for row in interval_rows
+            if row["status"] == "valid" and row["policy_adherent"]
+            and not row["large_cash_flow_requires_revaluation"]
+        ),
         "current_interval_streak": current_streak,
         "latest_recorded_at": str(latest_item.get("recorded_at")),
         "earliest_next_observation_date": (
@@ -1797,6 +1884,12 @@ def analyze_account_pilot(
         "latest_external_cash_flows": latest_flows if isinstance(latest_flows, list) else [],
         "latest_amendment_count": (
             len(latest_amendments) if isinstance(latest_amendments, list) else 0
+        ),
+        "latest_gross_cash_flow_pct": (
+            latest_interval["gross_cash_flow_pct"] if latest_interval else None
+        ),
+        "latest_large_cash_flow_requires_revaluation": bool(
+            latest_interval and latest_interval["large_cash_flow_requires_revaluation"]
         ),
         "intervals": interval_rows,
         "latest_interval_status": latest_interval_status,
@@ -2210,7 +2303,8 @@ def add_account_checks_to_large_allocation_readiness(
         account_pilot and account_pilot.get("meets_large_allocation_standard")
     )
     pilot_blocked = pilot_status in {
-        "invalid", "allocation_deviation", "loss_limit_exceeded",
+        "invalid", "allocation_deviation", "large_cash_flow_unvalued",
+        "loss_limit_exceeded",
     }
     pilot_detail = str(
         account_pilot.get("message")
@@ -2285,7 +2379,7 @@ def add_account_checks_to_large_allocation_readiness(
         result.update({
             "status": "blocked",
             "can_consider_large_allocation": False,
-            "headline": "실계좌 파일럿의 비중 이탈·손실·기록을 먼저 재확인하세요",
+            "headline": "실계좌 파일럿의 비중·현금흐름·손실 기록을 먼저 재확인하세요",
             "next_action": pilot_detail,
         })
     elif pilot_required and not pilot_ready and readiness.get("status") == "eligible_for_review":
@@ -2531,6 +2625,8 @@ def build_operating_policy(profile: dict[str, Any], risk_level: str) -> dict[str
             profile, risk_level,
         ),
         "methodology_fingerprint": operating_policy_methodology_fingerprint(),
+        "core_methodology_fingerprint": operating_policy_core_methodology_fingerprint(),
+        "account_pilot_methodology_fingerprint": account_pilot_methodology_fingerprint(),
         "title": "내가 믿을 것은 수익률이 아니라 이 운용 규칙이에요",
         "investable_asset_boundary": (
             "큰 비중을 투자한다는 뜻은 총자산 전부가 아니라, 비상금과 3년 안에 쓸 돈을 뺀 "

@@ -41,6 +41,7 @@ const ACCOUNT_PILOT_LABEL = {
   stale: "관찰 지연",
   invalid: "기록 재확인",
   allocation_deviation: "목표비중 이탈",
+  large_cash_flow_unvalued: "큰 입·출금 재평가 필요",
   loss_limit_exceeded: "손실 기준 초과",
 }
 const HISTORY_GUARD_LABEL = {
@@ -1172,7 +1173,7 @@ export function PortfolioPage() {
               <span>내 포트폴리오 운용 규칙</span>
               <span
                 className="hint"
-                title={`개인 정책: ${plan.operating_policy.policy_fingerprint}\n검증 방법: ${plan.operating_policy.methodology_fingerprint}`}
+                title={`개인 정책: ${plan.operating_policy.policy_fingerprint}\n전체 검증 방법: ${plan.operating_policy.methodology_fingerprint}\n정책·행동 방법: ${plan.operating_policy.core_methodology_fingerprint}\n실계좌 방법: ${plan.operating_policy.account_pilot_methodology_fingerprint}`}
               >
                 정책 v{plan.operating_policy.policy_version}
                 {' · '}개인 {plan.operating_policy.policy_fingerprint.slice(-8)}
@@ -2060,6 +2061,12 @@ export function PortfolioPage() {
                       {plan.account_pilot.loss_budget_ceiling_pct !== null
                         ? ` · 원화 손실예산÷투자 가능 자산 ${plan.account_pilot.loss_budget_ceiling_pct.toFixed(1)}%`
                         : ""}
+                    </small>
+                  )}
+                  {plan.account_pilot.latest_gross_cash_flow_pct !== null && (
+                    <small className="hint account-pilot-limit">
+                      최근 구간 외부 입·출금 절대액 {plan.account_pilot.latest_gross_cash_flow_pct.toFixed(1)}%
+                      {` · ${plan.account_pilot.large_cash_flow_pct.toFixed(1)}%부터 현금흐름 시점 재평가 필요`}
                     </small>
                   )}
                   {plan.account_pilot.current_policy_observations > 1 && !correctionOpen && (

@@ -588,21 +588,28 @@ def test_portfolio_contribution_policy_and_adherence_history():
     profile = _portfolio_profile()
     methodology = portfolio.operating_policy_methodology()
     methodology_fingerprint = portfolio.operating_policy_methodology_fingerprint()
+    core_methodology_fingerprint = portfolio.operating_policy_core_methodology_fingerprint()
+    pilot_methodology_fingerprint = portfolio.account_pilot_methodology_fingerprint()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, "moderate")
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
-    assert methodology_fingerprint.startswith("m10-")
+    assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
+    assert methodology_fingerprint.startswith("m11-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert policy_fingerprint.startswith("v10-")
-    assert pilot_fingerprint.startswith("p10-")
+    assert core_methodology_fingerprint.startswith("c11-")
+    assert pilot_methodology_fingerprint.startswith("pm2-")
+    assert policy_fingerprint.startswith("v11-")
+    assert pilot_fingerprint.startswith("p2-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
     assert policy["policy_fingerprint"] == policy_fingerprint
     assert policy["account_pilot_policy_fingerprint"] == pilot_fingerprint
     assert policy["methodology_fingerprint"] == methodology_fingerprint
+    assert policy["core_methodology_fingerprint"] == core_methodology_fingerprint
+    assert policy["account_pilot_methodology_fingerprint"] == pilot_methodology_fingerprint
     assert "보장하지 않" in policy["guarantee_boundary"]
     assert "총자산 전부가 아니라" in policy["investable_asset_boundary"]
     assert len(policy["rules"]) == 6
@@ -675,7 +682,33 @@ def test_portfolio_contribution_policy_and_adherence_history():
         assert portfolio.operating_policy_fingerprint(profile, "moderate") != policy_fingerprint
         assert portfolio.account_pilot_policy_fingerprint(
             profile, "moderate",
+        ) == pilot_fingerprint
+    with mock.patch.object(
+        portfolio, "ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT",
+        portfolio.ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT + 1,
+    ):
+        assert portfolio.operating_policy_methodology_fingerprint() != methodology_fingerprint
+        assert (
+            portfolio.operating_policy_core_methodology_fingerprint()
+            == core_methodology_fingerprint
+        )
+        assert portfolio.operating_policy_fingerprint(
+            profile, "moderate",
+        ) == policy_fingerprint
+        assert portfolio.account_pilot_methodology_fingerprint() != pilot_methodology_fingerprint
+        assert portfolio.account_pilot_policy_fingerprint(
+            profile, "moderate",
         ) != pilot_fingerprint
+    with mock.patch.object(
+        portfolio, "OPERATING_POLICY_VERSION", portfolio.OPERATING_POLICY_VERSION + 1,
+    ):
+        assert portfolio.operating_policy_fingerprint(
+            profile, "moderate",
+        ) != policy_fingerprint
+        assert portfolio.account_pilot_methodology_fingerprint() == pilot_methodology_fingerprint
+        assert portfolio.account_pilot_policy_fingerprint(
+            profile, "moderate",
+        ) == pilot_fingerprint
 
     adherence = portfolio.summarize_adherence([
         {"reviewed_at": "2026-01-01", "rules_followed": True},
@@ -2453,6 +2486,16 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_deviated["can_consider_large_allocation"] is False
     assert pilot_deviated["criteria"][-1]["status"] == "blocked"
     assert "5.0%p" in pilot_deviated["next_action"]
+
+    pilot_large_flow = portfolio.add_account_checks_to_large_allocation_readiness(
+        readiness, scope, loss, current_loss, clean, {
+            "status": "large_cash_flow_unvalued", "meets_large_allocation_standard": False,
+            "message": "큰 외부 현금흐름 시점 재평가 필요",
+        },
+    )
+    assert pilot_large_flow["status"] == "blocked"
+    assert pilot_large_flow["criteria"][-1]["status"] == "blocked"
+    assert "재평가" in pilot_large_flow["next_action"]
 
     pilot_allowed = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean, {
@@ -4674,6 +4717,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["current_policy_observations"] == 13
     assert result["current_interval_streak"] == result["required_intervals"] == 12
     assert result["allocation_adherent_intervals"] == 12
+    assert result["measurement_qualified_intervals"] == 12
     assert result["latest_allocation_within_policy"] is True
     assert result["latest_max_deviation_pct"] == 0
     assert result["excluded_policy_observations"] == 1
@@ -4683,6 +4727,39 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["return_method"] == "modified_dietz_estimate"
     assert "단순 평가액 증감을 성과로 사용하지 않" in result["methodology_note"]
     assert "보장되지 않" in result["guarantee_boundary"]
+
+    material_flow = [dict(row) for row in observations[:2]]
+    material_flow[1] = {
+        **material_flow[1],
+        "external_cash_flows": [{
+            "occurred_on": "2025-08-16", "amount_krw": 1_000_000,
+        }],
+    }
+    material = portfolio.analyze_account_pilot(
+        material_flow, policy_id, as_of=date(2025, 9, 2),
+    )
+    assert material["status"] == "large_cash_flow_unvalued"
+    assert material["latest_interval_status"] == "valid"
+    assert material["current_interval_streak"] == 0
+    assert material["measurement_qualified_intervals"] == 0
+    assert material["latest_gross_cash_flow_pct"] == 10
+    assert material["latest_large_cash_flow_requires_revaluation"] is True
+    assert material["intervals"][0]["return_pct"] is not None
+    assert "10.0% 이상" in material["message"]
+
+    below_material = [dict(row) for row in material_flow]
+    below_material[1] = {
+        **below_material[1],
+        "external_cash_flows": [{
+            "occurred_on": "2025-08-16", "amount_krw": 999_999,
+        }],
+    }
+    below = portfolio.analyze_account_pilot(
+        below_material, policy_id, as_of=date(2025, 9, 2),
+    )
+    assert below["status"] == "observing"
+    assert below["current_interval_streak"] == 1
+    assert below["latest_large_cash_flow_requires_revaluation"] is False
 
     exact_threshold = [dict(row) for row in observations]
     exact_threshold[-1] = {
@@ -4776,7 +4853,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert midnight_kst["status"] == "sufficient"
     assert midnight_kst["intervals"][0]["status"] == "valid"
     assert midnight_kst["latest_recorded_at"].startswith("2026-10-05")
-    print("✅ portfolio: 실계좌 현금흐름 분리·목표비중 준수·정책별 12개월 파일럿 분석 OK")
+    print("✅ portfolio: 현금흐름 분리·10% 재평가 경계·목표비중 준수·12개월 파일럿 분석 OK")
 
 
 

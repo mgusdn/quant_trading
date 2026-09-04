@@ -930,6 +930,7 @@
 
 .account-pilot.invalid,
 .account-pilot.allocation_deviation,
+.account-pilot.large_cash_flow_unvalued,
 .account-pilot.loss_limit_exceeded,
 .account-pilot.stale {
   background: var(--warn-dim);

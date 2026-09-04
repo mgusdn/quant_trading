@@ -543,6 +543,9 @@ export interface PortfolioAccountPilotInterval {
   beginning_value_krw: number
   ending_value_krw: number
   external_cash_flow_krw: number
+  gross_external_cash_flow_krw: number
+  gross_cash_flow_pct: number | null
+  large_cash_flow_requires_revaluation: boolean
   error: string | null
   policy_adherent: boolean
   start_max_deviation_pct: number | null
@@ -551,7 +554,7 @@ export interface PortfolioAccountPilotInterval {
 }
 
 export interface PortfolioAccountPilot {
-  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "loss_limit_exceeded"
+  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "large_cash_flow_unvalued" | "loss_limit_exceeded"
   policy_fingerprint: string
   meets_large_allocation_standard: boolean
   required_intervals: number
@@ -559,12 +562,14 @@ export interface PortfolioAccountPilot {
   minimum_interval_days: number
   maximum_interval_days: number
   maximum_target_deviation_pct: number
+  large_cash_flow_pct: number
   stored_observations: number
   current_policy_observations: number
   excluded_policy_observations: number
   invalid_records: number
   valid_intervals: number
   allocation_adherent_intervals: number
+  measurement_qualified_intervals: number
   current_interval_streak: number
   latest_recorded_at: string | null
   earliest_next_observation_date: string | null
@@ -579,6 +584,8 @@ export interface PortfolioAccountPilot {
   latest_allocation_within_policy: boolean | null
   latest_external_cash_flows: PortfolioAccountCashFlow[]
   latest_amendment_count: number
+  latest_gross_cash_flow_pct: number | null
+  latest_large_cash_flow_requires_revaluation: boolean
   intervals: PortfolioAccountPilotInterval[]
   latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid"
   return_method: "modified_dietz_estimate"
@@ -609,6 +616,8 @@ export interface PortfolioOperatingPolicy {
   policy_fingerprint: string
   account_pilot_policy_fingerprint: string
   methodology_fingerprint: string
+  core_methodology_fingerprint: string
+  account_pilot_methodology_fingerprint: string
   title: string
   investable_asset_boundary: string
   guarantee_boundary: string
