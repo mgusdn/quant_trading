@@ -37,6 +37,7 @@ PATH_RESAMPLE_SEED = 20260904
 PATH_RESAMPLE_MDD_PERCENTILE = 90
 PATH_RESAMPLE_GOAL_PERCENTILE = 10
 PATH_DOMINANCE_BLOCK_PCT = 50.0
+MIN_FORWARD_OBSERVATION_MONTHS = 12
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 
 RISK_LABELS = {
@@ -977,6 +978,27 @@ def build_large_allocation_readiness(
         )
         or "시장 조정 규칙을 과거 다자산 총수익 경로에서 순서대로 재생해야 해요."
     )
+    forward_observation = historical_evidence.get("forward_observation", {})
+    forward_required = bool(
+        isinstance(forward_observation, dict)
+        and forward_observation.get("required_for_large_allocation")
+    )
+    forward_guard = (
+        forward_observation.get("policy_guard", {})
+        if isinstance(forward_observation, dict) else {}
+    )
+    forward_guard_status = forward_guard.get("status")
+    forward_ready = (
+        not forward_required
+        or bool(forward_observation.get("meets_large_allocation_standard"))
+    )
+    forward_blocked = forward_required and forward_guard_status in {
+        "over_forward_limits", "dominated_by_strategic",
+    }
+    forward_detail = str(
+        forward_guard.get("message")
+        or "현재 정책 시작 뒤 최소 12개 완료월의 전진 관찰 결과가 필요해요."
+    )
     path_uncertainty = historical_evidence.get("path_uncertainty", {})
     path_guard = path_uncertainty.get("policy_guard", {})
     path_relative_guard = path_uncertainty.get("relative_policy_guard", {})
@@ -1096,6 +1118,11 @@ def build_large_allocation_readiness(
             "status": "passed" if overlay_ready else ("blocked" if overlay_blocked else "pending"),
             "detail": overlay_detail,
         },
+        *([{
+            "id": "forward_observation", "label": "정책 시작 뒤 전진 관찰",
+            "status": "passed" if forward_ready else ("blocked" if forward_blocked else "pending"),
+            "detail": forward_detail,
+        }] if forward_required else []),
         {
             "id": "path_uncertainty", "label": "경로 순서 불확실성",
             "status": "passed" if path_ready else ("blocked" if path_blocked else "pending"),
@@ -1116,7 +1143,7 @@ def build_large_allocation_readiness(
 
     if (
         not assessment_ready or not stress_ready or integrity_blocked
-        or history_blocked or overlay_blocked or path_blocked or goal_blocked
+        or history_blocked or overlay_blocked or forward_blocked or path_blocked or goal_blocked
     ):
         status = "blocked"
         headline = "큰 비중 투입을 검토할 단계가 아니에요"
@@ -1136,6 +1163,10 @@ def build_large_allocation_readiness(
         status = "practice_period"
         headline = "금액보다 먼저 규칙을 지킨 기록을 쌓으세요"
         next_action = behavior_detail
+    elif not forward_ready:
+        status = "evidence_needed"
+        headline = "현재 정책의 전진 관찰 근거가 더 필요해요"
+        next_action = forward_detail
     else:
         status = "eligible_for_review"
         headline = "큰 비중 투입을 별도로 검토할 사전 조건을 충족했어요"
@@ -1830,6 +1861,34 @@ def missing_total_return_evidence() -> dict[str, Any]:
             "methodology_note": (
                 "과거 순서대로 직전 두 달과 10개월선을 계산하고 다음 분기 점검부터 적용하는 "
                 "동적 정책 재생이며 미래 수익이나 안정성을 보장하지 않아요."
+            ),
+        },
+        "forward_observation": {
+            "status": "baseline_needed",
+            "required_for_large_allocation": False,
+            "meets_large_allocation_standard": False,
+            "baseline_recorded_at": None,
+            "period_from": None,
+            "period_to": None,
+            "observation_months": 0,
+            "minimum_months": MIN_FORWARD_OBSERVATION_MONTHS,
+            "signal_basis": "unavailable",
+            "strategic": None,
+            "dynamic_overlay": None,
+            "difference": None,
+            "policy_guard": {
+                "status": "baseline_needed",
+                "observed_loss_amount_krw": None,
+                "dominated_by_strategic": None,
+                "message": (
+                    "현재 운용정책의 시작 기준점을 기록한 뒤, 그 다음 완료월부터 "
+                    "앞으로 나온 결과를 모으세요."
+                ),
+            },
+            "methodology_note": (
+                "정책 시작 당시에 알 수 없었던 이후 완료월만 따로 분리해 고정한 "
+                "시장 조정·비용·리밸런싱 규칙을 관찰하는 전진 확인이에요. 미래 재현이나 "
+                "수익을 보장하지 않아요."
             ),
         },
         "path_uncertainty": {
@@ -2714,36 +2773,11 @@ def _analyze_historical_stress_coverage(
     }
 
 
-def _evaluate_total_return_market_overlay(
+def _historical_market_regimes(
     parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
-    strategic_weights: dict[str, float] | None,
-    *,
-    evidence_status: str,
-    investable_assets_krw: int,
-    max_loss_budget_krw: int,
-    tolerance_ceiling_pct: float | None,
-    threshold_pct: float,
-    additional_annual_cost_pct: float,
-    rebalance_cost_bps: float,
-    signal_prices: list[float] | None = None,
-    include_monthly_returns: bool = False,
-) -> dict[str, Any]:
-    """다자산 총수익 경로에서 시장 조정 정책을 월 순서대로 재생한다.
-
-    i월 목표 신호는 i-1월까지의 주식 총수익지수만 사용한다. 실제 금액 조정은 기존 운용
-    규칙과 같이 직전 월이 분기 말이고 5%p 이상 이탈했을 때만 i월 시작에 적용한다.
-    """
-    if strategic_weights is None:
-        result = missing_total_return_evidence()["market_overlay_history"]
-        result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 시장 조정 규칙을 재생할 수 있어요."
-        return result
-    if (
-        set(strategic_weights) != set(ASSET_CLASSES)
-        or abs(sum(float(value) for value in strategic_weights.values()) - 100.0) > 1e-6
-        or any(float(value) < 0 for value in strategic_weights.values())
-    ):
-        raise ValueError("strategic_weights 는 주식·채권·금·현금 합이 100인 비음수 비중이어야 해요.")
-
+    signal_prices: list[float] | None,
+) -> tuple[list[str], list[list[dict[str, Any]]], str]:
+    """과거 재생과 전진 관찰이 같은 VT 10개월 선 규칙을 쓰게 한다."""
     if signal_prices is not None:
         if len(signal_prices) != len(parsed_rows):
             raise ValueError("VT 월말 가격 신호와 총수익 자료의 월 개수가 같아야 해요.")
@@ -2785,6 +2819,42 @@ def _evaluate_total_return_market_overlay(
             "neutral"
         )
         signal_evidence_by_index.append(signal_evidence)
+    return regimes, signal_evidence_by_index, signal_basis
+
+
+def _evaluate_total_return_market_overlay(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    strategic_weights: dict[str, float] | None,
+    *,
+    evidence_status: str,
+    investable_assets_krw: int,
+    max_loss_budget_krw: int,
+    tolerance_ceiling_pct: float | None,
+    threshold_pct: float,
+    additional_annual_cost_pct: float,
+    rebalance_cost_bps: float,
+    signal_prices: list[float] | None = None,
+    include_monthly_returns: bool = False,
+) -> dict[str, Any]:
+    """다자산 총수익 경로에서 시장 조정 정책을 월 순서대로 재생한다.
+
+    i월 목표 신호는 i-1월까지의 주식 총수익지수만 사용한다. 실제 금액 조정은 기존 운용
+    규칙과 같이 직전 월이 분기 말이고 5%p 이상 이탈했을 때만 i월 시작에 적용한다.
+    """
+    if strategic_weights is None:
+        result = missing_total_return_evidence()["market_overlay_history"]
+        result["policy_guard"]["message"] = "위험등급의 기본비중이 있어야 시장 조정 규칙을 재생할 수 있어요."
+        return result
+    if (
+        set(strategic_weights) != set(ASSET_CLASSES)
+        or abs(sum(float(value) for value in strategic_weights.values()) - 100.0) > 1e-6
+        or any(float(value) < 0 for value in strategic_weights.values())
+    ):
+        raise ValueError("strategic_weights 는 주식·채권·금·현금 합이 100인 비음수 비중이어야 해요.")
+
+    regimes, signal_evidence_by_index, signal_basis = _historical_market_regimes(
+        parsed_rows, signal_prices,
+    )
 
     strategic = {asset: float(strategic_weights[asset]) for asset in ASSET_CLASSES}
     baseline_balances = {asset: strategic[asset] / 100 for asset in ASSET_CLASSES}
@@ -3086,6 +3156,244 @@ def _evaluate_total_return_market_overlay(
     if include_monthly_returns:
         result["_cost_stressed_dynamic_monthly_returns"] = cost_overlay_returns
     return result
+
+
+def _analyze_forward_observation(
+    parsed_rows: list[tuple[tuple[int, int], dict[str, float]]],
+    strategic_weights: dict[str, float] | None,
+    *,
+    baseline_recorded_at: str | None,
+    evidence_status: str,
+    signal_prices: list[float] | None,
+    investable_assets_krw: int,
+    max_loss_budget_krw: int,
+    tolerance_ceiling_pct: float | None,
+    threshold_pct: float,
+    additional_annual_cost_pct: float,
+    rebalance_cost_bps: float,
+    minimum_months: int = MIN_FORWARD_OBSERVATION_MONTHS,
+) -> dict[str, Any]:
+    """현재 정책을 시작한 뒤 새로 완료된 월만 분리해 전진 경로를 재생한다."""
+    if minimum_months < 1:
+        raise ValueError("minimum_months 는 1 이상이어야 해요.")
+
+    methodology_note = (
+        "현재 운용정책을 기록한 달의 다음 완료월부터만 별도 관찰했어요. 관찰 첫 달은 당시 "
+        "목표비중에서 시작하고, 그 뒤에는 같은 VT 10개월선·분기·5%p·비용 규칙을 고정해 "
+        "재생해요. 이 구간도 실제 계좌 수익률이 아닌 정책 모형이고, 미래 재현이나 수익을 "
+        "보장하지 않아요."
+    )
+
+    def empty_result(
+        status: str,
+        guard_status: str,
+        message: str,
+        *,
+        baseline: str | None,
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "meets_large_allocation_standard": False,
+            "baseline_recorded_at": baseline,
+            "period_from": None,
+            "period_to": None,
+            "observation_months": 0,
+            "minimum_months": minimum_months,
+            "signal_basis": (
+                "vt_month_end_price" if signal_prices is not None else "unavailable"
+            ),
+            "strategic": None,
+            "dynamic_overlay": None,
+            "difference": None,
+            "policy_guard": {
+                "status": guard_status,
+                "observed_loss_amount_krw": None,
+                "dominated_by_strategic": None,
+                "message": message,
+            },
+            "methodology_note": methodology_note,
+        }
+
+    if not baseline_recorded_at:
+        return empty_result(
+            "baseline_needed",
+            "baseline_needed",
+            "현재 운용정책의 시작 기준점을 먼저 기록하세요. 그 다음 완료월부터 새 결과를 모아요.",
+            baseline=None,
+        )
+    try:
+        baseline_day = date.fromisoformat(str(baseline_recorded_at)[:10])
+    except ValueError as exc:
+        raise ValueError("정책 시작 기준점 날짜 형식이 올바르지 않아요.") from exc
+    baseline_label = baseline_day.isoformat()
+    if evidence_status != "analyzed" or strategic_weights is None or signal_prices is None:
+        return empty_result(
+            "insufficient_evidence",
+            "insufficient_evidence",
+            "최신 KRW 총수익 자료와 실제 VT 월말 가격 신호가 있어야 전진 관찰을 계산할 수 있어요.",
+            baseline=baseline_label,
+        )
+
+    regimes, _, signal_basis = _historical_market_regimes(parsed_rows, signal_prices)
+    baseline_month = (baseline_day.year, baseline_day.month)
+    forward_indices = [
+        index for index, (month_key, _) in enumerate(parsed_rows)
+        if month_key > baseline_month
+    ]
+    if not forward_indices:
+        return empty_result(
+            "collecting",
+            "collecting",
+            f"정책 기준점({baseline_label}) 뒤에 새로 완료된 총수익 월이 아직 없어요.",
+            baseline=baseline_label,
+        )
+
+    strategic = {asset: float(strategic_weights[asset]) for asset in ASSET_CLASSES}
+    monthly_cost_multiplier = (1 - additional_annual_cost_pct / 100) ** (1 / 12)
+    rebalance_cost_rate = rebalance_cost_bps / 10_000
+
+    def simulate(dynamic: bool) -> dict[str, Any]:
+        first_index = forward_indices[0]
+        first_target = {
+            asset: strategic[asset] + (
+                REGIME_TILTS[regimes[first_index]][asset] if dynamic else 0
+            )
+            for asset in ASSET_CLASSES
+        }
+        balances = {asset: first_target[asset] / 100 for asset in ASSET_CLASSES}
+        curve = [1.0]
+        returns: list[float] = []
+        turnover_total = 0.0
+        rebalance_events = 0
+        for offset, index in enumerate(forward_indices):
+            target = {
+                asset: strategic[asset] + (
+                    REGIME_TILTS[regimes[index]][asset] if dynamic else 0
+                )
+                for asset in ASSET_CLASSES
+            }
+            before = sum(balances.values())
+            if offset > 0 and parsed_rows[index - 1][0][1] in {3, 6, 9, 12}:
+                current = {
+                    asset: balances[asset] / before * 100 for asset in ASSET_CLASSES
+                }
+                if any(
+                    abs(current[asset] - target[asset]) + 1e-9 >= threshold_pct
+                    for asset in ASSET_CLASSES
+                ):
+                    turnover = sum(
+                        abs(current[asset] - target[asset]) for asset in ASSET_CLASSES
+                    ) / 2
+                    balances = {
+                        asset: before * target[asset] / 100 for asset in ASSET_CLASSES
+                    }
+                    cost_multiplier = 1 - turnover / 100 * rebalance_cost_rate
+                    balances = {
+                        asset: value * cost_multiplier for asset, value in balances.items()
+                    }
+                    turnover_total += turnover
+                    rebalance_events += 1
+            asset_returns = parsed_rows[index][1]
+            for asset in ASSET_CLASSES:
+                balances[asset] *= (
+                    (1 + asset_returns[asset] / 100) * monthly_cost_multiplier
+                )
+            after = sum(balances.values())
+            if after <= 0:
+                raise ValueError("전진 관찰 재생 중 포트폴리오 가치가 0 이하가 됐어요.")
+            returns.append(after / before - 1)
+            curve.append(curve[-1] * (after / before))
+        return _historical_curve_summary(
+            curve, returns, turnover_total, rebalance_events,
+        )
+
+    strategic_summary = simulate(False)
+    dynamic_summary = simulate(True)
+    observed_loss_amount = (
+        int(round(investable_assets_krw * dynamic_summary["max_drawdown_pct"] / 100))
+        if investable_assets_krw > 0 else None
+    )
+    tolerance_exceeded = (
+        tolerance_ceiling_pct is not None
+        and dynamic_summary["max_drawdown_pct"] > tolerance_ceiling_pct
+    )
+    budget_exceeded = (
+        observed_loss_amount is not None
+        and max_loss_budget_krw > 0
+        and observed_loss_amount > max_loss_budget_krw
+    )
+    dominated = (
+        dynamic_summary["total_return_pct"] < strategic_summary["total_return_pct"] - 1e-9
+        and dynamic_summary["max_drawdown_pct"] > strategic_summary["max_drawdown_pct"] + 1e-9
+    )
+    observation_months = len(forward_indices)
+
+    if tolerance_exceeded or budget_exceeded:
+        reasons = []
+        if tolerance_exceeded:
+            reasons.append(
+                f"전진 관찰 최대낙폭 {dynamic_summary['max_drawdown_pct']:.1f}%가 설문 범위 "
+                f"{tolerance_ceiling_pct:.0f}%를 초과"
+            )
+        if budget_exceeded:
+            reasons.append(
+                f"전진 관찰 평가손실 {observed_loss_amount:,}원이 손실예산 "
+                f"{max_loss_budget_krw:,}원을 초과"
+            )
+        guard_status = "over_forward_limits"
+        message = ", ".join(reasons) + "했어요. 관찰기간이 짧더라도 신규 큰 비중 투입을 보류해요."
+        meets_standard = False
+    elif observation_months < minimum_months:
+        guard_status = "collecting"
+        message = (
+            f"정책 이후 전진 관찰이 {observation_months}개월이에요. 최소 {minimum_months}개 "
+            "완료월이 쌓일 때까지 큰 비중 투입보다 기존 계획을 관찰하세요."
+        )
+        meets_standard = False
+    elif dominated:
+        guard_status = "dominated_by_strategic"
+        message = (
+            "전진 관찰에서 시장 조정 경로가 기본비중보다 누적수익은 낮고 최대낙폭은 더 컸어요. "
+            "한 구간만으로 정책 실패를 확정하지 않지만 큰 비중 투입 근거로는 사용하지 않아요."
+        )
+        meets_standard = False
+    else:
+        guard_status = "within_forward_limits"
+        message = (
+            f"정책 뒤 {observation_months}개 완료월에서 비용 후 최대낙폭과 원화 손실이 입력 기준 "
+            "안이었고, 기본비중보다 수익·낙폭이 동시에 열위는 아니었어요. 미래 안전 판정은 아니에요."
+        )
+        meets_standard = True
+
+    first_key = parsed_rows[forward_indices[0]][0]
+    last_key = parsed_rows[forward_indices[-1]][0]
+    return {
+        "status": "evaluated" if observation_months >= minimum_months else "collecting",
+        "meets_large_allocation_standard": meets_standard,
+        "baseline_recorded_at": baseline_label,
+        "period_from": f"{first_key[0]:04d}-{first_key[1]:02d}",
+        "period_to": f"{last_key[0]:04d}-{last_key[1]:02d}",
+        "observation_months": observation_months,
+        "minimum_months": minimum_months,
+        "signal_basis": signal_basis,
+        "strategic": strategic_summary,
+        "dynamic_overlay": dynamic_summary,
+        "difference": {
+            "total_return_pct": round(
+                dynamic_summary["total_return_pct"] - strategic_summary["total_return_pct"], 4,
+            ),
+            "max_drawdown_pct": round(
+                dynamic_summary["max_drawdown_pct"] - strategic_summary["max_drawdown_pct"], 4,
+            ),
+        },
+        "policy_guard": {
+            "status": guard_status,
+            "observed_loss_amount_krw": observed_loss_amount,
+            "dominated_by_strategic": dominated,
+            "message": message,
+        },
+        "methodology_note": methodology_note,
+    }
 
 
 def _analyze_resampled_path_uncertainty(
@@ -3690,6 +3998,9 @@ def analyze_total_return_history(
     goal_monthly_contribution_krw: float = 0,
     goal_horizon_months: int = 0,
     minimum_goal_windows: int = 12,
+    forward_baseline_recorded_at: str | None = None,
+    require_forward_observation: bool = False,
+    minimum_forward_months: int = MIN_FORWARD_OBSERVATION_MONTHS,
     minimum_months: int = 120,
     maximum_data_lag_months: int = MAX_EVIDENCE_LAG_MONTHS,
     threshold_pct: float = 5.0,
@@ -3719,6 +4030,8 @@ def analyze_total_return_history(
         raise ValueError("maximum_data_lag_months 는 0~24 사이여야 해요.")
     if minimum_goal_windows < 1:
         raise ValueError("minimum_goal_windows 는 1 이상이어야 해요.")
+    if minimum_forward_months < 1:
+        raise ValueError("minimum_forward_months 는 1 이상이어야 해요.")
     if threshold_pct < 0:
         raise ValueError("threshold_pct 는 0 이상이어야 해요.")
     if not math.isfinite(float(additional_annual_cost_pct)) or not 0 <= float(additional_annual_cost_pct) <= 20:
@@ -3963,6 +4276,23 @@ def analyze_total_return_history(
         rebalance_cost_bps=float(rebalance_cost_bps),
         signal_prices=market_signal_values,
     )
+    forward_observation = _analyze_forward_observation(
+        parsed_rows,
+        strategic_weights,
+        baseline_recorded_at=forward_baseline_recorded_at,
+        evidence_status=status,
+        signal_prices=market_signal_values,
+        investable_assets_krw=principal,
+        max_loss_budget_krw=loss_budget,
+        tolerance_ceiling_pct=tolerance_ceiling,
+        threshold_pct=threshold_pct,
+        additional_annual_cost_pct=float(additional_annual_cost_pct),
+        rebalance_cost_bps=float(rebalance_cost_bps),
+        minimum_months=minimum_forward_months,
+    )
+    forward_observation["required_for_large_allocation"] = bool(
+        require_forward_observation
+    )
     path_uncertainty = _analyze_resampled_path_uncertainty(
         parsed_rows,
         strategic_weights,
@@ -4050,6 +4380,7 @@ def analyze_total_return_history(
         },
         "stress_coverage": stress_coverage,
         "market_overlay_history": market_overlay_history,
+        "forward_observation": forward_observation,
         "path_uncertainty": path_uncertainty,
         "goal_history": goal_history,
         "methodology_note": (

@@ -1119,6 +1119,72 @@ def test_portfolio_market_overlay_history_replays_without_future_data():
     print("✅ portfolio.market_overlay_history: 직전 2개월 신호·미래참조 차단·다자산 재생 OK")
 
 
+def test_portfolio_forward_observation_uses_only_post_baseline_completed_months():
+    rows = _portfolio_observed_like_rows()
+
+    def analyze(values, baseline, *, loss_budget=4_000_000):
+        return portfolio.analyze_total_return_history(
+            values, portfolio.BASE_ALLOCATIONS["aggressive"],
+            source_name="전진 관찰 합성 경로",
+            source_url="https://www.portfoliovisualizer.com/",
+            market_signal_source=_portfolio_market_signal_source(values),
+            includes_distributions=True,
+            return_currency="KRW",
+            strategic_weights=portfolio.BASE_ALLOCATIONS["aggressive"],
+            investable_assets_krw=10_000_000,
+            max_loss_budget_krw=loss_budget,
+            declared_loss_tolerance="over_25",
+            forward_baseline_recorded_at=baseline,
+            require_forward_observation=True,
+            as_of=date(2026, 9, 4),
+        )["forward_observation"]
+
+    observed = analyze(rows, "2025-08-31")
+    assert observed["status"] == "evaluated"
+    assert observed["required_for_large_allocation"] is True
+    assert observed["period_from"] == "2025-09"
+    assert observed["period_to"] == "2026-08"
+    assert observed["observation_months"] == observed["minimum_months"] == 12
+    assert observed["signal_basis"] == "vt_month_end_price"
+    assert observed["policy_guard"]["status"] == "within_forward_limits"
+    assert observed["meets_large_allocation_standard"] is True
+    assert observed["strategic"] is not None and observed["dynamic_overlay"] is not None
+
+    collecting = analyze(rows, "2026-02-15")
+    assert collecting["status"] == "collecting"
+    assert collecting["period_from"] == "2026-03"
+    assert collecting["observation_months"] == 6
+    assert collecting["policy_guard"]["status"] == "collecting"
+    assert collecting["meets_large_allocation_standard"] is False
+
+    shocked = [dict(row) for row in rows]
+    shocked[-1] = {**shocked[-1], "equity": -60.0}
+    breached = analyze(shocked, "2026-02-15")
+    assert breached["status"] == "collecting"
+    assert breached["policy_guard"]["status"] == "over_forward_limits"
+    assert breached["policy_guard"]["observed_loss_amount_krw"] > 4_000_000
+    assert breached["meets_large_allocation_standard"] is False
+
+    dominated_rows = _portfolio_total_return_rows(
+        132, start_year=2015, start_month=9, value=0.1,
+    )
+    for row in dominated_rows[:120]:
+        row["equity"] = 2.0
+    dominated_rows[120]["equity"] = -30.0
+    dominated = analyze(dominated_rows, "2025-08-31", loss_budget=10_000_000)
+    assert dominated["status"] == "evaluated"
+    assert dominated["policy_guard"]["status"] == "dominated_by_strategic"
+    assert dominated["policy_guard"]["dominated_by_strategic"] is True
+    assert dominated["difference"]["total_return_pct"] < 0
+    assert dominated["difference"]["max_drawdown_pct"] > 0
+    assert dominated["meets_large_allocation_standard"] is False
+
+    baseline_needed = analyze(rows, None)
+    assert baseline_needed["status"] == "baseline_needed"
+    assert baseline_needed["policy_guard"]["status"] == "baseline_needed"
+    print("✅ portfolio forward observation: 기준점 이후 12개월·조기 손실 차단·미래 구간 분리 OK")
+
+
 def test_portfolio_total_return_history_quality_rebalancing_and_validation():
     divergent = _portfolio_total_return_rows(12, start_year=2025, value=0.0)
     # 중간형 60% 주식이 딱 65%가 되는 수익률: 5%p 경계에서도 분기 재조정.
@@ -1652,6 +1718,25 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert eligible["checks_passed"] == eligible["checks_total"] == 10
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    forward_breached_history = json.loads(json.dumps(history))
+    forward_breached_history["forward_observation"] = {
+        "required_for_large_allocation": True,
+        "meets_large_allocation_standard": False,
+        "policy_guard": {
+            "status": "over_forward_limits",
+            "message": "전진 관찰 손실예산을 초과했어요.",
+        },
+    }
+    forward_breached_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, forward_breached_history, four_reviews,
+    )
+    assert forward_breached_gate["status"] == "blocked"
+    assert forward_breached_gate["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "forward_observation" and row["status"] == "blocked"
+        for row in forward_breached_gate["criteria"]
+    )
 
     fresh_market = {
         "regime": "neutral", "data_as_of": "2026-08-31",
@@ -4258,6 +4343,7 @@ if __name__ == "__main__":
     test_portfolio_fixed_shock_stress_test_is_explanatory_not_a_guarantee()
     test_portfolio_total_return_history_describes_observed_risk_and_guards_capital()
     test_portfolio_market_overlay_history_replays_without_future_data()
+    test_portfolio_forward_observation_uses_only_post_baseline_completed_months()
     test_portfolio_total_return_history_quality_rebalancing_and_validation()
     test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data()
     test_portfolio_historical_goal_paths_require_full_horizon_and_multiple_starts()

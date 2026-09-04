@@ -1368,6 +1368,62 @@ export function PortfolioPage() {
                       </div>
                     </div>
                   )}
+                <div className="allocation-comparison-section">
+                  <div className="stability-title">
+                    <strong>정책 시작 뒤 전진 관찰</strong>
+                    <span className={`badge ${plan.historical_evidence.forward_observation.meets_large_allocation_standard
+                      ? "accent" : "warning"}`}>
+                      {plan.historical_evidence.forward_observation.meets_large_allocation_standard
+                        ? "최소 관찰 문턱 통과"
+                        : `${plan.historical_evidence.forward_observation.observation_months}/${plan.historical_evidence.forward_observation.minimum_months}개월`}
+                    </span>
+                  </div>
+                  <p>{plan.historical_evidence.forward_observation.policy_guard.message}</p>
+                  {plan.historical_evidence.forward_observation.period_from && (
+                    <div className="regime-evidence">
+                      <span>기준점 {plan.historical_evidence.forward_observation.baseline_recorded_at}</span>
+                      <span>관찰 {plan.historical_evidence.forward_observation.period_from}–{plan.historical_evidence.forward_observation.period_to}</span>
+                      <span>실제 VT 월말 가격 신호</span>
+                    </div>
+                  )}
+                  {plan.historical_evidence.forward_observation.strategic
+                    && plan.historical_evidence.forward_observation.dynamic_overlay && (
+                    <div className="table-wrap allocation-comparison-table">
+                      <table>
+                        <thead><tr><th>전진 경로</th><th>누적수익</th><th>연환산 변동성</th><th>MDD</th><th>회전율</th><th>재조정</th></tr></thead>
+                        <tbody>
+                          <tr>
+                            <td data-label="전진 경로"><strong>비용 후 기본비중</strong></td>
+                            <td data-label="누적수익">{formatReturnPct(plan.historical_evidence.forward_observation.strategic.total_return_pct)}</td>
+                            <td data-label="연환산 변동성">{plan.historical_evidence.forward_observation.strategic.annualized_volatility_pct.toFixed(1)}%</td>
+                            <td data-label="MDD" className="fall">{formatReturnPct(-plan.historical_evidence.forward_observation.strategic.max_drawdown_pct)}</td>
+                            <td data-label="회전율">{plan.historical_evidence.forward_observation.strategic.turnover_pct.toFixed(1)}%</td>
+                            <td data-label="재조정">{plan.historical_evidence.forward_observation.strategic.rebalance_events}회</td>
+                          </tr>
+                          <tr className="selected-allocation">
+                            <td data-label="전진 경로"><strong>비용 후 동적 조정</strong></td>
+                            <td data-label="누적수익">{formatReturnPct(plan.historical_evidence.forward_observation.dynamic_overlay.total_return_pct)}</td>
+                            <td data-label="연환산 변동성">{plan.historical_evidence.forward_observation.dynamic_overlay.annualized_volatility_pct.toFixed(1)}%</td>
+                            <td data-label="MDD" className="fall">{formatReturnPct(-plan.historical_evidence.forward_observation.dynamic_overlay.max_drawdown_pct)}</td>
+                            <td data-label="회전율">{plan.historical_evidence.forward_observation.dynamic_overlay.turnover_pct.toFixed(1)}%</td>
+                            <td data-label="재조정">{plan.historical_evidence.forward_observation.dynamic_overlay.rebalance_events}회</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {plan.historical_evidence.forward_observation.policy_guard.observed_loss_amount_krw !== null && (
+                    <div className="regime-evidence">
+                      <span>전진 관찰 평가손실 {formatWon(plan.historical_evidence.forward_observation.policy_guard.observed_loss_amount_krw)}</span>
+                      {plan.historical_evidence.forward_observation.difference && (
+                        <span>기본 대비 MDD 변화 {formatReturnPct(plan.historical_evidence.forward_observation.difference.max_drawdown_pct)}p</span>
+                      )}
+                    </div>
+                  )}
+                  <div className="hint allocation-comparison-note">
+                    {plan.historical_evidence.forward_observation.methodology_note}
+                  </div>
+                </div>
                 {plan.historical_evidence.path_uncertainty.dynamic_cost_stressed
                   && plan.historical_evidence.path_uncertainty.comparison && (
                     <div className="allocation-comparison-section">

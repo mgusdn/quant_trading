@@ -806,12 +806,18 @@ def _load_security_types() -> dict[str, str]:
 
 def _portfolio_evidence_analysis(
     saved_profile: dict[str, Any], target_weights: dict[str, float], selected_risk_level: str,
+    *, forward_baseline_recorded_at: str | None = None,
 ) -> dict[str, Any]:
     raw: dict[str, Any] | None = None
     try:
         raw = portfolio_evidence_store.load()
         if raw is None:
-            return portfolio.missing_total_return_evidence()
+            result = portfolio.missing_total_return_evidence()
+            result["forward_observation"]["required_for_large_allocation"] = True
+            result["forward_observation"]["baseline_recorded_at"] = (
+                forward_baseline_recorded_at
+            )
+            return result
         goal_target = portfolio.resolve_goal_target(saved_profile)
         result = portfolio.analyze_total_return_history(
             raw.get("rows", []), target_weights,
@@ -836,6 +842,8 @@ def _portfolio_evidence_analysis(
             goal_target_krw=goal_target["effective_target_amount_krw"],
             goal_monthly_contribution_krw=saved_profile.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved_profile.get("horizon_years") or 0) * 12,
+            forward_baseline_recorded_at=forward_baseline_recorded_at,
+            require_forward_observation=True,
             additional_annual_cost_pct=saved_profile.get(
                 "additional_annual_cost_pct", portfolio.DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
             ),
@@ -858,6 +866,10 @@ def _portfolio_evidence_analysis(
         return result
     except (ValueError, TypeError, KeyError) as error:
         result = portfolio.missing_total_return_evidence()
+        result["forward_observation"]["required_for_large_allocation"] = True
+        result["forward_observation"]["baseline_recorded_at"] = (
+            forward_baseline_recorded_at
+        )
         result.update({
             "status": "invalid",
             "data_quality": "invalid",
@@ -915,10 +927,17 @@ def api_portfolio_evidence() -> dict[str, Any]:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
         risk_level = assessment["confirmed_risk_level"]
+        policy_fingerprint = portfolio.operating_policy_fingerprint(saved, risk_level)
+        adherence = portfolio.summarize_adherence(
+            saved.get("review_history"), policy_fingerprint,
+        )
         weights = portfolio.target_allocation(
             risk_level, _load_market_regime()["regime"],
         )["final"]
-        return {"evidence": _portfolio_evidence_analysis(saved, weights, risk_level)}
+        return {"evidence": _portfolio_evidence_analysis(
+            saved, weights, risk_level,
+            forward_baseline_recorded_at=adherence["baseline_recorded_at"],
+        )}
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
 
@@ -930,6 +949,12 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         if saved is None:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
+        policy_fingerprint = portfolio.operating_policy_fingerprint(
+            saved, assessment["confirmed_risk_level"],
+        )
+        adherence = portfolio.summarize_adherence(
+            saved.get("review_history"), policy_fingerprint,
+        )
         weights = portfolio.target_allocation(
             assessment["confirmed_risk_level"], _load_market_regime()["regime"],
         )["final"]
@@ -954,6 +979,8 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             goal_target_krw=goal_target["effective_target_amount_krw"],
             goal_monthly_contribution_krw=saved.get("monthly_contribution_krw", 0),
             goal_horizon_months=int(saved.get("horizon_years") or 0) * 12,
+            forward_baseline_recorded_at=adherence["baseline_recorded_at"],
+            require_forward_observation=True,
             additional_annual_cost_pct=saved.get(
                 "additional_annual_cost_pct", portfolio.DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
             ),
@@ -1076,6 +1103,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         )
         historical_evidence = _portfolio_evidence_analysis(
             saved, allocation["final"], assessment["confirmed_risk_level"],
+            forward_baseline_recorded_at=adherence["baseline_recorded_at"],
         )
         large_allocation_readiness = portfolio.build_large_allocation_readiness(
             assessment, stress_test, historical_evidence, adherence, review,

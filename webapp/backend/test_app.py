@@ -1848,7 +1848,10 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "eligible_for_review"
     assert gate["can_consider_large_allocation"] is True
-    assert gate["checks_passed"] == gate["checks_total"] == 11
+    assert gate["checks_passed"] == gate["checks_total"] == 12
+    assert response.json()["historical_evidence"]["forward_observation"]["status"] == "evaluated"
+    assert response.json()["historical_evidence"]["forward_observation"]["observation_months"] >= 12
+    assert response.json()["historical_evidence"]["forward_observation"]["meets_large_allocation_standard"] is True
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
@@ -1868,6 +1871,33 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert sum(row["amount_krw"] for row in entry["options"][1]["steps"]) == 2_000_000
     assert all(not ({"recommended", "rank"} & set(row)) for row in entry["options"])
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    no_baseline_profile = {
+        **profile,
+        "review_history": [
+            row for row in profile["review_history"] if not row.get("baseline_only")
+        ],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=no_baseline_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        no_baseline_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert no_baseline_response.status_code == 200, no_baseline_response.text
+    no_baseline_body = no_baseline_response.json()
+    assert no_baseline_body["large_allocation_readiness"]["status"] == "evidence_needed"
+    assert no_baseline_body["entry_plan_comparison"]["status"] == "locked"
+    assert no_baseline_body["historical_evidence"]["forward_observation"]["status"] == "baseline_needed"
+    assert any(
+        row["id"] == "forward_observation" and row["status"] == "pending"
+        for row in no_baseline_body["large_allocation_readiness"]["criteria"]
+    )
     create_order.assert_not_called()
 
     cash_limited_profile = {**profile, "planned_lump_sum_krw": 2_100_000}
@@ -1899,7 +1929,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 16
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 17
     cash_entry = cash_limited_body["entry_plan_comparison"]
     assert cash_entry["status"] == "locked"
     assert cash_entry["cash_check_status"] == "over_available_excess"
@@ -1985,8 +2015,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 15
-    assert concentrated_gate["checks_total"] == 16
+    assert concentrated_gate["checks_passed"] == 16
+    assert concentrated_gate["checks_total"] == 17
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"

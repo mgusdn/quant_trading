@@ -516,7 +516,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
+    id: "protected_capital" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_scope" | "account_loss" | "account_current_loss" | "account_classification" | "account_concentration"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -875,6 +875,46 @@ export interface PortfolioHistoricalEvidence {
       dominated_by_strategic: boolean | null
       cost_stressed_cagr_difference_pct: number | null
       cost_stressed_max_drawdown_difference_pct: number | null
+      message: string
+    }
+    methodology_note: string
+  }
+  forward_observation: {
+    status: "baseline_needed" | "insufficient_evidence" | "collecting" | "evaluated"
+    required_for_large_allocation: boolean
+    meets_large_allocation_standard: boolean
+    baseline_recorded_at: string | null
+    period_from: string | null
+    period_to: string | null
+    observation_months: number
+    minimum_months: number
+    signal_basis: "unavailable" | "vt_month_end_price"
+    strategic: {
+      total_return_pct: number
+      cagr_pct: number
+      annualized_volatility_pct: number
+      max_drawdown_pct: number
+      worst_12m_pct: number | null
+      turnover_pct: number
+      rebalance_events: number
+    } | null
+    dynamic_overlay: {
+      total_return_pct: number
+      cagr_pct: number
+      annualized_volatility_pct: number
+      max_drawdown_pct: number
+      worst_12m_pct: number | null
+      turnover_pct: number
+      rebalance_events: number
+    } | null
+    difference: {
+      total_return_pct: number
+      max_drawdown_pct: number
+    } | null
+    policy_guard: {
+      status: "baseline_needed" | "insufficient_evidence" | "collecting" | "over_forward_limits" | "dominated_by_strategic" | "within_forward_limits"
+      observed_loss_amount_krw: number | null
+      dominated_by_strategic: boolean | null
       message: string
     }
     methodology_note: string
