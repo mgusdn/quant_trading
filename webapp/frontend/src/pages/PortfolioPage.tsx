@@ -2023,10 +2023,11 @@ export function PortfolioPage() {
             {plan.market_regime.cache_metadata && (
               <div className="hint" style={{ marginTop: 6 }}
                 title={plan.market_regime.cache_metadata.candles_sha256}>
-                검증 캐시 {plan.market_regime.cache_metadata.symbol}·{plan.market_regime.cache_metadata.interval}
+                무결성 확인 캐시 {plan.market_regime.cache_metadata.symbol}·{plan.market_regime.cache_metadata.interval}
                 {" · "}{plan.market_regime.cache_metadata.candle_count}개
                 {" · 저장 "}{new Date(plan.market_regime.cache_metadata.fetched_at).toLocaleString("ko-KR")}
                 {" · SHA-256 "}{plan.market_regime.cache_metadata.candles_sha256.slice(0, 12)}…
+                {" · 원자료 인증 아님"}
               </div>
             )}
             {plan.market_regime.evidence.length > 0 && (
