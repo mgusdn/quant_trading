@@ -593,7 +593,7 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "recorded_at": "2026-09-05T09:00:00+09:00",
             "expected_occurrence_on": "2026-09-05",
             "expected_amount_krw": 1_000_000,
-            "policy_fingerprint": "p3-current",
+            "policy_fingerprint": "p4-current",
             "total_value_krw": 10_500_000,
             "data_source": "toss_account_query",
         }
@@ -1385,6 +1385,94 @@ def test_portfolio_cash_flow_valuation_requires_current_baseline():
     print("✅ 큰 입출금 직전 평가: 현재 정책 기준점 전 기록·계좌조회·주문 차단 OK")
 
 
+def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
+    profile = _portfolio_profile(experience_level="over_3y")
+    level = portfolio.assess_profile(profile)["confirmed_risk_level"]
+    pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
+    target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
+    old_on = date.today() - timedelta(days=60)
+    observations = [{
+        "schema_version": 2,
+        "recorded_at": f"{old_on.isoformat()}T09:00:00+09:00",
+        "policy_fingerprint": pilot_fingerprint,
+        "total_value_krw": 10_000_000,
+        "values_krw": {
+            "equity": 8_000_000, "bond": 1_000_000,
+            "gold": 500_000, "cash": 500_000,
+        },
+        "weights_pct": dict(target), "target_weights_pct": dict(target),
+        "max_deviation_pct": 0, "cash_flows_confirmed": True,
+        "external_cash_flows": [], "data_source": "toss_account_query",
+        "observation_role": "initial_baseline",
+    }]
+
+    def append_observation(value):
+        observations.append(value)
+        return list(observations)
+
+    holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "84", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "10.5", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "5.25", "lastPrice": "100000",
+         "averagePurchasePrice": "100000", "currency": "KRW"},
+    ]}
+
+    def buying_power(_client, currency):
+        return 525_000 if currency == "KRW" else 0
+
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_observation_store, "load",
+             side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "append", side_effect=append_observation,
+         ), \
+         mock.patch.object(
+             portfolio_cash_flow_valuation_store, "load", return_value=[],
+         ), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "get_client", return_value=object()) as get_client, \
+         mock.patch.object(account, "get_holdings", return_value=holdings), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        client = TestClient(appmod.app)
+        premature_flow_valuation = client.post(
+            "/api/portfolio-account-cash-flow-valuation",
+            json={"expected_amount_krw": 1_000_000, "confirmation": True},
+        )
+        recovered = client.post(
+            "/api/portfolio-account-observation",
+            json={
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [],
+                "note": "60일 공백 뒤 복구 기준점",
+            },
+        )
+
+    assert premature_flow_valuation.status_code == 400
+    assert "새 기준점으로 먼저 기록" in premature_flow_valuation.json()["detail"]
+    assert recovered.status_code == 200, recovered.text
+    body = recovered.json()
+    assert body["observation"]["observation_role"] == "restart_baseline"
+    assert body["account_pilot"]["status"] == "observing"
+    assert body["account_pilot"]["latest_interval_status"] == "gap_restart"
+    assert body["account_pilot"]["current_interval_streak"] == 0
+    assert body["account_pilot"]["intervals"][-1]["return_pct"] is None
+    assert "새 기준점" in body["account_pilot"]["message"]
+    assert get_client.call_count == 1
+    create_order.assert_not_called()
+    print("✅ 실계좌 월 관찰: 45일 초과 구간 제외·새 기준점 복구·사전 입출금평가 차단 OK")
+
+
 def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows():
     profile = _portfolio_profile(experience_level="over_3y")
     level = portfolio.assess_profile(profile)["confirmed_risk_level"]
@@ -1570,7 +1658,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm3-")
+    assert body["methodology_fingerprint"].startswith("pm4-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["latest_amendment_count"] == 1
@@ -3310,6 +3398,7 @@ if __name__ == "__main__":
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
     test_portfolio_cash_flow_valuation_links_large_flow_without_orders()
     test_portfolio_cash_flow_valuation_requires_current_baseline()
+    test_portfolio_account_observation_recovers_stale_gap_as_new_baseline()
     test_portfolio_account_observation_correction_only_amends_confirmed_cash_flows()
     test_portfolio_account_observations_export_is_read_only_and_reproducible()
     test_portfolio_store_round_trip_and_review_date()

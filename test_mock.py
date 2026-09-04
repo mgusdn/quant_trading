@@ -597,12 +597,16 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
     assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
+    assert (
+        methodology["account"]["pilot"]["long_gap_treatment"]
+        == "preserve_as_restart_baseline_without_return"
+    )
     assert methodology_fingerprint.startswith("m11-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c11-")
-    assert pilot_methodology_fingerprint.startswith("pm3-")
+    assert pilot_methodology_fingerprint.startswith("pm4-")
     assert policy_fingerprint.startswith("v11-")
-    assert pilot_fingerprint.startswith("p3-")
+    assert pilot_fingerprint.startswith("p4-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -4857,6 +4861,58 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert below["status"] == "observing"
     assert below["current_interval_streak"] == 1
     assert below["latest_large_cash_flow_requires_revaluation"] is False
+
+    gap_recovery = [
+        {
+            **observations[0],
+            "recorded_at": "2025-08-01T09:00:00+09:00",
+            "total_value_krw": 10_000_000,
+            "external_cash_flows": [],
+        },
+        {
+            **observations[1],
+            "recorded_at": "2025-10-01T09:00:00+09:00",
+            "total_value_krw": 10_500_000,
+            "external_cash_flows": [],
+        },
+    ]
+    recovered = portfolio.analyze_account_pilot(
+        gap_recovery, policy_id, as_of=date(2025, 10, 2),
+    )
+    assert recovered["status"] == "observing"
+    assert recovered["latest_interval_status"] == "gap_restart"
+    assert recovered["current_interval_streak"] == 0
+    assert recovered["valid_intervals"] == 0
+    assert recovered["intervals"][0]["return_pct"] is None
+    assert recovered["intervals"][0]["measurement_break_reason"] is not None
+    assert "새 기준점" in recovered["message"]
+
+    resumed = portfolio.analyze_account_pilot([
+        *gap_recovery,
+        {
+            **observations[2],
+            "recorded_at": "2025-11-01T09:00:00+09:00",
+            "total_value_krw": 10_605_000,
+            "external_cash_flows": [],
+        },
+    ], policy_id, as_of=date(2025, 11, 2))
+    assert resumed["status"] == "observing"
+    assert resumed["current_interval_streak"] == 1
+    assert resumed["valid_intervals"] == 1
+    assert resumed["intervals"][0]["status"] == "gap_restart"
+    assert resumed["intervals"][1]["status"] == "valid"
+    assert abs(resumed["intervals"][1]["return_pct"] - 1) < 1e-9
+
+    too_early = portfolio.analyze_account_pilot([
+        gap_recovery[0],
+        {
+            **gap_recovery[1],
+            "recorded_at": "2025-08-10T09:00:00+09:00",
+        },
+    ], policy_id, as_of=date(2025, 8, 11))
+    assert too_early["status"] == "invalid"
+    assert too_early["latest_interval_status"] == "invalid"
+    assert "최소 20일보다 짧아요" in too_early["message"]
 
     exact_threshold = [dict(row) for row in observations]
     exact_threshold[-1] = {

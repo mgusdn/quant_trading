@@ -2117,7 +2117,8 @@ export function PortfolioPage() {
                       서버가 직전에 조회한 평가액으로 하위기간 수익률을 연결했어요.
                     </small>
                   )}
-                  {plan.account_pilot.current_policy_observations > 0 && (
+                  {plan.account_pilot.current_policy_observations > 0
+                    && !["stale", "invalid"].includes(plan.account_pilot.status) && (
                     <div className="account-pilot-form account-pilot-cash-flow-valuation">
                       <div className="account-pilot-form-title">
                         <strong>큰 입·출금 직전 계좌 평가</strong>
@@ -2245,6 +2246,8 @@ export function PortfolioPage() {
                         onChange={(event) => setObservationFlowsConfirmed(event.target.checked)} />
                       <span>{plan.account_pilot.status === "baseline_needed"
                         ? "첫 기준점이며 이전 성과 구간이 없음을 확인했어요."
+                        : plan.account_pilot.status === "stale"
+                          ? `놓친 ${plan.account_pilot.maximum_interval_days}일 초과 구간의 수익률은 제외하고 오늘 계좌값을 새 기준점으로 사용함을 확인했어요.`
                         : "이전 관찰 후의 모든 외부 입·출금 날짜와 금액을 확인했어요."}</span>
                     </label>
                     <input value={observationNote} maxLength={200} disabled={working}
@@ -2252,7 +2255,11 @@ export function PortfolioPage() {
                       onChange={(event) => setObservationNote(event.target.value)} />
                     <button className="btn" disabled={working || !observationFlowsConfirmed}
                       onClick={recordAccountObservation}>
-                      {plan.account_pilot.status === "baseline_needed" ? "오늘 계좌 기준점 기록" : "오늘 월 관찰 기록"}
+                      {plan.account_pilot.status === "baseline_needed"
+                        ? "오늘 계좌 기준점 기록"
+                        : plan.account_pilot.status === "stale"
+                          ? "오늘 새 기준점으로 복구"
+                          : "오늘 월 관찰 기록"}
                     </button>
                   </div>
                   <div className="hint account-pilot-boundary">

@@ -545,6 +545,7 @@ export interface PortfolioAccountObservation {
   external_cash_flows: PortfolioAccountCashFlow[]
   note: string
   data_source: "toss_account_query"
+  observation_role?: "initial_baseline" | "monthly_observation" | "restart_baseline"
   amendment_history?: PortfolioAccountObservationAmendment[]
 }
 
@@ -552,7 +553,7 @@ export interface PortfolioAccountPilotInterval {
   period_from: string
   period_to: string
   duration_days: number
-  status: "valid" | "invalid"
+  status: "valid" | "invalid" | "gap_restart"
   return_pct: number | null
   beginning_value_krw: number
   ending_value_krw: number
@@ -566,6 +567,7 @@ export interface PortfolioAccountPilotInterval {
   return_method: "modified_dietz_estimate" | "cash_flow_time_twr"
   revaluation_error: string | null
   error: string | null
+  measurement_break_reason: string | null
   policy_adherent: boolean
   start_max_deviation_pct: number | null
   end_max_deviation_pct: number | null
@@ -612,7 +614,7 @@ export interface PortfolioAccountPilot {
   excluded_cash_flow_valuation_records: number
   pending_cash_flow_valuations: PortfolioPendingCashFlowValuation[]
   intervals: PortfolioAccountPilotInterval[]
-  latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid"
+  latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid" | "gap_restart"
   return_method: "modified_dietz_or_cash_flow_time_twr"
   research_url: string
   message: string

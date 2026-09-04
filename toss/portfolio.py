@@ -48,7 +48,7 @@ ACCOUNT_PILOT_REQUIRED_INTERVALS = 12
 ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
-ACCOUNT_PILOT_POLICY_VERSION = 3
+ACCOUNT_PILOT_POLICY_VERSION = 4
 PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
@@ -839,6 +839,7 @@ def account_pilot_methodology() -> dict[str, Any]:
         "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
+        "long_gap_treatment": "preserve_as_restart_baseline_without_return",
         "cash_flow_dates_required": True,
         "large_cash_flow_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
         "large_cash_flow_basis": "gross_absolute_flows_divided_by_beginning_value",
@@ -1716,7 +1717,8 @@ def analyze_account_pilot(
             "시간가중 수익률로 바꿔 계산해요. "
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
-            "미만이어야 큰 비중용 연속 관찰로 셉니다."
+            f"미만이어야 큰 비중용 연속 관찰로 셉니다. {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
+            "넘겨 놓친 구간은 수익률에서 제외하고 새 기준점으로 복구해요."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
@@ -1785,10 +1787,10 @@ def analyze_account_pilot(
             if allocation["error"]:
                 errors.append(str(allocation["error"]))
         duration_days = (end_on - start_on).days
-        if not ACCOUNT_PILOT_MIN_INTERVAL_DAYS <= duration_days <= ACCOUNT_PILOT_MAX_INTERVAL_DAYS:
+        gap_restart = duration_days > ACCOUNT_PILOT_MAX_INTERVAL_DAYS
+        if duration_days < ACCOUNT_PILOT_MIN_INTERVAL_DAYS:
             errors.append(
-                f"관찰 간격 {duration_days}일은 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}~"
-                f"{ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일 범위가 아니에요."
+                f"관찰 간격 {duration_days}일은 최소 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}일보다 짧아요."
             )
         if end.get("cash_flows_confirmed") is not True:
             errors.append("구간의 모든 외부 입·출금을 확인해야 해요.")
@@ -1862,7 +1864,7 @@ def analyze_account_pilot(
             "qualified": False, "return_pct": None,
             "valuation_count": 0, "error": None,
         }
-        if large_cash_flow_detected and not errors:
+        if large_cash_flow_detected and not gap_restart and not errors:
             cash_flow_time_result = _account_pilot_cash_flow_time_return(
                 flows, beginning_value, ending_value, start_at, end_at,
                 current_policy_fingerprint,
@@ -1871,8 +1873,10 @@ def analyze_account_pilot(
                 return_pct = cash_flow_time_result["return_pct"]
         cash_flow_time_valued = bool(cash_flow_time_result["qualified"])
         large_cash_flow_requires_revaluation = bool(
-            large_cash_flow_detected and not cash_flow_time_valued
+            large_cash_flow_detected and not gap_restart and not cash_flow_time_valued
         )
+        if gap_restart:
+            return_pct = None
         policy_adherent = (
             not start_allocation["error"] and not end_allocation["error"]
             and bool(start_allocation["within_policy"])
@@ -1894,7 +1898,9 @@ def analyze_account_pilot(
             "period_from": start_on.isoformat(),
             "period_to": end_on.isoformat(),
             "duration_days": duration_days,
-            "status": "valid" if not errors else "invalid",
+            "status": (
+                "invalid" if errors else "gap_restart" if gap_restart else "valid"
+            ),
             "return_pct": return_pct,
             "beginning_value_krw": int(round(beginning_value)),
             "ending_value_krw": int(round(ending_value)),
@@ -1914,6 +1920,11 @@ def analyze_account_pilot(
             ),
             "revaluation_error": cash_flow_time_result["error"],
             "error": errors[0] if errors else None,
+            "measurement_break_reason": (
+                f"관찰 간격 {duration_days}일이 최대 {ACCOUNT_PILOT_MAX_INTERVAL_DAYS}일을 "
+                "넘어 이번 구간 수익률을 제외하고 종료 계좌값을 새 기준점으로 사용해요."
+                if gap_restart else None
+            ),
             "policy_adherent": policy_adherent,
             "start_max_deviation_pct": start_allocation["max_deviation_pct"],
             "end_max_deviation_pct": end_allocation["max_deviation_pct"],
@@ -1975,6 +1986,12 @@ def analyze_account_pilot(
             f"현재 계좌가 목표비중에서 최대 {latest_allocation['max_deviation_pct']:.1f}%p "
             f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요. 기록은 "
             "보존하지만 큰 비중용 연속 관찰은 다시 시작해요."
+        )
+    elif latest_interval_status == "gap_restart":
+        status = "observing"
+        message = str(
+            latest_interval.get("measurement_break_reason")
+            or "놓친 관찰 구간을 제외하고 현재 계좌값에서 새로 시작해요."
         )
     elif latest_interval and latest_interval["large_cash_flow_requires_revaluation"]:
         status = "large_cash_flow_unvalued"

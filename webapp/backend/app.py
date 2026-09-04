@@ -1526,6 +1526,18 @@ def api_portfolio_account_cash_flow_valuation(
             raise ValueError(
                 "현재 실계좌 파일럿의 첫 기준점을 기록한 뒤 입·출금 직전 평가를 남기세요."
             )
+        current_pilot = portfolio.analyze_account_pilot(
+            observations, policy_fingerprint,
+            declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
+            loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
+        )
+        if current_pilot["status"] == "stale":
+            raise ValueError(
+                "마지막 월 관찰이 45일을 넘겼어요. 큰 입·출금 전에 오늘 월 관찰을 "
+                "새 기준점으로 먼저 기록하세요."
+            )
+        if current_pilot["status"] == "invalid":
+            raise ValueError("실계좌 관찰 오류를 먼저 확인한 뒤 입·출금 직전 평가를 남기세요.")
         account_analysis = _read_complete_portfolio_account(
             saved, allocation["final"],
             blocked_reason="입·출금 직전 평가는 기록만 하며 주문을 만들지 않아요.",
@@ -1660,14 +1672,24 @@ def api_portfolio_account_observation(
             "external_cash_flows": external_cash_flows,
             "note": str(payload.get("note") or "").strip(),
             "data_source": "toss_account_query",
+            "observation_role": (
+                "initial_baseline" if not current_policy_items else "monthly_observation"
+            ),
         }
         candidate_analysis = portfolio.analyze_account_pilot(
             [*stored, observation], policy_fingerprint,
             declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
             loss_budget_ceiling_pct=_account_pilot_budget_ceiling(saved),
         )
-        if current_policy_items and candidate_analysis["latest_interval_status"] != "valid":
+        if (
+            current_policy_items
+            and candidate_analysis["latest_interval_status"] not in {
+                "valid", "gap_restart",
+            }
+        ):
             raise ValueError(candidate_analysis["message"])
+        if candidate_analysis["latest_interval_status"] == "gap_restart":
+            observation["observation_role"] = "restart_baseline"
         items = portfolio_observation_store.append(observation)
         return {
             "observation": observation,
