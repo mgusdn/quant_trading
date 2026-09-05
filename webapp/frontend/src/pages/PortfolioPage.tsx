@@ -2387,6 +2387,7 @@ export function PortfolioPage() {
                     plan.account_pilot.record_integrity_error_records > 0
                     || plan.account_pilot.cash_flow_valuation_integrity_error_records > 0
                     || plan.account_pilot.observation_store_integrity.status === "legacy_audit_only"
+                    || plan.account_pilot.cash_flow_valuation_store_integrity.status === "legacy_audit_only"
                       ? "warning-note" : ""
                   }`} style={{ marginTop: 8 }}>
                     <span className="surface-note-dot" />
@@ -2414,6 +2415,14 @@ export function PortfolioPage() {
                         {plan.account_pilot.cash_flow_valuation_integrity_error_records > 0
                           ? ` · 불일치 ${plan.account_pilot.cash_flow_valuation_integrity_error_records}건`
                           : ""}
+                      </small>
+                      <small style={{ display: "block", marginTop: 4 }}
+                        title={plan.account_pilot.cash_flow_valuation_store_integrity.record_sha256 ?? undefined}>
+                        평가 목록 전체: {plan.account_pilot.cash_flow_valuation_store_integrity.status === "sealed"
+                          ? `${plan.account_pilot.cash_flow_valuation_store_integrity.record_count}건 봉인 · SHA-256 ${plan.account_pilot.cash_flow_valuation_store_integrity.record_sha256?.slice(0, 12)}…`
+                          : plan.account_pilot.cash_flow_valuation_store_integrity.status === "legacy_audit_only"
+                            ? "이전 정책 감사자료 · 다음 정상 평가 때 전체 봉인"
+                            : "저장된 평가 없음"}
                       </small>
                       <small style={{ display: "block", marginTop: 4 }}>
                         {plan.account_pilot.cash_flow_valuation_integrity_boundary}

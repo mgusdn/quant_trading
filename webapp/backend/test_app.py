@@ -684,7 +684,7 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         except ValueError as exc:
             assert "전체 파일 봉인 없이" in str(exc)
         else:
-            raise AssertionError("현재 p32 관찰을 미봉인 목록에서 신뢰하면 안 됩니다.")
+            raise AssertionError("현재 p33 관찰을 미봉인 목록에서 신뢰하면 안 됩니다.")
 
         legacy_path = Path(tmpdir) / "legacy_observations.json"
         legacy = {
@@ -824,6 +824,17 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             "total_value_krw": 10_500_000,
         })
         portfolio_cash_flow_valuation_store.append(signed, path=integrity_path)
+        sealed_file = json.loads(integrity_path.read_text(encoding="utf-8"))
+        assert sealed_file["record_count"] == 1
+        assert sealed_file["valuations_sha256"] == (
+            portfolio.account_cash_flow_valuations_fingerprint([signed])
+        )
+        assert portfolio.verify_account_cash_flow_valuation_file(
+            sealed_file,
+        )["valid"] is True
+        assert portfolio_cash_flow_valuation_store.metadata(
+            integrity_path,
+        )["status"] == "sealed"
         damaged = {**signed, "total_value_krw": 1}
         try:
             portfolio_cash_flow_valuation_store.append(
@@ -846,6 +857,73 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             assert "SHA-256" in str(exc)
         else:
             raise AssertionError("보호 스키마의 정책 지문 손상을 저장하면 안 됩니다.")
+        damaged_file = {**sealed_file, "items": []}
+        integrity_path.write_text(json.dumps(damaged_file), encoding="utf-8")
+        try:
+            portfolio_cash_flow_valuation_store.load(integrity_path)
+        except ValueError as exc:
+            assert "항목 개수" in str(exc) or "SHA-256" in str(exc)
+        else:
+            raise AssertionError("현금흐름 평가 삭제를 전체 파일 봉인 없이 허용하면 안 됩니다.")
+        valid_envelope_with_damaged_row = (
+            portfolio.seal_account_cash_flow_valuation_file([damaged])
+        )
+        integrity_path.write_text(
+            json.dumps(valid_envelope_with_damaged_row), encoding="utf-8",
+        )
+        try:
+            portfolio_cash_flow_valuation_store.load(integrity_path)
+        except ValueError as exc:
+            assert "1번 레코드 무결성" in str(exc)
+        else:
+            raise AssertionError("파일 봉인만 맞는 손상 현금흐름 평가 행을 신뢰하면 안 됩니다.")
+        portfolio_cash_flow_valuation_store.save([signed], integrity_path)
+
+        bare_current_path = Path(tmpdir) / "bare_current_valuations.json"
+        bare_current_path.write_text(json.dumps([signed]), encoding="utf-8")
+        try:
+            portfolio_cash_flow_valuation_store.load(bare_current_path)
+        except ValueError as exc:
+            assert "전체 파일 봉인 없이" in str(exc)
+        else:
+            raise AssertionError("현재 p33 현금흐름 평가를 미봉인 목록에서 신뢰하면 안 됩니다.")
+
+        legacy_path = Path(tmpdir) / "legacy_cash_flow_valuations.json"
+        legacy_signed = _signed_cash_flow_valuation({
+            **signed,
+            "valuation_id": "c" * 64,
+            "policy_fingerprint": "p32-legacy-cash-flow-valuation",
+        })
+        legacy_path.write_text(json.dumps([legacy_signed]), encoding="utf-8")
+        assert portfolio_cash_flow_valuation_store.load(legacy_path) == [
+            legacy_signed,
+        ]
+        assert portfolio_cash_flow_valuation_store.metadata(
+            legacy_path,
+        )["status"] == "legacy_audit_only"
+        current_after_legacy = _signed_cash_flow_valuation({
+            **signed,
+            "valuation_id": "d" * 64,
+            "recorded_at": "2026-09-05T09:02:00+09:00",
+            "policy_fingerprint": (
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-migration-test"
+            ),
+        })
+        assert portfolio_cash_flow_valuation_store.append(
+            current_after_legacy, path=legacy_path,
+        ) == [legacy_signed, current_after_legacy]
+        assert portfolio_cash_flow_valuation_store.metadata(
+            legacy_path,
+        )["status"] == "sealed"
+        reordered_file = json.loads(legacy_path.read_text(encoding="utf-8"))
+        reordered_file["items"] = list(reversed(reordered_file["items"]))
+        legacy_path.write_text(json.dumps(reordered_file), encoding="utf-8")
+        try:
+            portfolio_cash_flow_valuation_store.load(legacy_path)
+        except ValueError as exc:
+            assert "목록 SHA-256" in str(exc) or "전체 SHA-256" in str(exc)
+        else:
+            raise AssertionError("현금흐름 평가 순서 변경을 전체 파일 봉인 없이 허용하면 안 됩니다.")
         capacity_path = Path(tmpdir) / "portfolio_cash_flow_valuations_capacity.json"
         portfolio_cash_flow_valuation_store.append(
             valuation, path=capacity_path, max_entries=2,
@@ -866,7 +944,42 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
         assert portfolio_cash_flow_valuation_store.load(capacity_path) == [
             valuation, rechecked,
         ]
-    print("✅ portfolio_cash_flow_valuation_store: 0600·재평가·자동삭제 금지·동일 ID 차단 OK")
+        concurrent_path = Path(tmpdir) / "cash_flow_valuations_concurrent.json"
+        original_load = portfolio_cash_flow_valuation_store.load
+
+        def slow_load(path=concurrent_path):
+            loaded = original_load(path)
+            time.sleep(0.005)
+            return loaded
+
+        concurrent_items = [
+            {
+                **valuation,
+                "valuation_id": f"concurrent-valuation-{index}",
+                "recorded_at": f"2026-09-05T09:{index:02d}:00+09:00",
+            }
+            for index in range(16)
+        ]
+        with mock.patch.object(
+            portfolio_cash_flow_valuation_store, "load", side_effect=slow_load,
+        ), ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(
+                lambda item: portfolio_cash_flow_valuation_store.append(
+                    item, path=concurrent_path,
+                ),
+                concurrent_items,
+            ))
+        loaded_concurrent = original_load(concurrent_path)
+        assert len(loaded_concurrent) == len(concurrent_items)
+        assert {
+            item["valuation_id"] for item in loaded_concurrent
+        } == {
+            item["valuation_id"] for item in concurrent_items
+        }
+        assert portfolio_cash_flow_valuation_store.metadata(
+            concurrent_path,
+        )["status"] == "sealed"
+    print("✅ portfolio_cash_flow_valuation_store: 0600·목록 전체 봉인·동시쓰기·재평가·자동삭제 금지·동일 ID 차단 OK")
 
 
 def test_account_history_snapshot_endpoint_includes_krw_converted_when_exchange_rate_ok():
@@ -1423,6 +1536,22 @@ def _observation_store_snapshot(items: list[dict]) -> tuple[list[dict], dict]:
     }
 
 
+def _cash_flow_valuation_store_snapshot(
+    items: list[dict],
+) -> tuple[list[dict], dict]:
+    copied = list(items)
+    sealed = portfolio.seal_account_cash_flow_valuation_file(copied)
+    return copied, {
+        "status": "sealed",
+        "schema_version": sealed["schema_version"],
+        "record_integrity_version": sealed["record_integrity_version"],
+        "data_source": sealed["data_source"],
+        "record_count": sealed["record_count"],
+        "valuations_sha256": sealed["valuations_sha256"],
+        "record_sha256": sealed["record_sha256"],
+    }
+
+
 def _signed_cash_flow_valuation(valuation: dict) -> dict:
     signed = {
         **valuation,
@@ -1635,9 +1764,13 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert body["account_pilot"]["observation_store_integrity"] == (
         body["store_integrity"]
     )
+    assert body["account_pilot"]["cash_flow_valuation_store_integrity"][
+        "status"
+    ] == "missing"
     assert body["account_pilot"]["cumulative_return_pct"] is None
     assert listed.status_code == 200 and len(listed.json()["items"]) == 1
     assert listed.json()["store_integrity"]["status"] == "sealed"
+    assert listed.json()["cash_flow_store_integrity"]["status"] == "missing"
     assert zero_flow.status_code == 400
     assert "0이 아닌" in zero_flow.json()["detail"]
     create_order.assert_not_called()
@@ -1978,6 +2111,10 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
     assert valuation_body["cash_flow_valuation_integrity_checked_records"] == 2
     assert valuation_body["cash_flow_valuation_integrity_verified_records"] == 2
     assert valuation_body["cash_flow_valuation_integrity_error_records"] == 0
+    assert valuation_body["store_integrity"]["status"] == "sealed"
+    assert valuation_body["store_integrity"]["record_count"] == 2
+    assert len(valuation_body["store_integrity"]["valuations_sha256"]) == 64
+    assert len(valuation_body["store_integrity"]["record_sha256"]) == 64
     assert len(valuation_body["pending_cash_flow_valuations"]) == 1
     assert observed.status_code == 200, observed.text
     observed_body = observed.json()
@@ -2543,8 +2680,10 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
              return_value=store_snapshot,
          ), \
          mock.patch.object(
-             portfolio_cash_flow_valuation_store, "load",
-             return_value=cash_flow_valuations,
+             portfolio_cash_flow_valuation_store, "load_with_metadata",
+             return_value=_cash_flow_valuation_store_snapshot(
+                 cash_flow_valuations,
+             ),
          ), \
          mock.patch.object(appmod, "get_client") as get_client, \
          mock.patch.object(order, "create_market_order") as create_order:
@@ -2561,18 +2700,21 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
     assert exported.headers["cache-control"] == "no-store"
     assert exported.headers["x-content-type-options"] == "nosniff"
     body = exported.json()
-    assert body["schema_version"] == 3
+    assert body["schema_version"] == 4
     assert body["items"] == observations
     assert body["observations_sha256"] == portfolio.account_observations_fingerprint(
         observations,
     )
     assert body["observation_store_integrity"] == store_snapshot[1]
+    assert body["cash_flow_valuation_store_integrity"] == (
+        _cash_flow_valuation_store_snapshot(cash_flow_valuations)[1]
+    )
     assert body["cash_flow_valuations"] == cash_flow_valuations
     assert body["cash_flow_valuations_sha256"] == (
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm32-")
+    assert body["methodology_fingerprint"].startswith("pm33-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2595,6 +2737,9 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         == 1
     )
     assert body["account_pilot"]["cash_flow_valuation_integrity_error_records"] == 0
+    assert body["account_pilot"]["cash_flow_valuation_store_integrity"] == (
+        body["cash_flow_valuation_store_integrity"]
+    )
     assert body["import_supported"] is False
     assert "다시 가져오거나" in body["boundary"]
     assert "인증" in body["boundary"]

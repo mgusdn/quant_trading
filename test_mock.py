@@ -820,6 +820,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "mismatch_treatment": "exclude_from_linking_and_block_all_amount_suggestions",
         "checksum_is_signature": False,
     }
+    assert methodology["account"]["pilot"]["cash_flow_valuation_file_integrity"] == {
+        "schema_version": 1,
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_valuation_file_except_record_sha256",
+        "source": "portfolio_cash_flow_valuation_store",
+        "record_count_and_order_bound": True,
+        "required_for_current_policy": True,
+        "legacy_treatment": "audit_only_and_migrate_on_next_write",
+        "mismatch_treatment": "block_all_amount_suggestions",
+        "checksum_is_signature": False,
+    }
     assert methodology["behavior"]["review_schema_version"] == 1
     assert methodology["behavior"]["review_integrity"] == {
         "version": 1,
@@ -1061,9 +1073,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m42-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c42-")
-    assert pilot_methodology_fingerprint.startswith("pm32-")
+    assert pilot_methodology_fingerprint.startswith("pm33-")
     assert policy_fingerprint.startswith("v42-")
-    assert pilot_fingerprint.startswith("p32-")
+    assert pilot_fingerprint.startswith("p33-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -3705,6 +3717,36 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_unsealed["can_consider_large_allocation"] is False
     assert pilot_unsealed["criteria"][-1]["status"] == "blocked"
     assert "목록 전체" in pilot_unsealed["next_action"]
+
+    unsealed_valuation_pilot = {
+        **small_pilot,
+        "stored_cash_flow_valuations": 1,
+        "cash_flow_valuation_records": 1,
+    }
+    pilot_unsealed_valuation = add_account_checks(
+        readiness, scope, loss, current_loss, clean, unsealed_valuation_pilot,
+    )
+    assert pilot_unsealed_valuation["status"] == "blocked"
+    assert pilot_unsealed_valuation["can_consider_large_allocation"] is False
+    assert pilot_unsealed_valuation["criteria"][-1]["status"] == "blocked"
+    assert "입·출금 직전" in pilot_unsealed_valuation["next_action"]
+
+    sealed_valuation_pilot = {
+        **unsealed_valuation_pilot,
+        "cash_flow_valuation_store_integrity": {
+            "status": "sealed",
+            "data_source": (
+                portfolio.ACCOUNT_CASH_FLOW_VALUATION_FILE_DATA_SOURCE
+            ),
+            "record_count": 1,
+            "valuations_sha256": "c" * 64,
+            "record_sha256": "d" * 64,
+        },
+    }
+    pilot_sealed_valuation = add_account_checks(
+        readiness, scope, loss, current_loss, clean, sealed_valuation_pilot,
+    )
+    assert pilot_sealed_valuation["status"] == "eligible_for_review"
 
     continuity_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,

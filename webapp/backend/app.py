@@ -1596,6 +1596,7 @@ def _cash_flow_valuation_summary(
     ]
     pending.sort(key=lambda item: item["recorded_at"], reverse=True)
     return {
+        "stored_cash_flow_valuations": len(valuations),
         "cash_flow_valuation_records": len(current_all),
         "superseded_cash_flow_valuation_records": len(current) - len(active),
         "excluded_cash_flow_valuation_records": sum(
@@ -1639,10 +1640,13 @@ def _account_pilot_analysis(
     observations, store_integrity = (
         portfolio_observation_store.load_with_metadata()
     )
-    valuations = portfolio_cash_flow_valuation_store.load()
+    valuations, cash_flow_store_integrity = (
+        portfolio_cash_flow_valuation_store.load_with_metadata()
+    )
     return _account_pilot_analysis_from_records(
         profile, policy_fingerprint, observations, valuations,
         store_integrity=store_integrity,
+        cash_flow_store_integrity=cash_flow_store_integrity,
     )
 
 
@@ -1653,6 +1657,7 @@ def _account_pilot_analysis_from_records(
     valuations: list[dict[str, Any]],
     *,
     store_integrity: dict[str, Any] | None = None,
+    cash_flow_store_integrity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """현재 정책 성과와 이전 정책 손실 경험을 섞지 않고 한 응답에 묶는다."""
     analysis = portfolio.analyze_account_pilot(
@@ -1677,6 +1682,10 @@ def _account_pilot_analysis_from_records(
     }
     if store_integrity is not None:
         result["observation_store_integrity"] = store_integrity
+    if cash_flow_store_integrity is not None:
+        result["cash_flow_valuation_store_integrity"] = (
+            cash_flow_store_integrity
+        )
     return result
 
 
@@ -1864,13 +1873,17 @@ def api_portfolio_account_observations() -> dict[str, Any]:
             saved, assessment["confirmed_risk_level"],
         )
         items, store_integrity = portfolio_observation_store.load_with_metadata()
-        cash_flow_valuations = portfolio_cash_flow_valuation_store.load()
+        cash_flow_valuations, cash_flow_store_integrity = (
+            portfolio_cash_flow_valuation_store.load_with_metadata()
+        )
         return {
             "items": items,
             "store_integrity": store_integrity,
+            "cash_flow_store_integrity": cash_flow_store_integrity,
             "account_pilot": _account_pilot_analysis_from_records(
                 saved, policy_fingerprint, items, cash_flow_valuations,
                 store_integrity=store_integrity,
+                cash_flow_store_integrity=cash_flow_store_integrity,
             ),
         }
     except Exception as e:  # noqa: BLE001
@@ -1887,7 +1900,9 @@ def api_portfolio_account_observations_export() -> Response:
         items, store_integrity = portfolio_observation_store.load_with_metadata()
         if not items:
             raise ValueError("내보낼 실계좌 관찰 기록이 없어요.")
-        cash_flow_valuations = portfolio_cash_flow_valuation_store.load()
+        cash_flow_valuations, cash_flow_store_integrity = (
+            portfolio_cash_flow_valuation_store.load_with_metadata()
+        )
         assessment = portfolio.assess_profile(saved)
         policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
@@ -1895,15 +1910,17 @@ def api_portfolio_account_observations_export() -> Response:
         account_pilot = _account_pilot_analysis_from_records(
             saved, policy_fingerprint, items, cash_flow_valuations,
             store_integrity=store_integrity,
+            cash_flow_store_integrity=cash_flow_store_integrity,
         )
         bundle = {
-            "schema_version": 3,
+            "schema_version": 4,
             "exported_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "current_policy_fingerprint": policy_fingerprint,
             "methodology_fingerprint": portfolio.account_pilot_methodology_fingerprint(),
             "methodology": portfolio.account_pilot_methodology(),
             "observations_sha256": portfolio.account_observations_fingerprint(items),
             "observation_store_integrity": store_integrity,
+            "cash_flow_valuation_store_integrity": cash_flow_store_integrity,
             "cash_flow_valuations_sha256": (
                 portfolio.account_cash_flow_valuations_fingerprint(
                     cash_flow_valuations,
@@ -2027,8 +2044,12 @@ def api_portfolio_account_cash_flow_valuation(
             portfolio.account_cash_flow_valuation_record_sha256(valuation)
         )
         items = portfolio_cash_flow_valuation_store.append(valuation)
+        cash_flow_store_integrity = (
+            portfolio_cash_flow_valuation_store.sealed_metadata(items)
+        )
         return {
             "valuation": valuation,
+            "store_integrity": cash_flow_store_integrity,
             **_cash_flow_valuation_summary(
                 policy_fingerprint, observations, items,
             ),
@@ -2160,12 +2181,16 @@ def api_portfolio_account_observation(
             )
         items = portfolio_observation_store.append(observation)
         store_integrity = portfolio_observation_store.sealed_metadata(items)
+        cash_flow_valuations, cash_flow_store_integrity = (
+            portfolio_cash_flow_valuation_store.load_with_metadata()
+        )
         account_pilot = _account_pilot_analysis_from_records(
             saved,
             policy_fingerprint,
             items,
-            portfolio_cash_flow_valuation_store.load(),
+            cash_flow_valuations,
             store_integrity=store_integrity,
+            cash_flow_store_integrity=cash_flow_store_integrity,
         )
         return {
             "observation": observation,
@@ -2310,12 +2335,16 @@ def api_portfolio_account_observation_correction(
             amended_at,
         )
         store_integrity = portfolio_observation_store.sealed_metadata(items)
+        cash_flow_valuations, cash_flow_store_integrity = (
+            portfolio_cash_flow_valuation_store.load_with_metadata()
+        )
         account_pilot = _account_pilot_analysis_from_records(
             saved,
             policy_fingerprint,
             items,
-            portfolio_cash_flow_valuation_store.load(),
+            cash_flow_valuations,
             store_integrity=store_integrity,
+            cash_flow_store_integrity=cash_flow_store_integrity,
         )
         return {
             "observation": observation,

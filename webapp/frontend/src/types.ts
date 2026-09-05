@@ -821,6 +821,16 @@ export interface PortfolioObservationStoreIntegrity {
   record_sha256: string | null
 }
 
+export interface PortfolioCashFlowValuationStoreIntegrity {
+  status: "missing" | "legacy_audit_only" | "sealed"
+  schema_version: number | null
+  record_integrity_version: number | null
+  data_source: "portfolio_cash_flow_valuation_store" | null
+  record_count: number
+  valuations_sha256: string | null
+  record_sha256: string | null
+}
+
 export interface PortfolioAccountPilot {
   status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "instrument_ineligible" | "large_cash_flow_unvalued" | "loss_limit_exceeded"
   policy_fingerprint: string
@@ -840,6 +850,7 @@ export interface PortfolioAccountPilot {
   record_integrity_error_records: number
   record_integrity_boundary: string
   observation_store_integrity: PortfolioObservationStoreIntegrity
+  cash_flow_valuation_store_integrity: PortfolioCashFlowValuationStoreIntegrity
   stored_observations: number
   current_policy_observations: number
   excluded_policy_observations: number
@@ -920,6 +931,7 @@ export interface PortfolioAccountPilot {
   latest_large_cash_flow_requires_revaluation: boolean
   latest_cash_flow_time_valued: boolean
   latest_cash_flow_valuation_count: number
+  stored_cash_flow_valuations: number
   cash_flow_valuation_records: number
   superseded_cash_flow_valuation_records: number
   excluded_cash_flow_valuation_records: number

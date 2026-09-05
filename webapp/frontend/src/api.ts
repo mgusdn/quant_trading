@@ -13,6 +13,7 @@ import type {
   PortfolioAccountCashFlow,
   PortfolioAccountObservation,
   PortfolioAccountPilot,
+  PortfolioCashFlowValuationStoreIntegrity,
   PortfolioObservationStoreIntegrity,
   PortfolioPlanResponse,
   PortfolioHistoricalEvidence,
@@ -128,6 +129,7 @@ export const api = {
         total_value_krw: number
         data_source: "toss_account_query"
       }
+      store_integrity: PortfolioCashFlowValuationStoreIntegrity
       boundary: string
     }>("/api/portfolio-account-cash-flow-valuation", {
       expected_amount_krw: expectedAmountKrw,

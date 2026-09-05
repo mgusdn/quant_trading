@@ -52,7 +52,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 32
+ACCOUNT_PILOT_POLICY_VERSION = 33
 ACCOUNT_OBSERVATION_SCHEMA_VERSION = 5
 ACCOUNT_OBSERVATION_INTEGRITY_VERSION = 1
 ACCOUNT_OBSERVATION_FILE_SCHEMA_VERSION = 1
@@ -60,6 +60,11 @@ ACCOUNT_OBSERVATION_FILE_INTEGRITY_VERSION = 1
 ACCOUNT_OBSERVATION_FILE_DATA_SOURCE = "portfolio_observation_store"
 ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION = 2
 ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION = 1
+ACCOUNT_CASH_FLOW_VALUATION_FILE_SCHEMA_VERSION = 1
+ACCOUNT_CASH_FLOW_VALUATION_FILE_INTEGRITY_VERSION = 1
+ACCOUNT_CASH_FLOW_VALUATION_FILE_DATA_SOURCE = (
+    "portfolio_cash_flow_valuation_store"
+)
 OPERATING_REVIEW_SCHEMA_VERSION = 1
 OPERATING_REVIEW_INTEGRITY_VERSION = 1
 NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT = 10.0
@@ -1104,6 +1109,18 @@ def account_pilot_methodology() -> dict[str, Any]:
             "scope": "entire_valuation_except_record_sha256",
             "required_for_current_policy": True,
             "mismatch_treatment": "exclude_from_linking_and_block_all_amount_suggestions",
+            "checksum_is_signature": False,
+        },
+        "cash_flow_valuation_file_integrity": {
+            "schema_version": ACCOUNT_CASH_FLOW_VALUATION_FILE_SCHEMA_VERSION,
+            "version": ACCOUNT_CASH_FLOW_VALUATION_FILE_INTEGRITY_VERSION,
+            "algorithm": "sha256_canonical_json",
+            "scope": "entire_valuation_file_except_record_sha256",
+            "source": ACCOUNT_CASH_FLOW_VALUATION_FILE_DATA_SOURCE,
+            "record_count_and_order_bound": True,
+            "required_for_current_policy": True,
+            "legacy_treatment": "audit_only_and_migrate_on_next_write",
+            "mismatch_treatment": "block_all_amount_suggestions",
             "checksum_is_signature": False,
         },
         "audit_write_serialization": "thread_lock_and_sidecar_flock",
@@ -2156,10 +2173,145 @@ def account_cash_flow_valuations_fingerprint(
         not isinstance(item, dict) for item in valuations
     ):
         raise ValueError("현금흐름 시점 평가 목록 형식이 올바르지 않아요.")
-    encoded = json.dumps(
-        valuations, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            valuations,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "현금흐름 시점 평가 목록을 무결성 지문으로 직렬화할 수 없어요."
+        ) from exc
     return hashlib.sha256(encoded).hexdigest()
+
+
+def account_cash_flow_valuation_file_record_sha256(
+    payload: dict[str, Any],
+) -> str:
+    """현금흐름 평가 개수·순서·내용을 포함한 저장 파일 전체 체크섬을 만든다."""
+    if not isinstance(payload, dict):
+        raise ValueError("현금흐름 시점 평가 저장 파일은 객체 형식이어야 해요.")
+    canonical = {
+        key: value for key, value in payload.items()
+        if key != "record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "현금흐름 시점 평가 저장 파일을 무결성 지문으로 직렬화할 수 없어요."
+        ) from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def seal_account_cash_flow_valuation_file(
+    valuations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """현금흐름 시점 평가 목록을 전체 파일 봉인 형식으로 만든다."""
+    valuations_sha256 = account_cash_flow_valuations_fingerprint(valuations)
+    payload: dict[str, Any] = {
+        "schema_version": ACCOUNT_CASH_FLOW_VALUATION_FILE_SCHEMA_VERSION,
+        "record_integrity_version": (
+            ACCOUNT_CASH_FLOW_VALUATION_FILE_INTEGRITY_VERSION
+        ),
+        "data_source": ACCOUNT_CASH_FLOW_VALUATION_FILE_DATA_SOURCE,
+        "record_count": len(valuations),
+        "valuations_sha256": valuations_sha256,
+        "items": valuations,
+    }
+    payload["record_sha256"] = account_cash_flow_valuation_file_record_sha256(
+        payload,
+    )
+    return payload
+
+
+def verify_account_cash_flow_valuation_file(payload: Any) -> dict[str, Any]:
+    """봉인된 현금흐름 평가 파일의 개수·순서·전체 체크섬을 검증한다."""
+    try:
+        if not isinstance(payload, dict):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일은 봉인된 객체 형식이어야 해요."
+            )
+        if (
+            payload.get("schema_version")
+            != ACCOUNT_CASH_FLOW_VALUATION_FILE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일 스키마가 "
+                f"v{ACCOUNT_CASH_FLOW_VALUATION_FILE_SCHEMA_VERSION}가 아니에요."
+            )
+        if (
+            payload.get("record_integrity_version")
+            != ACCOUNT_CASH_FLOW_VALUATION_FILE_INTEGRITY_VERSION
+        ):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일 무결성 버전이 현재 방식과 다릅니다."
+            )
+        if (
+            str(payload.get("data_source") or "")
+            != ACCOUNT_CASH_FLOW_VALUATION_FILE_DATA_SOURCE
+        ):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일의 서버 저장 출처를 확인할 수 없어요."
+            )
+        items = payload.get("items")
+        if not isinstance(items, list) or any(
+            not isinstance(item, dict) for item in items
+        ):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일의 항목 형식이 올바르지 않아요."
+            )
+        record_count = payload.get("record_count")
+        if type(record_count) is not int or record_count < 0:
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일의 항목 개수가 올바르지 않아요."
+            )
+        if record_count != len(items):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일의 항목 개수가 현재 내용과 달라요."
+            )
+        stored_items_sha256 = str(
+            payload.get("valuations_sha256") or ""
+        ).strip().lower()
+        if len(stored_items_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_items_sha256
+        ):
+            raise ValueError(
+                "현금흐름 시점 평가 목록 SHA-256이 누락되거나 올바르지 않아요."
+            )
+        expected_items_sha256 = account_cash_flow_valuations_fingerprint(items)
+        if not hmac.compare_digest(stored_items_sha256, expected_items_sha256):
+            raise ValueError(
+                "현금흐름 시점 평가 목록 SHA-256이 현재 개수·순서·내용과 일치하지 않아요."
+            )
+        stored_record_sha256 = str(
+            payload.get("record_sha256") or ""
+        ).strip().lower()
+        if len(stored_record_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_record_sha256
+        ):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일 전체 SHA-256이 누락되거나 올바르지 않아요."
+            )
+        expected_record_sha256 = account_cash_flow_valuation_file_record_sha256(
+            payload,
+        )
+        if not hmac.compare_digest(stored_record_sha256, expected_record_sha256):
+            raise ValueError(
+                "현금흐름 시점 평가 저장 파일 전체 SHA-256이 현재 내용과 일치하지 않아요."
+            )
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "error": str(exc), "items": None}
+    return {"valid": True, "error": None, "items": items}
 
 
 def account_cash_flow_valuation_integrity_required(
@@ -4714,15 +4866,42 @@ def _account_pilot_gate_state(
         and len(str(store_integrity.get("record_sha256") or "")) == 64
     )
     store_integrity_blocked = current_policy_observations > 0 and not store_ready
+    stored_cash_flow_valuations = int(
+        account_pilot.get("stored_cash_flow_valuations") or 0
+    ) if account_pilot else 0
+    current_policy_cash_flow_valuations = int(
+        account_pilot.get("cash_flow_valuation_records") or 0
+    ) if account_pilot else 0
+    cash_flow_store_integrity = (
+        account_pilot.get("cash_flow_valuation_store_integrity")
+        if account_pilot else None
+    )
+    cash_flow_store_ready = bool(
+        isinstance(cash_flow_store_integrity, dict)
+        and cash_flow_store_integrity.get("status") == "sealed"
+        and cash_flow_store_integrity.get("data_source")
+        == ACCOUNT_CASH_FLOW_VALUATION_FILE_DATA_SOURCE
+        and cash_flow_store_integrity.get("record_count")
+        == stored_cash_flow_valuations
+        and len(str(
+            cash_flow_store_integrity.get("valuations_sha256") or ""
+        )) == 64
+        and len(str(cash_flow_store_integrity.get("record_sha256") or "")) == 64
+    )
+    cash_flow_store_integrity_blocked = bool(
+        current_policy_cash_flow_valuations > 0 and not cash_flow_store_ready
+    )
     pilot_ready = bool(
         account_pilot and pilot_status == "sufficient"
         and account_pilot.get("meets_large_allocation_standard")
         and store_ready
+        and not cash_flow_store_integrity_blocked
         and not pilot_loss_guard["blocks_amounts"]
     )
     pilot_blocked = (
         bool(pilot_loss_guard["blocks_amounts"])
         or store_integrity_blocked
+        or cash_flow_store_integrity_blocked
         or pilot_status in {
             "invalid", "allocation_deviation", "large_cash_flow_unvalued",
             "loss_limit_exceeded",
@@ -4732,6 +4911,12 @@ def _account_pilot_gate_state(
         detail = (
             "현재 정책의 실계좌 관찰이 있지만 목록 전체의 개수·순서·내용 봉인을 "
             "확인할 수 없어요. 원본을 확인하고 새 기준점부터 다시 관찰하세요."
+        )
+    elif cash_flow_store_integrity_blocked:
+        detail = (
+            "현재 정책의 입·출금 직전 계좌 평가가 있지만 목록 전체의 "
+            "개수·순서·내용 봉인을 확인할 수 없어요. 원본을 확인하고 "
+            "새 기준점부터 다시 관찰하세요."
         )
     elif pilot_loss_guard["blocks_amounts"]:
         detail = str(pilot_loss_guard["message"])
