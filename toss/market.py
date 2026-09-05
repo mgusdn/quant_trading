@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from .client import TossClient
@@ -191,11 +192,28 @@ def get_index_candles(
     return result or {"candles": [], "nextBefore": None}
 
 
-def get_exchange_rate(client: TossClient, currency_pair: str = "USD/KRW") -> float:
+def _parse_exchange_rate_time(value: Any, field: str) -> datetime:
+    raw = str(value or "").strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"환율 응답의 {field} 형식이 올바르지 않아요.") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise RuntimeError(f"환율 응답의 {field}에 시간대가 없어요.")
+    return parsed.astimezone(timezone.utc)
+
+
+def get_exchange_rate(
+    client: TossClient,
+    currency_pair: str = "USD/KRW",
+    *,
+    now: datetime | None = None,
+) -> float:
     """공식 `baseCurrency`/`quoteCurrency` 계약으로 환율을 조회한다.
 
     반환값은 1 base currency의 quote currency 가격이다. 응답의 두 통화가
-    요청과 정확히 같고 `rate`가 양의 유한한 숫자일 때만 사용한다.
+    요청과 정확히 같고 `rate`가 양의 유한한 숫자이며 현재 시각이 공식
+    `validFrom` 이상 `validUntil` 미만일 때만 사용한다.
     """
     normalized_pair = str(currency_pair).strip().upper()
     parts = normalized_pair.split("/")
@@ -233,6 +251,18 @@ def get_exchange_rate(client: TossClient, currency_pair: str = "USD/KRW") -> flo
         raise RuntimeError("환율 응답의 rate가 숫자가 아니에요.") from exc
     if not math.isfinite(rate) or rate <= 0:
         raise RuntimeError("환율 응답의 rate는 유한한 0보다 큰 값이어야 해요.")
+    valid_from = _parse_exchange_rate_time(result.get("validFrom"), "validFrom")
+    valid_until = _parse_exchange_rate_time(result.get("validUntil"), "validUntil")
+    if valid_until <= valid_from:
+        raise RuntimeError("환율 응답의 validUntil은 validFrom보다 뒤여야 해요.")
+    checked_at = now or datetime.now(timezone.utc)
+    if checked_at.tzinfo is None or checked_at.utcoffset() is None:
+        raise ValueError("환율 확인 시각에는 시간대가 필요해요.")
+    checked_at = checked_at.astimezone(timezone.utc)
+    if checked_at < valid_from:
+        raise RuntimeError("환율 응답의 유효 시작 시각이 아직 오지 않았어요.")
+    if checked_at >= valid_until:
+        raise RuntimeError("환율 응답의 유효시간이 지났어요. 새 환율을 다시 조회하세요.")
     return rate
 
 

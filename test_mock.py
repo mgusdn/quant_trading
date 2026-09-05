@@ -163,11 +163,16 @@ def test_get_exchange_rate_uses_official_currency_contract():
             }
             return FakeResp(200, {"result": {
                 "baseCurrency": "USD", "quoteCurrency": "KRW", "rate": "1350.5",
+                "validFrom": "2026-09-05T12:00:00+09:00",
+                "validUntil": "2026-09-05T12:01:00+09:00",
             }})
         raise AssertionError(f"예상치 못한 URL: {url}")
 
     with mock.patch.object(c.session, "request", side_effect=fake_request):
-        rate = market.get_exchange_rate(c, " usd/krw ")
+        rate = market.get_exchange_rate(
+            c, " usd/krw ",
+            now=datetime(2026, 9, 5, 3, 0, 30, tzinfo=timezone.utc),
+        )
     assert rate == 1350.5
     print("✅ get_exchange_rate: 공식 base/quote 요청·응답 계약 OK")
 
@@ -202,7 +207,45 @@ def test_get_exchange_rate_rejects_invalid_request_and_response():
             raise AssertionError(f"잘못된 환율 응답을 거부해야 해요: {payload}")
         except RuntimeError:
             pass
-    print("✅ get_exchange_rate: 통화쌍·필수값·양의 유한 환율 검증 OK")
+
+    valid_base = {
+        "baseCurrency": "USD", "quoteCurrency": "KRW", "rate": "1400",
+        "validFrom": "2026-09-05T12:00:00+09:00",
+        "validUntil": "2026-09-05T12:01:00+09:00",
+    }
+    invalid_time_payloads = [
+        {**valid_base, "validFrom": None},
+        {**valid_base, "validUntil": "2026-09-05T12:01:00"},
+        {**valid_base, "validUntil": "2026-09-05T11:59:00+09:00"},
+    ]
+    for payload in invalid_time_payloads:
+        try:
+            market.get_exchange_rate(
+                StubClient({"result": payload}),
+                now=datetime(2026, 9, 5, 3, 0, 30, tzinfo=timezone.utc),
+            )
+            raise AssertionError(f"잘못된 환율 유효시간을 거부해야 해요: {payload}")
+        except RuntimeError:
+            pass
+    for checked_at in (
+        datetime(2026, 9, 5, 2, 59, 59, tzinfo=timezone.utc),
+        datetime(2026, 9, 5, 3, 1, 0, tzinfo=timezone.utc),
+    ):
+        try:
+            market.get_exchange_rate(
+                StubClient({"result": valid_base}), now=checked_at,
+            )
+            raise AssertionError("유효시간 밖의 환율 응답을 거부해야 해요")
+        except RuntimeError:
+            pass
+    try:
+        market.get_exchange_rate(
+            StubClient({"result": valid_base}), now=datetime(2026, 9, 5, 3, 0, 30),
+        )
+        raise AssertionError("시간대 없는 환율 확인 시각을 거부해야 해요")
+    except ValueError:
+        pass
+    print("✅ get_exchange_rate: 통화쌍·값·공식 유효시간 검증 OK")
 
 
 def test_tax_overseas_stock_deduction_status_within_over_and_loss_cases():
@@ -718,7 +761,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert (
         methodology["account"]["pilot"]["exchange_rate_validation"]
-        == "official_base_quote_match_positive_finite_rate"
+        == "official_pair_positive_finite_rate_and_current_validity_window"
     )
     assert methodology["account"]["pilot"]["holdings_api_scope_confirmation_required"] is True
     assert (
@@ -735,6 +778,13 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["response_pair_must_match_request"] is True
+    assert methodology["account"]["exchange_rate"]["valid_from_and_valid_until_required"] is True
+    assert (
+        methodology["account"]["exchange_rate"][
+            "current_time_must_be_inside_validity_window"
+        ]
+        is True
+    )
     assert methodology["account"]["exchange_rate"]["reference_rate_not_execution_rate"] is True
     assert methodology["account"]["holdings_api_scope"]["user_confirmation_required"] is True
     assert (
@@ -766,12 +816,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m23-")
+    assert methodology_fingerprint.startswith("m24-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c23-")
-    assert pilot_methodology_fingerprint.startswith("pm22-")
-    assert policy_fingerprint.startswith("v23-")
-    assert pilot_fingerprint.startswith("p22-")
+    assert core_methodology_fingerprint.startswith("c24-")
+    assert pilot_methodology_fingerprint.startswith("pm23-")
+    assert policy_fingerprint.startswith("v24-")
+    assert pilot_fingerprint.startswith("p23-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -6144,7 +6194,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p22-current-policy"
+    current_policy_id = "p23-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

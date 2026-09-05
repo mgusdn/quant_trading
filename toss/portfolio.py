@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 23
+OPERATING_POLICY_VERSION = 24
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 22
+ACCOUNT_PILOT_POLICY_VERSION = 23
 TOSS_HOLDINGS_API_SCOPE_NOTE = (
     "토스 보유자산 API는 국내·미국 주식을 반환하고 해외 옵션·직접 채권은 "
     "제외해요. 큰 비중 투자 검토와 실계좌 관찰 전에 연결 계좌에 이런 미포함 "
@@ -929,7 +929,7 @@ def account_pilot_methodology() -> dict[str, Any]:
             "required_currency_match_finite_nonnegative_cash_buying_power"
         ),
         "exchange_rate_validation": (
-            "official_base_quote_match_positive_finite_rate"
+            "official_pair_positive_finite_rate_and_current_validity_window"
         ),
         "holdings_api_scope": "kr_us_stocks_excludes_overseas_options_and_bonds",
         "holdings_api_scope_confirmation_required": True,
@@ -1076,6 +1076,8 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "response_pair_must_match_request": True,
                 "source": "rate",
                 "positive_finite_required": True,
+                "valid_from_and_valid_until_required": True,
+                "current_time_must_be_inside_validity_window": True,
                 "reference_rate_not_execution_rate": True,
             },
             "holdings_api_scope": {
