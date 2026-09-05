@@ -1846,8 +1846,10 @@ def api_portfolio_account_observation(
             for asset in portfolio.ASSET_CLASSES
         )
         loss_ceiling_snapshot = _account_pilot_loss_ceiling_snapshot(saved)
+        instrument_guard = account_analysis.get("instrument_eligibility_guard") or {}
+        restricted_instruments = instrument_guard.get("restricted_holdings") or []
         observation = {
-            "schema_version": 3,
+            "schema_version": 4,
             "recorded_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "policy_fingerprint": policy_fingerprint,
             "total_value_krw": int(round(total_value)),
@@ -1863,6 +1865,10 @@ def api_portfolio_account_observation(
                 asset: float(allocation["final"][asset]) for asset in portfolio.ASSET_CLASSES
             },
             "max_deviation_pct": round(max_deviation, 6),
+            "instrument_eligibility_within_limit": (
+                instrument_guard.get("within_limit") is True
+            ),
+            "restricted_instruments": restricted_instruments,
             **loss_ceiling_snapshot,
             "cash_flows_confirmed": True,
             "external_cash_flows": external_cash_flows,

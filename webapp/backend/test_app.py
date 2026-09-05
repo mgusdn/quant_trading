@@ -1364,7 +1364,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert "첫 기록은 손실 체크포인트가 아니라" in checkpoint_without_baseline.json()["detail"]
     assert spoofed_ceiling.status_code == 422
     body = baseline.json()
-    assert body["observation"]["schema_version"] == 3
+    assert body["observation"]["schema_version"] == 4
     assert body["observation"]["total_value_krw"] == 10_000_000
     assert body["observation"]["values_krw"] == {
         "equity": 8_000_000, "bond": 1_000_000, "gold": 500_000, "cash": 500_000,
@@ -1374,6 +1374,8 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert body["observation"]["declared_loss_ceiling_pct"] is None
     assert body["observation"]["loss_budget_ceiling_pct"] == 20
     assert body["observation"]["effective_loss_ceiling_pct"] == 20
+    assert body["observation"]["instrument_eligibility_within_limit"] is True
+    assert body["observation"]["restricted_instruments"] == []
     confirmed_level = portfolio.assess_profile(profile)["confirmed_risk_level"]
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, confirmed_level)
     assert body["observation"]["policy_fingerprint"] == pilot_fingerprint
@@ -1381,6 +1383,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert pilot_fingerprint != portfolio.operating_policy_fingerprint(profile, confirmed_level)
     assert body["account_pilot"]["status"] == "observing"
     assert body["account_pilot"]["latest_allocation_within_policy"] is True
+    assert body["account_pilot"]["latest_instrument_eligibility_within_policy"] is True
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["cumulative_return_pct"] is None
     assert listed.status_code == 200 and len(listed.json()["items"]) == 1
@@ -1414,6 +1417,56 @@ def test_portfolio_account_observation_requires_holdings_api_scope_confirmation(
     print("✅ 실계좌 관찰: 보유자산 API 미포함 상품 미확인 시 기준점 차단 OK")
 
 
+def test_portfolio_account_observation_retains_ineligible_product_losses_only():
+    profile = _portfolio_profile(experience_level="over_3y")
+    holdings = {"items": [{
+        "symbol": "VT", "name": "VT", "quantity": "95", "lastPrice": "100000",
+        "averagePurchasePrice": "100000", "currency": "KRW",
+    }]}
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    security_references = _security_references("VT")
+    security_references["VT"]["leverage_factor"] = "2"
+    observations: list[dict] = []
+
+    def append_observation(value):
+        observations.append(value)
+        return list(observations)
+
+    def buying_power(_client, currency):
+        return 500_000 if currency == "KRW" else 0
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_observation_store, "load", side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "append", side_effect=append_observation,
+         ), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value=security_references), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
+         mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={"cash_flows_confirmed": True, "external_cash_flows": []},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["observation"]["instrument_eligibility_within_limit"] is False
+    assert body["observation"]["restricted_instruments"][0]["symbol"] == "VT"
+    assert body["account_pilot"]["status"] == "instrument_ineligible"
+    assert body["account_pilot"]["latest_instrument_eligibility_within_policy"] is False
+    assert body["account_pilot"]["current_interval_streak"] == 0
+    create_order.assert_not_called()
+    print("✅ 실계좌 관찰: 부적격 상품은 손실 기록 보존·준수 월수 제외 OK")
+
+
 def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders():
     profile = _portfolio_profile(experience_level="over_3y")
     level = portfolio.assess_profile(profile)["confirmed_risk_level"]
@@ -1432,6 +1485,8 @@ def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders
         "weights_pct": dict(target),
         "target_weights_pct": dict(target),
         "max_deviation_pct": 0,
+        "instrument_eligibility_within_limit": True,
+        "restricted_instruments": [],
         "declared_loss_ceiling_pct": None,
         "loss_budget_ceiling_pct": 20,
         "effective_loss_ceiling_pct": 20,
@@ -1517,7 +1572,13 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
             "gold": 500_000, "cash": 500_000,
         },
         "weights_pct": dict(target), "target_weights_pct": dict(target),
-        "max_deviation_pct": 0, "cash_flows_confirmed": True,
+        "max_deviation_pct": 0,
+        "instrument_eligibility_within_limit": True,
+        "restricted_instruments": [],
+        "declared_loss_ceiling_pct": None,
+        "loss_budget_ceiling_pct": 20,
+        "effective_loss_ceiling_pct": 20,
+        "cash_flows_confirmed": True,
         "external_cash_flows": [], "data_source": "toss_account_query",
     }]
     valuations: list[dict] = []
@@ -1706,7 +1767,10 @@ def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
             "gold": 500_000, "cash": 500_000,
         },
         "weights_pct": dict(target), "target_weights_pct": dict(target),
-        "max_deviation_pct": 0, "cash_flows_confirmed": True,
+        "max_deviation_pct": 0,
+        "instrument_eligibility_within_limit": True,
+        "restricted_instruments": [],
+        "cash_flows_confirmed": True,
         "external_cash_flows": [], "data_source": "toss_account_query",
         "observation_role": "initial_baseline",
     }]
@@ -1793,7 +1857,10 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
             "policy_fingerprint": pilot_fingerprint,
             "total_value_krw": 10_000_000,
             "weights_pct": dict(target), "target_weights_pct": dict(target),
-            "max_deviation_pct": 0, "cash_flows_confirmed": True,
+            "max_deviation_pct": 0,
+            "instrument_eligibility_within_limit": True,
+            "restricted_instruments": [],
+            "cash_flows_confirmed": True,
             "external_cash_flows": [], "note": "기준점", "data_source": "toss_account_query",
         },
         {
@@ -1802,7 +1869,10 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
             "policy_fingerprint": pilot_fingerprint,
             "total_value_krw": 10_200_000,
             "weights_pct": dict(target), "target_weights_pct": dict(target),
-            "max_deviation_pct": 0, "cash_flows_confirmed": True,
+            "max_deviation_pct": 0,
+            "instrument_eligibility_within_limit": True,
+            "restricted_instruments": [],
+            "cash_flows_confirmed": True,
             "external_cash_flows": [{
                 "occurred_on": flow_on.isoformat(), "amount_krw": 100_000,
             }],
@@ -2038,13 +2108,18 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         for asset, weight in portfolio.BASE_ALLOCATIONS[level].items()
     }
     current_observation = {
-        "schema_version": 1,
+        "schema_version": 4,
         "recorded_at": f"{date.today().isoformat()}T09:00:00+09:00",
         "policy_fingerprint": pilot_fingerprint,
         "total_value_krw": 10_000_000,
         "weights_pct": dict(target),
         "target_weights_pct": dict(target),
         "max_deviation_pct": 0,
+        "instrument_eligibility_within_limit": True,
+        "restricted_instruments": [],
+        "declared_loss_ceiling_pct": None,
+        "loss_budget_ceiling_pct": 20,
+        "effective_loss_ceiling_pct": 20,
         "cash_flows_confirmed": True,
         "external_cash_flows": [],
         "note": "감사 기준점",
@@ -2135,7 +2210,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm25-")
+    assert body["methodology_fingerprint"].startswith("pm26-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -3005,7 +3080,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m26-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m27-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -4420,6 +4495,7 @@ if __name__ == "__main__":
     test_brief_fetch_endpoint_rejects_empty_and_oversized()
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
     test_portfolio_account_observation_requires_holdings_api_scope_confirmation()
+    test_portfolio_account_observation_retains_ineligible_product_losses_only()
     test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders()
     test_portfolio_cash_flow_valuation_links_large_flow_without_orders()
     test_portfolio_cash_flow_valuation_requires_current_baseline()

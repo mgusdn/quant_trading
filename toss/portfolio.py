@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 26
+OPERATING_POLICY_VERSION = 27
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 25
+ACCOUNT_PILOT_POLICY_VERSION = 26
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
     "VI_STATIC", "VI_DYNAMIC", "VI_STATIC_AND_DYNAMIC",
 })
@@ -953,6 +953,8 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "blocking_active_warning_policy": "all_except_transient_vi",
         "ineligible_instrument_observation_treatment": "retain_loss_observations_but_block_amounts",
+        "instrument_eligibility_snapshot_required_per_observation": True,
+        "ineligible_interval_treatment": "exclude_from_adherence_but_retain_loss_surveillance",
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
         "known_stock_classification": "equity_even_when_override_conflicts",
@@ -1116,6 +1118,10 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "blocking_active_warning_policy": "all_except_transient_vi",
                 "ineligible_instrument_observation_treatment": (
                     "retain_loss_observations_but_block_amounts"
+                ),
+                "instrument_eligibility_snapshot_required_per_observation": True,
+                "ineligible_interval_treatment": (
+                    "exclude_from_adherence_but_retain_loss_surveillance"
                 ),
                 "registered_instrument_precedence": True,
                 "known_stock_forced_to_equity": True,
@@ -1800,6 +1806,61 @@ def _account_pilot_allocation_check(
     }
 
 
+def _account_pilot_instrument_eligibility_check(
+    observation: dict[str, Any], *, required: bool,
+) -> dict[str, Any]:
+    """관찰 시점의 상품 적격성 스냅샷을 검증한다.
+
+    현재 방법 지문부터는 부적격 보유상품이 있던 구간을 정책 준수 성과로 세지
+    않는다. 평가액 수익률 자체는 별도 손실감시에 계속 쓸 수 있도록 ``False``는
+    유효한 관찰로 보존하고, 필드 누락이나 모순만 기록 오류로 처리한다.
+    """
+    if not required:
+        return {
+            "within_policy": True, "restricted_instruments": [],
+            "snapshot_required": False, "error": None,
+        }
+    within_policy = observation.get("instrument_eligibility_within_limit")
+    restricted = observation.get("restricted_instruments")
+    if type(within_policy) is not bool or not isinstance(restricted, list):
+        return {
+            "within_policy": False, "restricted_instruments": [],
+            "snapshot_required": True,
+            "error": "관찰 시점의 보유상품 적격성 스냅샷이 없거나 형식이 올바르지 않아요.",
+        }
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in restricted:
+        if not isinstance(row, dict):
+            return {
+                "within_policy": False, "restricted_instruments": [],
+                "snapshot_required": True,
+                "error": "관찰의 부적격 보유상품 목록 형식이 올바르지 않아요.",
+            }
+        symbol = str(row.get("symbol") or "").strip().upper()
+        reason = str(row.get("reason") or "").strip()
+        if not symbol or not reason or symbol in seen:
+            return {
+                "within_policy": False, "restricted_instruments": [],
+                "snapshot_required": True,
+                "error": "관찰의 부적격 보유상품 코드·사유가 누락되거나 중복됐어요.",
+            }
+        seen.add(symbol)
+        normalized.append({**row, "symbol": symbol, "reason": reason})
+    if (within_policy and normalized) or (not within_policy and not normalized):
+        return {
+            "within_policy": False, "restricted_instruments": normalized,
+            "snapshot_required": True,
+            "error": "관찰의 상품 적격성 결과와 부적격 상품 목록이 서로 맞지 않아요.",
+        }
+    return {
+        "within_policy": within_policy,
+        "restricted_instruments": normalized,
+        "snapshot_required": True,
+        "error": None,
+    }
+
+
 def _account_pilot_cash_flow_time_return(
     flows: list[dict[str, Any]],
     beginning_value: float,
@@ -1975,8 +2036,17 @@ def analyze_account_pilot(
         except ValueError:
             invalid_records += 1
     matching.sort(key=lambda row: row[0])
+    instrument_eligibility_snapshot_required = str(
+        current_policy_fingerprint
+    ).startswith(f"p{ACCOUNT_PILOT_POLICY_VERSION}-")
     allocation_checks = {
         id(item): _account_pilot_allocation_check(item, maximum_target_deviation_pct)
+        for _recorded_at, _local_date, item in matching
+    }
+    instrument_eligibility_checks = {
+        id(item): _account_pilot_instrument_eligibility_check(
+            item, required=instrument_eligibility_snapshot_required,
+        )
         for _recorded_at, _local_date, item in matching
     }
     loss_ceiling_snapshot_checks = {
@@ -1988,7 +2058,14 @@ def analyze_account_pilot(
         for check in loss_ceiling_snapshot_checks.values()
         if check["error"]
     ]
-    invalid_records += len(loss_ceiling_snapshot_errors)
+    instrument_eligibility_snapshot_errors = [
+        str(check["error"])
+        for check in instrument_eligibility_checks.values()
+        if check["error"]
+    ]
+    invalid_records += (
+        len(loss_ceiling_snapshot_errors) + len(instrument_eligibility_snapshot_errors)
+    )
     today = as_of or date.today()
     common = {
         "policy_fingerprint": current_policy_fingerprint,
@@ -1998,6 +2075,9 @@ def analyze_account_pilot(
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
         "maximum_target_deviation_pct": maximum_target_deviation_pct,
         "large_cash_flow_pct": large_cash_flow_pct,
+        "instrument_eligibility_snapshot_required": (
+            instrument_eligibility_snapshot_required
+        ),
         "stored_observations": len(stored),
         "excluded_policy_observations": sum(
             1 for item in stored
@@ -2029,7 +2109,8 @@ def analyze_account_pilot(
             "서버가 저장한 손실 기준과 현재 기준 중 가장 엄격한 값으로 판정하므로, 이후 허용손실이나 "
             "손실예산을 높여도 이미 확인된 위반은 지워지지 않아요. 최대낙폭은 기록한 계좌 평가 "
             "끝점만 연결한 값이라 두 기록 사이의 장중·일중 저점은 포착하지 못하며 실제 낙폭은 더 "
-            "클 수 있어요."
+            "클 수 있어요. 각 관찰 시점의 공식 상품 적격성도 함께 고정하며, 시작·종료 중 한쪽이라도 "
+            "부적격이면 그 구간은 준수 성과에서 제외하되 계산 가능한 손실은 감시에 남겨요."
         ),
         "guarantee_boundary": (
             "이 기록은 내 계좌에서 정책을 실제로 관찰하기 위한 개인 파일럿이며 GIPS 준수·감사 "
@@ -2070,6 +2151,8 @@ def analyze_account_pilot(
             "effective_loss_ceiling_pct": ceiling,
             "latest_max_deviation_pct": None,
             "latest_allocation_within_policy": None,
+            "latest_instrument_eligibility_within_policy": None,
+            "latest_restricted_instruments": [],
             "latest_external_cash_flows": [],
             "latest_amendment_count": 0,
             "latest_gross_cash_flow_pct": None,
@@ -2100,6 +2183,9 @@ def analyze_account_pilot(
     first_allocation = allocation_checks[id(first_item)]
     if first_allocation["error"]:
         baseline_errors.append(str(first_allocation["error"]))
+    first_instrument_eligibility = instrument_eligibility_checks[id(first_item)]
+    if first_instrument_eligibility["error"]:
+        baseline_errors.append(str(first_instrument_eligibility["error"]))
     first_ceiling_snapshot = loss_ceiling_snapshot_checks[id(first_item)]
     if first_ceiling_snapshot["error"]:
         baseline_errors.append(str(first_ceiling_snapshot["error"]))
@@ -2110,11 +2196,18 @@ def analyze_account_pilot(
         errors: list[str] = []
         start_allocation = allocation_checks[id(start)]
         end_allocation = allocation_checks[id(end)]
+        start_instrument_eligibility = instrument_eligibility_checks[id(start)]
+        end_instrument_eligibility = instrument_eligibility_checks[id(end)]
         start_ceiling_snapshot = loss_ceiling_snapshot_checks[id(start)]
         end_ceiling_snapshot = loss_ceiling_snapshot_checks[id(end)]
         for allocation in (start_allocation, end_allocation):
             if allocation["error"]:
                 errors.append(str(allocation["error"]))
+        for instrument_eligibility in (
+            start_instrument_eligibility, end_instrument_eligibility,
+        ):
+            if instrument_eligibility["error"]:
+                errors.append(str(instrument_eligibility["error"]))
         for snapshot in (start_ceiling_snapshot, end_ceiling_snapshot):
             if snapshot["error"]:
                 errors.append(str(snapshot["error"]))
@@ -2235,19 +2328,32 @@ def analyze_account_pilot(
             not start_allocation["error"] and not end_allocation["error"]
             and bool(start_allocation["within_policy"])
             and bool(end_allocation["within_policy"])
+            and not start_instrument_eligibility["error"]
+            and not end_instrument_eligibility["error"]
+            and bool(start_instrument_eligibility["within_policy"])
+            and bool(end_instrument_eligibility["within_policy"])
         )
         adherence_error = None
-        if not policy_adherent and not start_allocation["error"] and not end_allocation["error"]:
+        if (
+            not policy_adherent
+            and not start_allocation["error"] and not end_allocation["error"]
+            and not start_instrument_eligibility["error"]
+            and not end_instrument_eligibility["error"]
+        ):
             if not start_allocation["within_policy"]:
                 adherence_error = (
                     f"구간 시작 계좌가 목표에서 {start_allocation['max_deviation_pct']:.1f}%p "
                     f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요."
                 )
-            else:
+            elif not end_allocation["within_policy"]:
                 adherence_error = (
                     f"구간 종료 계좌가 목표에서 {end_allocation['max_deviation_pct']:.1f}%p "
                     f"벗어나 {maximum_target_deviation_pct:.1f}%p 미만 기준을 넘었어요."
                 )
+            elif not start_instrument_eligibility["within_policy"]:
+                adherence_error = "구간 시작 계좌에 부적격 보유상품이 있었어요."
+            else:
+                adherence_error = "구간 종료 계좌에 부적격 보유상품이 있었어요."
         interval_rows.append({
             "period_from": start_on.isoformat(),
             "period_to": end_on.isoformat(),
@@ -2304,6 +2410,18 @@ def analyze_account_pilot(
             "policy_adherent": policy_adherent,
             "start_max_deviation_pct": start_allocation["max_deviation_pct"],
             "end_max_deviation_pct": end_allocation["max_deviation_pct"],
+            "start_instrument_eligibility_within_policy": (
+                start_instrument_eligibility["within_policy"]
+            ),
+            "end_instrument_eligibility_within_policy": (
+                end_instrument_eligibility["within_policy"]
+            ),
+            "start_restricted_instruments": (
+                start_instrument_eligibility["restricted_instruments"]
+            ),
+            "end_restricted_instruments": (
+                end_instrument_eligibility["restricted_instruments"]
+            ),
             "adherence_error": adherence_error,
             "recorded_loss_ceiling_pct_start": start_ceiling_snapshot["effective"],
             "recorded_loss_ceiling_pct_end": end_ceiling_snapshot["effective"],
@@ -2426,6 +2544,7 @@ def analyze_account_pilot(
 
     _latest_at, latest_on, latest_item = matching[-1]
     latest_allocation = allocation_checks[id(latest_item)]
+    latest_instrument_eligibility = instrument_eligibility_checks[id(latest_item)]
     latest_flows = latest_item.get("external_cash_flows") or []
     latest_amendments = latest_item.get("amendment_history") or []
     latest_interval = interval_rows[-1] if interval_rows else None
@@ -2440,18 +2559,36 @@ def analyze_account_pilot(
     )
     if baseline_errors or invalid_records or future_dated or latest_interval_status == "invalid":
         status = "invalid"
-        message = (
-            baseline_errors[0] if baseline_errors else
-            loss_ceiling_snapshot_errors[0] if loss_ceiling_snapshot_errors else
-            "저장된 관찰에 시각 형식 오류가 있어요." if invalid_records else
-            "관찰일이 미래입니다. 시스템 날짜를 확인하세요." if future_dated else
-            str(interval_rows[-1].get("error") or "최신 관찰 구간을 재확인하세요.")
-        )
+        if baseline_errors:
+            message = baseline_errors[0]
+        elif loss_ceiling_snapshot_errors:
+            message = loss_ceiling_snapshot_errors[0]
+        elif instrument_eligibility_snapshot_errors:
+            message = instrument_eligibility_snapshot_errors[0]
+        elif invalid_records:
+            message = "저장된 관찰에 시각 형식 오류가 있어요."
+        elif future_dated:
+            message = "관찰일이 미래입니다. 시스템 날짜를 확인하세요."
+        else:
+            message = str(
+                interval_rows[-1].get("error") or "최신 관찰 구간을 재확인하세요."
+            )
     elif stale:
         status = "stale"
         message = (
             f"마지막 관찰 후 {latest_age_days}일이 지났어요. 현재 계좌 가치와 "
             "그 사이 외부 입·출금을 확인해 새 관찰을 남기세요."
+        )
+    elif not latest_instrument_eligibility["within_policy"]:
+        restricted_symbols = ", ".join(
+            str(row["symbol"])
+            for row in latest_instrument_eligibility["restricted_instruments"]
+        )
+        status = "instrument_ineligible"
+        message = (
+            f"현재 계좌에 장기 자산배분 적격성을 통과하지 못한 보유상품이 있어요"
+            f"({restricted_symbols}). 평가액과 손실은 계속 기록하지만 큰 비중용 연속 관찰은 "
+            "다시 시작해요."
         )
     elif not latest_allocation["within_policy"]:
         status = "allocation_deviation"
@@ -2502,8 +2639,9 @@ def analyze_account_pilot(
     ):
         status = "observing"
         message = (
-            "현재 계좌는 목표비중 범위로 돌아왔지만 이번 구간의 시작점이 범위 밖이었어요. "
-            f"다음 관찰까지 범위를 유지하면 {required_intervals}개 연속 관찰의 첫 구간이 됩니다."
+            f"{interval_rows[-1].get('adherence_error') or '이번 구간이 정책 준수 조건을 벗어났어요.'} "
+            "현재 계좌가 모든 조건으로 돌아왔더라도 이번 구간은 준수 기록에서 제외해요. "
+            f"다음 관찰까지 모든 조건을 유지하면 {required_intervals}개 연속 관찰의 첫 구간이 됩니다."
         )
     else:
         status = "observing"
@@ -2580,6 +2718,12 @@ def analyze_account_pilot(
         "effective_loss_ceiling_pct": ceiling,
         "latest_max_deviation_pct": latest_allocation["max_deviation_pct"],
         "latest_allocation_within_policy": latest_allocation["within_policy"],
+        "latest_instrument_eligibility_within_policy": (
+            latest_instrument_eligibility["within_policy"]
+        ),
+        "latest_restricted_instruments": (
+            latest_instrument_eligibility["restricted_instruments"]
+        ),
         "latest_external_cash_flows": latest_flows if isinstance(latest_flows, list) else [],
         "latest_amendment_count": (
             len(latest_amendments) if isinstance(latest_amendments, list) else 0

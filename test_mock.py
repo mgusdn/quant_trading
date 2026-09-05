@@ -814,6 +814,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["pilot"]["ineligible_instrument_observation_treatment"]
         == "retain_loss_observations_but_block_amounts"
     )
+    assert methodology["account"]["pilot"][
+        "instrument_eligibility_snapshot_required_per_observation"
+    ] is True
+    assert methodology["account"]["pilot"]["ineligible_interval_treatment"] == (
+        "exclude_from_adherence_but_retain_loss_surveillance"
+    )
     assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["response_pair_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["valid_from_and_valid_until_required"] is True
@@ -854,12 +860,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m26-")
+    assert methodology_fingerprint.startswith("m27-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c26-")
-    assert pilot_methodology_fingerprint.startswith("pm25-")
-    assert policy_fingerprint.startswith("v26-")
-    assert pilot_fingerprint.startswith("p25-")
+    assert core_methodology_fingerprint.startswith("c27-")
+    assert pilot_methodology_fingerprint.startswith("pm26-")
+    assert policy_fingerprint.startswith("v27-")
+    assert pilot_fingerprint.startswith("p26-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -6422,7 +6428,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p25-current-policy"
+    current_policy_id = "p26-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
@@ -6496,6 +6502,64 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     print("✅ portfolio: 현금흐름 분리·10% 재평가 경계·목표비중 준수·12개월 파일럿 분석 OK")
 
 
+def test_portfolio_account_pilot_excludes_ineligible_instrument_intervals():
+    policy_id = f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-eligibility-test"
+    target = {"equity": 60, "bond": 25, "gold": 10, "cash": 5}
+    common = {
+        "schema_version": 4,
+        "weights_pct": dict(target), "target_weights_pct": dict(target),
+        "max_deviation_pct": 0,
+        "declared_loss_ceiling_pct": 20,
+        "loss_budget_ceiling_pct": 20,
+        "effective_loss_ceiling_pct": 20,
+        "cash_flows_confirmed": True, "external_cash_flows": [],
+    }
+    observations = [
+        {
+            **common,
+            "recorded_at": "2026-01-01T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 10_000_000,
+            "instrument_eligibility_within_limit": False,
+            "restricted_instruments": [{
+                "symbol": "LEV2", "reason": "공식 레버리지 배수가 2배예요.",
+            }],
+        },
+        {
+            **common,
+            "recorded_at": "2026-02-01T09:00:00+09:00",
+            "policy_fingerprint": policy_id,
+            "total_value_krw": 9_000_000,
+            "instrument_eligibility_within_limit": True,
+            "restricted_instruments": [],
+        },
+    ]
+    result = portfolio.analyze_account_pilot(
+        observations, policy_id, required_intervals=1, as_of=date(2026, 2, 1),
+    )
+    assert result["status"] == "observing"
+    assert result["valid_intervals"] == 1
+    assert result["allocation_adherent_intervals"] == 0
+    assert result["measurement_qualified_intervals"] == 0
+    assert result["loss_surveillance_intervals"] == 1
+    assert result["max_drawdown_pct"] == 10
+    assert result["intervals"][0]["policy_adherent"] is False
+    assert result["intervals"][0]["start_instrument_eligibility_within_policy"] is False
+    assert "구간 시작 계좌에 부적격" in result["message"]
+    assert result["latest_instrument_eligibility_within_policy"] is True
+
+    missing_snapshot = [{
+        key: value for key, value in observations[0].items()
+        if key not in {"instrument_eligibility_within_limit", "restricted_instruments"}
+    }]
+    invalid = portfolio.analyze_account_pilot(
+        missing_snapshot, policy_id, as_of=date(2026, 1, 1),
+    )
+    assert invalid["status"] == "invalid"
+    assert "상품 적격성 스냅샷" in invalid["message"]
+    print("✅ portfolio 실계좌 파일럿: 부적격 상품 구간은 준수 제외·손실 감시 보존 OK")
+
+
 
 
 if __name__ == "__main__":
@@ -6542,6 +6606,7 @@ if __name__ == "__main__":
     test_portfolio_account_scope_guard_requires_same_analysis_principal()
     test_portfolio_account_reference_loss_guard_rechecks_actual_principal()
     test_portfolio_account_pilot_separates_cash_flows_and_policy_periods()
+    test_portfolio_account_pilot_excludes_ineligible_instrument_intervals()
     test_sma()
     test_ma_crossover_round_trip()
     test_ma_crossover_fees_and_slippage_reduce_return()

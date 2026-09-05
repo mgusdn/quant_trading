@@ -42,6 +42,7 @@ const ACCOUNT_PILOT_LABEL = {
   stale: "관찰 지연",
   invalid: "기록 재확인",
   allocation_deviation: "목표비중 이탈",
+  instrument_ineligible: "보유상품 부적격",
   large_cash_flow_unvalued: "큰 입·출금 재평가 필요",
   loss_limit_exceeded: "손실 기준 초과",
 }
@@ -2258,6 +2259,17 @@ export function PortfolioPage() {
                         : ""}
                     </small>
                   )}
+                  {plan.account_pilot.latest_instrument_eligibility_within_policy === false && (
+                    <div className="surface-note warning-note">
+                      <span className="surface-note-dot" />
+                      <span>
+                        이 관찰은 상품 적격성 미통과로 준수 월수에서 제외됩니다.
+                        {plan.account_pilot.latest_restricted_instruments.length > 0
+                          ? ` 대상 ${plan.account_pilot.latest_restricted_instruments.map((item) => item.symbol).join(", ")}.`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
                   {plan.account_pilot.current_policy_loss_breach && (
                     <div className="surface-note warning-note" style={{ marginTop: 8 }}>
                       <span className="surface-note-dot" />
@@ -2322,7 +2334,7 @@ export function PortfolioPage() {
                     > plan.account_pilot.measurement_qualified_intervals && (
                     <small className="hint account-pilot-limit">
                       정책 준수 성과 {plan.account_pilot.measurement_qualified_intervals}구간과 별도로,
-                      목표비중 이탈 구간을 포함한 손실감시 {plan.account_pilot.loss_surveillance_intervals}구간을 보존해요.
+                      목표비중 이탈·상품 부적격 구간을 포함한 손실감시 {plan.account_pilot.loss_surveillance_intervals}구간을 보존해요.
                     </small>
                   )}
                   {plan.account_pilot.latest_gross_cash_flow_pct !== null && (

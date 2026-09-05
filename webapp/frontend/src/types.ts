@@ -631,6 +631,16 @@ export interface PortfolioAccountObservation {
   weights_pct: Record<AssetClass, number>
   target_weights_pct: Record<AssetClass, number>
   max_deviation_pct: number
+  instrument_eligibility_within_limit?: boolean
+  restricted_instruments?: Array<{
+    symbol: string
+    reason: string
+    security_type?: string | null
+    status?: string | null
+    market?: string | null
+    leverage_factor?: number | null
+    active_warning_types?: string[]
+  }>
   declared_loss_ceiling_pct?: number | null
   loss_budget_ceiling_pct?: number | null
   effective_loss_ceiling_pct?: number | null
@@ -667,6 +677,10 @@ export interface PortfolioAccountPilotInterval {
   policy_adherent: boolean
   start_max_deviation_pct: number | null
   end_max_deviation_pct: number | null
+  start_instrument_eligibility_within_policy: boolean
+  end_instrument_eligibility_within_policy: boolean
+  start_restricted_instruments: Array<{ symbol: string, reason: string }>
+  end_restricted_instruments: Array<{ symbol: string, reason: string }>
   adherence_error: string | null
   recorded_loss_ceiling_pct_start: number | null
   recorded_loss_ceiling_pct_end: number | null
@@ -674,7 +688,7 @@ export interface PortfolioAccountPilotInterval {
 }
 
 export interface PortfolioAccountPilot {
-  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "large_cash_flow_unvalued" | "loss_limit_exceeded"
+  status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "instrument_ineligible" | "large_cash_flow_unvalued" | "loss_limit_exceeded"
   policy_fingerprint: string
   meets_large_allocation_standard: boolean
   required_intervals: number
@@ -683,6 +697,7 @@ export interface PortfolioAccountPilot {
   maximum_interval_days: number
   maximum_target_deviation_pct: number
   large_cash_flow_pct: number
+  instrument_eligibility_snapshot_required: boolean
   stored_observations: number
   current_policy_observations: number
   excluded_policy_observations: number
@@ -744,6 +759,8 @@ export interface PortfolioAccountPilot {
   effective_loss_ceiling_pct: number | null
   latest_max_deviation_pct: number | null
   latest_allocation_within_policy: boolean | null
+  latest_instrument_eligibility_within_policy: boolean | null
+  latest_restricted_instruments: Array<{ symbol: string, reason: string }>
   latest_external_cash_flows: PortfolioAccountCashFlow[]
   latest_amendment_count: number
   latest_gross_cash_flow_pct: number | null
