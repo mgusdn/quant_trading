@@ -2210,7 +2210,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm27-")
+    assert body["methodology_fingerprint"].startswith("pm28-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -3080,7 +3080,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m29-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m30-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -4124,7 +4124,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 22
+    assert concentrated_gate["checks_passed"] == 21
     assert concentrated_gate["checks_total"] == 24
     assert concentrated_checks["account_connection"] == "passed"
     assert concentrated_checks["account_scope"] == "passed"
@@ -4132,6 +4132,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert concentrated_checks["account_reference_loss"] == "passed"
     assert concentrated_checks["account_current_loss"] == "passed"
     assert concentrated_checks["account_classification"] == "passed"
+    assert concentrated_checks["account_instrument_eligibility"] == "blocked"
     assert concentrated_checks["account_concentration"] == "blocked"
     assert concentrated_body["account"]["concentration_guard"]["status"] == "over_limit"
     assert concentrated_body["entry_plan_comparison"]["status"] == "locked"

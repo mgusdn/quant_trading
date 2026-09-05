@@ -552,6 +552,15 @@ export interface PortfolioAccountAnalysis {
   instrument_eligibility_guard?: {
     status: "within_limit" | "blocked" | "not_required"
     within_limit: boolean
+    satellite_total_pct: number
+    satellite_limit_pct: number
+    satellite_positions: Array<{
+      symbol: string
+      name?: string | null
+      security_type?: string | null
+      value_krw: number
+      portfolio_pct: number
+    }>
     restricted_holdings: Array<{
       symbol: string
       name?: string | null

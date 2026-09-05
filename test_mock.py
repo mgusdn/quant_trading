@@ -810,10 +810,15 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["classification"]["instrument_eligibility"]
         == (
             "active_non_suspended_non_liquidation_unleveraged_no_blocking_warning_and_"
-            "registered_or_satellite_unregistered_fund_required"
+            "registered_core_or_aggregate_satellite_limit_required"
         )
     )
-    assert methodology["account"]["classification"]["unregistered_fund_limit_pct"] == 10
+    assert (
+        methodology["account"]["classification"][
+            "non_registry_satellite_total_limit_pct"
+        ]
+        == 10
+    )
     assert methodology["instrument_registry"] == {
         "review_months": 3,
         "all_examples_required_for_amounts": True,
@@ -871,12 +876,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m29-")
+    assert methodology_fingerprint.startswith("m30-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c29-")
-    assert pilot_methodology_fingerprint.startswith("pm27-")
-    assert policy_fingerprint.startswith("v29-")
-    assert pilot_fingerprint.startswith("p27-")
+    assert core_methodology_fingerprint.startswith("c30-")
+    assert pilot_methodology_fingerprint.startswith("pm28-")
+    assert policy_fingerprint.startswith("v30-")
+    assert pilot_fingerprint.startswith("p28-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -3037,8 +3042,8 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert missing_summary["actionable"] is False
 
     eligible_reference = portfolio.build_security_reference_map([{
-        "symbol": "005930", "securityType": "STOCK", "status": "ACTIVE",
-        "market": "KOSPI", "currency": "KRW", "leverageFactor": None,
+        "symbol": "379800", "securityType": "ETF", "status": "ACTIVE",
+        "market": "KOSPI", "currency": "KRW", "leverageFactor": "1",
         "koreanMarketDetail": {
             "liquidationTrading": False, "krxTradingSuspended": False,
             "nxtSupported": False, "nxtTradingSuspended": None,
@@ -3047,7 +3052,7 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
         "activeWarnings": [],
     }])
     eligible = portfolio.analyze_account(
-        [{"symbol": "005930", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        [{"symbol": "379800", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
         0, 0, None,
         {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
         security_types=eligible_reference,
@@ -3088,6 +3093,45 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert satellite_boundary["instrument_eligibility_guard"]["status"] == "within_limit"
     assert satellite_boundary["actionable"] is True
+
+    diversified_only_by_row_count = portfolio.analyze_account(
+        [
+            {"symbol": "AAPL", "quantity": "6", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "MSFT", "quantity": "6", "lastPrice": "1", "currency": "KRW"},
+        ],
+        88, 0, None,
+        {"equity": 12.0, "bond": 0.0, "gold": 0.0, "cash": 88.0},
+        security_types={
+            "AAPL": _security_reference("STOCK"),
+            "MSFT": _security_reference("STOCK"),
+        },
+        require_security_metadata=True,
+    )
+    aggregate_guard = diversified_only_by_row_count["instrument_eligibility_guard"]
+    assert diversified_only_by_row_count["concentration_guard"]["status"] == "within_limit"
+    assert aggregate_guard["status"] == "blocked"
+    assert aggregate_guard["satellite_total_pct"] == 12
+    assert {row["symbol"] for row in aggregate_guard["satellite_positions"]} == {
+        "AAPL", "MSFT",
+    }
+    assert diversified_only_by_row_count["actionable"] is False
+
+    aggregate_boundary = portfolio.analyze_account(
+        [
+            {"symbol": "AAPL", "quantity": "5", "lastPrice": "1", "currency": "KRW"},
+            {"symbol": "MSFT", "quantity": "5", "lastPrice": "1", "currency": "KRW"},
+        ],
+        90, 0, None,
+        {"equity": 10.0, "bond": 0.0, "gold": 0.0, "cash": 90.0},
+        security_types={
+            "AAPL": _security_reference("STOCK"),
+            "MSFT": _security_reference("STOCK"),
+        },
+        require_security_metadata=True,
+    )
+    assert aggregate_boundary["instrument_eligibility_guard"]["status"] == "within_limit"
+    assert aggregate_boundary["instrument_eligibility_guard"]["satellite_total_pct"] == 10
+    assert aggregate_boundary["actionable"] is True
 
     investment_warning = portfolio.analyze_account(
         [{"symbol": "WARN", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
@@ -3143,9 +3187,9 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     assert "상장 시장이 누락" in missing_market["instrument_eligibility_guard"]["message"]
 
     transient_vi = portfolio.analyze_account(
-        [{"symbol": "VI", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
-        0, 0, None,
-        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        [{"symbol": "VI", "quantity": "1", "lastPrice": "10", "currency": "KRW"}],
+        90, 0, None,
+        {"equity": 10.0, "bond": 0.0, "gold": 0.0, "cash": 90.0},
         security_types={
             "VI": _security_reference(
                 "STOCK", market_name="KOSPI", active_warning_types=("VI_STATIC",),
@@ -3437,8 +3481,10 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     statuses = {row["id"]: row["status"] for row in blocked["criteria"]}
     assert blocked["status"] == "blocked" and blocked["can_consider_large_allocation"] is False
     assert statuses["account_classification"] == "passed"
+    assert statuses["account_instrument_eligibility"] == "blocked"
     assert statuses["account_concentration"] == "blocked"
-    assert "AAPL 80.0%" in blocked["next_action"]
+    assert "위성자산 합계" in blocked["next_action"]
+    assert "AAPL 80.0%" in concentrated["concentration_guard"]["message"]
 
     unknown = portfolio.analyze_account(
         [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
@@ -6525,7 +6571,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p27-current-policy"
+    current_policy_id = "p28-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

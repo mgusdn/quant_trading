@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 29
+OPERATING_POLICY_VERSION = 30
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,8 +51,8 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 27
-UNREGISTERED_FUND_LIMIT_PCT = 10.0
+ACCOUNT_PILOT_POLICY_VERSION = 28
+NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT = 10.0
 INSTRUMENT_REGISTRY_REVIEW_MONTHS = 3
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
     "VI_STATIC", "VI_DYNAMIC", "VI_STATIC_AND_DYNAMIC",
@@ -1068,9 +1068,11 @@ def account_pilot_methodology() -> dict[str, Any]:
         "missing_security_type_treatment": "unclassified_and_blocked",
         "instrument_eligibility": (
             "active_non_suspended_non_liquidation_unleveraged_no_blocking_warning_and_"
-            "registered_or_satellite_unregistered_fund_required"
+            "registered_core_or_aggregate_satellite_limit_required"
         ),
-        "unregistered_fund_limit_pct": UNREGISTERED_FUND_LIMIT_PCT,
+        "non_registry_satellite_total_limit_pct": (
+            NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT
+        ),
         "blocking_active_warning_policy": "all_except_transient_vi",
         "ineligible_instrument_observation_treatment": "retain_loss_observations_but_block_amounts",
         "instrument_eligibility_snapshot_required_per_observation": True,
@@ -1241,9 +1243,11 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "missing_security_type_treatment": "unclassified_and_blocked",
                 "instrument_eligibility": (
                     "active_non_suspended_non_liquidation_unleveraged_no_blocking_warning_and_"
-                    "registered_or_satellite_unregistered_fund_required"
+                    "registered_core_or_aggregate_satellite_limit_required"
                 ),
-                "unregistered_fund_limit_pct": UNREGISTERED_FUND_LIMIT_PCT,
+                "non_registry_satellite_total_limit_pct": (
+                    NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT
+                ),
                 "blocking_active_warning_policy": "all_except_transient_vi",
                 "ineligible_instrument_observation_treatment": (
                     "retain_loss_observations_but_block_amounts"
@@ -8124,40 +8128,61 @@ def analyze_account(
     values["cash"] += cash_value
     total_value = total_known + cash_value
 
-    if require_security_metadata and total_value > 0:
-        for position in positions_by_symbol.values():
-            security_type = str(position["security_type"] or "").upper()
-            if (
-                security_type not in {"ETF", "FOREIGN_ETF", "ETN"}
-                or position["symbol"] in INSTRUMENT_ASSET_CLASS
-            ):
-                continue
-            portfolio_pct = position["value_krw"] / total_value * 100
-            if portfolio_pct <= UNREGISTERED_FUND_LIMIT_PCT + 1e-9:
-                continue
-            symbol = str(position["symbol"])
+    satellite_positions = []
+    if total_value > 0:
+        satellite_positions = [
+            {
+                "symbol": str(position["symbol"]),
+                "name": position.get("name"),
+                "security_type": str(position["security_type"] or "").upper() or None,
+                "value_krw": position["value_krw"],
+                "portfolio_pct": round(position["value_krw"] / total_value * 100, 6),
+            }
+            for position in positions_by_symbol.values()
+            if position["symbol"] not in INSTRUMENT_ASSET_CLASS
+        ]
+        satellite_positions.sort(
+            key=lambda row: (-float(row["portfolio_pct"]), str(row["symbol"])),
+        )
+    satellite_total_value = sum(
+        float(row["value_krw"]) for row in satellite_positions
+    )
+    satellite_total_pct = (
+        satellite_total_value / total_value * 100 if total_value > 0 else 0.0
+    )
+    satellite_over_limit = (
+        satellite_total_pct > NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT + 1e-9
+    )
+
+    if require_security_metadata and satellite_over_limit:
+        for satellite in satellite_positions:
+            symbol = str(satellite["symbol"])
             if symbol in restricted_by_symbol:
                 continue
             reference = security_types.get(symbol)
             reference = reference if isinstance(reference, dict) else {}
+            raw_leverage = reference.get("leverage_factor")
+            try:
+                leverage_factor = (
+                    float(raw_leverage) if raw_leverage is not None else None
+                )
+            except (TypeError, ValueError):
+                leverage_factor = None
             restricted_by_symbol[symbol] = {
                 "symbol": symbol,
-                "name": position.get("name"),
-                "security_type": security_type,
+                "name": satellite.get("name"),
+                "security_type": satellite.get("security_type"),
                 "status": str(reference.get("status") or "").upper() or None,
                 "market": str(reference.get("market") or "").upper() or None,
-                "leverage_factor": (
-                    float(reference["leverage_factor"])
-                    if reference.get("leverage_factor") is not None else None
-                ),
+                "leverage_factor": leverage_factor,
                 "active_warning_types": list(
                     reference.get("active_warning_types") or []
                 ),
-                "portfolio_pct": round(portfolio_pct, 6),
+                "portfolio_pct": satellite["portfolio_pct"],
                 "reason": (
-                    f"검증 레지스트리에 없는 ETF·ETN 비중이 {portfolio_pct:.1f}%로 "
-                    f"위성 한도 {UNREGISTERED_FUND_LIMIT_PCT:g}%를 넘지만 상품 내부 분산 "
-                    "품질을 확인할 근거가 없어요."
+                    f"고정 검증 레지스트리 밖 위성자산 합계가 "
+                    f"{satellite_total_pct:.1f}%로 {NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT:g}% "
+                    f"한도를 넘었어요(이 상품 {float(satellite['portfolio_pct']):.1f}%)."
                 ),
             }
 
@@ -8169,6 +8194,9 @@ def analyze_account(
             "status": "not_required",
             "within_limit": True,
             "restricted_holdings": [],
+            "satellite_total_pct": round(satellite_total_pct, 6),
+            "satellite_limit_pct": NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT,
+            "satellite_positions": satellite_positions,
             "message": "호환 분석에서는 현재 공식 상품상태 검사를 요청하지 않았어요.",
         }
     elif restricted_holdings:
@@ -8179,6 +8207,9 @@ def analyze_account(
             "status": "blocked",
             "within_limit": False,
             "restricted_holdings": restricted_holdings,
+            "satellite_total_pct": round(satellite_total_pct, 6),
+            "satellite_limit_pct": NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT,
+            "satellite_positions": satellite_positions,
             "message": (
                 f"장기 자산배분에 바로 포함할 수 없는 보유상품이 있어요: {restricted_summary} "
                 "평가액과 손실 기록은 보존하지만 신규 투입·리밸런싱 금액은 만들지 않아요."
@@ -8189,9 +8220,13 @@ def analyze_account(
             "status": "within_limit",
             "within_limit": True,
             "restricted_holdings": [],
+            "satellite_total_pct": round(satellite_total_pct, 6),
+            "satellite_limit_pct": NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT,
+            "satellite_positions": satellite_positions,
             "message": (
                 "현재 공식 종목정보에서 상장·거래 상태, 국내 활성 매수 유의사항, "
-                "ETF·ETN 레버리지 배수와 미등록 펀드 위성 한도를 확인했어요. "
+                f"ETF·ETN 레버리지 배수와 레지스트리 밖 위성자산 "
+                f"합계 {NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT:g}% 한도를 확인했어요. "
                 "미국 종목의 장중 일시 거래중단과 ETF 내부 분산 변화는 이 정보만으로 "
                 "확인할 수 없어요."
             ),

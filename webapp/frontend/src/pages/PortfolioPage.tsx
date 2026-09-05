@@ -2217,7 +2217,12 @@ export function PortfolioPage() {
                   <div className={`surface-note ${plan.account.instrument_eligibility_guard.within_limit ? "" : "warning-note"}`}
                     style={{ marginBottom: 10 }}>
                     <span className="surface-note-dot" />
-                    <span><strong>보유상품 적격성:</strong> {plan.account.instrument_eligibility_guard.message}</span>
+                    <span><strong>보유상품 적격성:</strong> {plan.account.instrument_eligibility_guard.message}
+                      <small style={{ display: "block", marginTop: 4 }}>
+                        레지스트리 밖 위성자산 합계 {plan.account.instrument_eligibility_guard.satellite_total_pct.toFixed(1)}%
+                        {" / 한도 "}{plan.account.instrument_eligibility_guard.satellite_limit_pct.toFixed(1)}%
+                      </small>
+                    </span>
                   </div>
                 )}
                 <div id="account-pilot" className={`account-pilot ${plan.account_pilot.status}`}>
