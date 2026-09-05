@@ -324,6 +324,10 @@ export interface PortfolioProfile {
 }
 
 export interface PortfolioReviewRecord {
+  schema_version?: number
+  record_integrity_version?: number
+  data_source?: string
+  record_sha256?: string
   reviewed_at: string
   no_impulse_trades: boolean
   protected_funds_untouched: boolean
@@ -956,7 +960,15 @@ export interface PortfolioAdherence {
   policy_records: number
   baseline_recorded_at: string | null
   stored_reviews: number
+  usable_reviews: number
   excluded_policy_reviews: number
+  record_integrity_required: boolean
+  record_integrity_version: number
+  record_schema_version: number
+  record_integrity_checked_records: number
+  record_integrity_verified_records: number
+  record_integrity_error_records: number
+  record_integrity_boundary: string
   policy_fingerprint: string | null
   message: string
 }

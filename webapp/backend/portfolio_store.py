@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from private_json_store import private_json_lock, read_private_json, write_private_json
+from toss import portfolio
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_profile.json"
@@ -108,6 +109,28 @@ def apply_review(
     raw_history = updated.get("review_history", [])
     if not isinstance(raw_history, list) or any(not isinstance(row, dict) for row in raw_history):
         raise ValueError("저장된 분기 점검 이력 형식이 올바르지 않아요.")
+    for row in raw_history:
+        required = portfolio.operating_review_integrity_required(row)
+        verification = portfolio.verify_operating_review_record(
+            row, required=required,
+        )
+        if not verification["valid"]:
+            raise ValueError(
+                "저장된 분기 점검 기록의 무결성이 맞지 않아 새 점검을 추가하지 않아요. "
+                + str(verification["error"])
+            )
+    if policy_fingerprint is not None:
+        record.update({
+            "schema_version": portfolio.OPERATING_REVIEW_SCHEMA_VERSION,
+            "record_integrity_version": portfolio.OPERATING_REVIEW_INTEGRITY_VERSION,
+            "data_source": "portfolio_review_endpoint",
+        })
+        record["record_sha256"] = portfolio.operating_review_record_sha256(record)
+        verification = portfolio.verify_operating_review_record(
+            record, required=True,
+        )
+        if not verification["valid"]:
+            raise ValueError(str(verification["error"]))
     history = [
         row for row in raw_history
         if str(row.get("reviewed_at")) != reviewed_at

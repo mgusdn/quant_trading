@@ -1349,6 +1349,31 @@ def _signed_cash_flow_valuation(valuation: dict) -> dict:
     return signed
 
 
+def _signed_operating_review(review: dict, policy_fingerprint: str) -> dict:
+    baseline_only = bool(review.get("baseline_only"))
+    rules_followed = bool(review.get("rules_followed"))
+    signed = {
+        "schema_version": portfolio.OPERATING_REVIEW_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.OPERATING_REVIEW_INTEGRITY_VERSION,
+        "data_source": "portfolio_review_endpoint",
+        "reviewed_at": review["reviewed_at"],
+        "no_impulse_trades": review.get(
+            "no_impulse_trades", baseline_only or rules_followed,
+        ),
+        "protected_funds_untouched": review.get(
+            "protected_funds_untouched", True,
+        ),
+        "allocation_based_decisions": review.get(
+            "allocation_based_decisions", True,
+        ),
+        "rules_followed": rules_followed,
+        "baseline_only": baseline_only,
+        "policy_fingerprint": policy_fingerprint,
+    }
+    signed["record_sha256"] = portfolio.operating_review_record_sha256(signed)
+    return signed
+
+
 def _official_holdings(payload):
     """테스트 보유자산을 토스 공식 평가액·손익 합계 형식으로 보강한다."""
     totals = {"krw": 0.0, "usd": 0.0}
@@ -2487,6 +2512,7 @@ def test_portfolio_store_round_trip_and_review_date():
                 assert "분기 점검" in str(error)
         assert portfolio_store.load(path) == saved
 
+        test_policy_fingerprint = f"v1-{'a' * 64}"
         reviewed = portfolio_store.mark_reviewed(
             "2026-09-04", path,
             adherence={
@@ -2504,13 +2530,16 @@ def test_portfolio_store_round_trip_and_review_date():
                 "protected_funds_untouched": True,
                 "allocation_based_decisions": True,
             },
-            policy_fingerprint="v1-test-policy",
+            policy_fingerprint=test_policy_fingerprint,
             baseline_only=True,
         )
         assert len(reviewed["review_history"]) == 1
         assert reviewed["review_history"][0]["rules_followed"] is False
         assert reviewed["review_history"][0]["baseline_only"] is True
-        assert reviewed["review_history"][0]["policy_fingerprint"] == "v1-test-policy"
+        assert reviewed["review_history"][0]["policy_fingerprint"] == test_policy_fingerprint
+        assert portfolio.verify_operating_review_record(
+            reviewed["review_history"][0], required=True,
+        )["valid"] is True
         assert portfolio_store.load(path)["last_reviewed_at"] == "2026-09-04"
         reviewed = portfolio_store.mark_reviewed(
             "2026-12-04", path,
@@ -2519,7 +2548,7 @@ def test_portfolio_store_round_trip_and_review_date():
                 "protected_funds_untouched": True,
                 "allocation_based_decisions": True,
             },
-            policy_fingerprint="v1-test-policy",
+            policy_fingerprint=test_policy_fingerprint,
         )
         assert reviewed["review_history"][-1]["rules_followed"] is False
         assert reviewed["last_reviewed_at"] == "2026-12-04"
@@ -2532,12 +2561,30 @@ def test_portfolio_store_round_trip_and_review_date():
                     "protected_funds_untouched": True,
                     "allocation_based_decisions": True,
                 },
-                policy_fingerprint="v1-test-policy", baseline_only=True,
+                policy_fingerprint=test_policy_fingerprint, baseline_only=True,
             )
             raise AssertionError("확인하지 않은 규칙이 있는 시작 기준점은 거부해야 해요")
         except ValueError as error:
             assert "모두 확인" in str(error)
         assert portfolio_store.load(path) == before_rejected
+
+        damaged_profile = portfolio_store.load(path)
+        assert damaged_profile is not None
+        damaged_profile["review_history"][0]["no_impulse_trades"] = False
+        portfolio_store.save(damaged_profile, path)
+        try:
+            portfolio_store.mark_reviewed(
+                "2027-03-04", path,
+                adherence={
+                    "no_impulse_trades": True,
+                    "protected_funds_untouched": True,
+                    "allocation_based_decisions": True,
+                },
+                policy_fingerprint=test_policy_fingerprint,
+            )
+            raise AssertionError("손상된 점검 뒤에 새 기록을 추가하면 안 돼요")
+        except ValueError as error:
+            assert "무결성" in str(error)
 
         concurrent_path = Path(td) / "profile-concurrent.json"
         concurrent_profile = {
@@ -2569,11 +2616,13 @@ def test_portfolio_store_round_trip_and_review_date():
                 replacement, concurrent_path,
             )
 
+        concurrent_policy_fingerprint = f"v14-{'b' * 64}"
+
         def append_review(index):
             return portfolio_store.mark_reviewed(
                 review_dates[index], concurrent_path,
                 adherence=checks,
-                policy_fingerprint="v14-concurrent-policy",
+                policy_fingerprint=concurrent_policy_fingerprint,
             )
 
         operations = [
@@ -2963,15 +3012,11 @@ def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
     previous["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(previous)
     profile = _portfolio_profile(evidence_revision=0)
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
-    profile["review_history"] = [{
+    profile["review_history"] = [_signed_operating_review({
         "reviewed_at": "2026-07-01",
-        "no_impulse_trades": True,
-        "protected_funds_untouched": True,
-        "allocation_based_decisions": True,
         "rules_followed": False,
         "baseline_only": True,
-        "policy_fingerprint": policy_fingerprint,
-    }]
+    }, policy_fingerprint)]
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -3299,7 +3344,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m38-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m39-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3868,14 +3913,20 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         planned_lump_sum_krw=2_000_000,
     )
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "aggressive")
-    profile["review_history"] = [{
-        "reviewed_at": "2025-07-01", "rules_followed": False,
-        "baseline_only": True, "policy_fingerprint": policy_fingerprint,
-    }, *[
-        {"reviewed_at": reviewed_at, "rules_followed": True,
-         "policy_fingerprint": policy_fingerprint}
-        for reviewed_at in ("2025-10-01", "2026-01-01", "2026-04-01", "2026-07-01")
-    ]]
+    profile["review_history"] = [
+        _signed_operating_review({
+            "reviewed_at": "2025-07-01", "rules_followed": False,
+            "baseline_only": True,
+        }, policy_fingerprint),
+        *[
+            _signed_operating_review({
+                "reviewed_at": reviewed_at, "rules_followed": True,
+            }, policy_fingerprint)
+            for reviewed_at in (
+                "2025-10-01", "2026-01-01", "2026-04-01", "2026-07-01",
+            )
+        ],
+    ]
     profile["last_reviewed_at"] = "2026-07-01"
     evidence = {
         "source_name": "관측형 안정 경로", "return_currency": "KRW",
@@ -3932,6 +3983,9 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert gate["current_review_streak"] == gate["required_review_streak"] == 4
     assert response.json()["adherence"]["baseline_recorded_at"] == "2025-07-01"
     assert response.json()["adherence"]["completed_reviews"] == 4
+    assert response.json()["adherence"]["record_integrity_checked_records"] == 5
+    assert response.json()["adherence"]["record_integrity_verified_records"] == 5
+    assert response.json()["adherence"]["record_integrity_error_records"] == 0
     assert response.json()["historical_evidence"]["goal_history"]["status"] == "evaluated"
     assert response.json()["historical_evidence"]["goal_history"]["missed_windows"] == 0
     assert response.json()["historical_evidence"]["goal_history"]["cost_headroom_passed"] is True
@@ -3944,6 +3998,28 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert entry["cash_check_status"] == "not_checked"
     assert "현재 계좌 조회가 필요" in entry["message"]
     assert "보장하지 않" in gate["guarantee_boundary"]
+    create_order.assert_not_called()
+
+    damaged_profile = json.loads(json.dumps(profile))
+    damaged_profile["review_history"][-1]["no_impulse_trades"] = False
+    with mock.patch.object(portfolio_store, "load", return_value=damaged_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        damaged_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert damaged_response.status_code == 200, damaged_response.text
+    damaged_body = damaged_response.json()
+    damaged_checks = {
+        row["id"]: row["status"]
+        for row in damaged_body["large_allocation_readiness"]["criteria"]
+    }
+    assert damaged_body["adherence"]["record_integrity_error_records"] == 1
+    assert damaged_body["adherence"]["completed_reviews"] == 3
+    assert damaged_checks["behavior_record"] == "blocked"
+    assert damaged_body["large_allocation_readiness"]["status"] == "blocked"
+    assert damaged_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -4678,8 +4754,9 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     current_fingerprint = portfolio.operating_policy_fingerprint(profile, "aggressive")
     assert old_fingerprint != current_fingerprint
     profile["review_history"] = [
-        {"reviewed_at": reviewed_at, "rules_followed": True,
-         "policy_fingerprint": old_fingerprint}
+        _signed_operating_review({
+            "reviewed_at": reviewed_at, "rules_followed": True,
+        }, old_fingerprint)
         for reviewed_at in ("2025-10-01", "2026-01-01", "2026-04-01", "2026-07-01")
     ]
     profile["last_reviewed_at"] = "2026-07-01"
@@ -4952,12 +5029,22 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     assert reviewed.json()["profile"]["review_history"][0]["no_impulse_trades"] is True
     assert reviewed.json()["profile"]["review_history"][0]["policy_fingerprint"] == policy_fingerprint
     assert reviewed.json()["profile"]["review_history"][0]["baseline_only"] is True
+    assert reviewed.json()["profile"]["review_history"][0]["schema_version"] == 1
+    assert reviewed.json()["profile"]["review_history"][0]["record_integrity_version"] == 1
+    assert (
+        reviewed.json()["profile"]["review_history"][0]["data_source"]
+        == "portfolio_review_endpoint"
+    )
+    assert portfolio.verify_operating_review_record(
+        reviewed.json()["profile"]["review_history"][0], required=True,
+    )["valid"] is True
     assert reviewed.json()["review"]["last_reviewed_at"] is not None
     assert reviewed.json()["adherence"]["current_streak"] == 0
     assert reviewed.json()["adherence"]["policy_records"] == 1
     assert reviewed.json()["adherence"]["completed_reviews"] == 0
     assert reviewed.json()["adherence"]["baseline_recorded_at"] == date.today().isoformat()
     assert reviewed.json()["adherence"]["excluded_policy_reviews"] == 0
+    assert reviewed.json()["adherence"]["record_integrity_verified_records"] == 1
     print("✅ 포트폴리오 시장 수동 갱신 + 분기 점검 완료 기록 OK")
 
 
@@ -4985,10 +5072,10 @@ def test_portfolio_review_endpoint_requires_explicit_boolean_checks():
 def test_portfolio_review_endpoint_rejects_records_before_next_quarter():
     profile = _portfolio_profile()
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
-    profile["review_history"] = [{
+    profile["review_history"] = [_signed_operating_review({
         "reviewed_at": "2026-09-04", "rules_followed": False,
-        "baseline_only": True, "policy_fingerprint": policy_fingerprint,
-    }]
+        "baseline_only": True,
+    }, policy_fingerprint)]
     profile["last_reviewed_at"] = "2026-09-04"
     with mock.patch.object(
         portfolio_store, "update_profile",

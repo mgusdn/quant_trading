@@ -393,6 +393,32 @@ def _portfolio_profile(**overrides):
     return value
 
 
+def _signed_operating_review(review, policy_fingerprint):
+    """현재 서버가 저장하는 분기 점검 보호 형식 테스트 도우미."""
+    baseline_only = bool(review.get("baseline_only"))
+    rules_followed = bool(review.get("rules_followed"))
+    signed = {
+        "schema_version": portfolio.OPERATING_REVIEW_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.OPERATING_REVIEW_INTEGRITY_VERSION,
+        "data_source": "portfolio_review_endpoint",
+        "reviewed_at": review["reviewed_at"],
+        "no_impulse_trades": review.get(
+            "no_impulse_trades", baseline_only or rules_followed,
+        ),
+        "protected_funds_untouched": review.get(
+            "protected_funds_untouched", True,
+        ),
+        "allocation_based_decisions": review.get(
+            "allocation_based_decisions", True,
+        ),
+        "rules_followed": rules_followed,
+        "baseline_only": baseline_only,
+        "policy_fingerprint": policy_fingerprint,
+    }
+    signed["record_sha256"] = portfolio.operating_review_record_sha256(signed)
+    return signed
+
+
 def _security_reference(
     security_type: str,
     *,
@@ -739,6 +765,16 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "mismatch_treatment": "exclude_from_linking_and_block_all_amount_suggestions",
         "checksum_is_signature": False,
     }
+    assert methodology["behavior"]["review_schema_version"] == 1
+    assert methodology["behavior"]["review_integrity"] == {
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_review_except_record_sha256",
+        "source": "portfolio_review_endpoint",
+        "required_for_current_policy": True,
+        "mismatch_treatment": "exclude_from_adherence_and_block_large_allocation",
+        "checksum_is_signature": False,
+    }
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
     assert methodology["account"]["pilot"]["large_cash_flow_readiness_treatment"] == (
         "reset_streak_even_when_cash_flow_time_valued"
@@ -947,11 +983,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m38-")
+    assert methodology_fingerprint.startswith("m39-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c38-")
+    assert core_methodology_fingerprint.startswith("c39-")
     assert pilot_methodology_fingerprint.startswith("pm31-")
-    assert policy_fingerprint.startswith("v38-")
+    assert policy_fingerprint.startswith("v39-")
     assert pilot_fingerprint.startswith("p31-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -1070,23 +1106,35 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "completed_reviews": 3, "followed_reviews": 2, "current_streak": 1,
         "quarterly_streak": 1, "latest_reviewed_at": "2026-07-01",
         "policy_records": 3, "baseline_recorded_at": None,
-        "stored_reviews": 3, "excluded_policy_reviews": 0,
+        "stored_reviews": 3, "usable_reviews": 3, "excluded_policy_reviews": 0,
+        "record_integrity_required": False,
+        "record_integrity_version": 1, "record_schema_version": 1,
+        "record_integrity_checked_records": 0,
+        "record_integrity_verified_records": 0,
+        "record_integrity_error_records": 0,
+        "record_integrity_boundary": (
+            "각 점검의 전체 내용 체크섬으로 API 밖 수정과 우발적 손상을 탐지해요. "
+            "비밀키 전자서명이 아니므로 작성자 신원이나 수익·안전성을 인증하지는 않아요."
+        ),
         "policy_fingerprint": None,
         "message": "최근 1개 연속 분기에서 운용 규칙을 지켰어요. 이 기록이 예측보다 믿을 만한 근거예요.",
     }
     scoped = portfolio.summarize_adherence([
         {"reviewed_at": "2026-01-01", "rules_followed": True},
-        {"reviewed_at": "2026-04-01", "rules_followed": True,
-         "policy_fingerprint": policy_fingerprint},
-        {"reviewed_at": "2026-07-01", "rules_followed": True,
-         "policy_fingerprint": policy_fingerprint},
+        _signed_operating_review({
+            "reviewed_at": "2026-04-01", "rules_followed": True,
+        }, policy_fingerprint),
+        _signed_operating_review({
+            "reviewed_at": "2026-07-01", "rules_followed": True,
+        }, policy_fingerprint),
     ], policy_fingerprint)
     assert scoped["completed_reviews"] == 2 and scoped["quarterly_streak"] == 2
     assert scoped["policy_records"] == 2 and scoped["baseline_recorded_at"] is None
     assert scoped["stored_reviews"] == 3 and scoped["excluded_policy_reviews"] == 1
     scoped_history = [
-        {"reviewed_at": "2026-01-01", "rules_followed": True,
-         "policy_fingerprint": policy_fingerprint},
+        _signed_operating_review({
+            "reviewed_at": "2026-01-01", "rules_followed": True,
+        }, policy_fingerprint),
     ]
     reset = portfolio.summarize_adherence(scoped_history, "v4-legacy-policy")
     assert len(scoped_history) == 1
@@ -1094,14 +1142,33 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert reset["policy_records"] == 0 and reset["baseline_recorded_at"] is None
     assert reset["excluded_policy_reviews"] == 1 and "인정하지 않" in reset["message"]
     baseline = portfolio.summarize_adherence([
-        {"reviewed_at": "2026-09-04", "rules_followed": False,
-         "baseline_only": True, "policy_fingerprint": policy_fingerprint},
+        _signed_operating_review({
+            "reviewed_at": "2026-09-04", "rules_followed": False,
+            "baseline_only": True,
+        }, policy_fingerprint),
     ], policy_fingerprint)
     assert baseline["policy_records"] == 1 and baseline["completed_reviews"] == 0
     assert baseline["quarterly_streak"] == 0
     assert baseline["latest_reviewed_at"] == "2026-09-04"
     assert baseline["baseline_recorded_at"] == "2026-09-04"
     assert "최소 한 분기" in baseline["message"]
+    assert baseline["record_integrity_verified_records"] == 1
+
+    damaged_review = _signed_operating_review({
+        "reviewed_at": "2026-07-01", "rules_followed": True,
+    }, policy_fingerprint)
+    damaged_review["no_impulse_trades"] = False
+    damaged = portfolio.summarize_adherence([damaged_review], policy_fingerprint)
+    assert damaged["record_integrity_error_records"] == 1
+    assert damaged["policy_records"] == 0
+    assert "큰 비중 검토를 잠가" in damaged["message"]
+    unsigned_current = portfolio.summarize_adherence([{
+        "reviewed_at": "2026-07-01",
+        "rules_followed": True,
+        "policy_fingerprint": policy_fingerprint,
+    }], policy_fingerprint)
+    assert unsigned_current["record_integrity_error_records"] == 1
+    assert unsigned_current["quarterly_streak"] == 0
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
 
 
@@ -2374,6 +2441,22 @@ def test_portfolio_large_allocation_readiness_requires_all_evidence_and_behavior
     assert eligible["checks_passed"] == eligible["checks_total"] == 10
     assert "안전하다는 판정이 아니" in eligible["guarantee_boundary"]
     assert "투입 권고" not in eligible["headline"]
+
+    damaged_adherence = dict(four_reviews)
+    damaged_adherence.update({
+        "record_integrity_required": True,
+        "record_integrity_error_records": 1,
+        "message": "분기 점검 기록 1건의 SHA-256이 맞지 않아요.",
+    })
+    damaged_behavior_gate = portfolio.build_large_allocation_readiness(
+        assessment, stress, history, damaged_adherence,
+    )
+    assert damaged_behavior_gate["status"] == "blocked"
+    assert damaged_behavior_gate["can_consider_large_allocation"] is False
+    assert any(
+        row["id"] == "behavior_record" and row["status"] == "blocked"
+        for row in damaged_behavior_gate["criteria"]
+    )
 
     protected_capital_blocked = portfolio.build_protected_capital_guard({
         **profile, "total_financial_assets_krw": 0,

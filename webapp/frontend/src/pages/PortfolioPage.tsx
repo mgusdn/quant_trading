@@ -2115,6 +2115,16 @@ export function PortfolioPage() {
               <strong>현재 정책 이행 기록 {plan.adherence.completed_reviews}회</strong>
               <span>연속 분기 {plan.adherence.quarterly_streak}회</span>
               <p>{plan.adherence.message}</p>
+              {plan.adherence.record_integrity_required && (
+                <small className={plan.adherence.record_integrity_error_records > 0 ? "warning-text" : undefined}>
+                  점검 레코드 SHA-256 {plan.adherence.record_integrity_verified_records}/
+                  {plan.adherence.record_integrity_checked_records}건 확인
+                  {plan.adherence.record_integrity_error_records > 0
+                    ? ` · 불일치 ${plan.adherence.record_integrity_error_records}건`
+                    : ""}
+                  {" · "}{plan.adherence.record_integrity_boundary}
+                </small>
+              )}
               {plan.adherence.excluded_policy_reviews > 0 && (
                 <small>이전 정책 기록 {plan.adherence.excluded_policy_reviews}회는 감사 이력으로만 보관</small>
               )}

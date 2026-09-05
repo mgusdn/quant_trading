@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 38
+OPERATING_POLICY_VERSION = 39
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -57,6 +57,8 @@ ACCOUNT_OBSERVATION_SCHEMA_VERSION = 5
 ACCOUNT_OBSERVATION_INTEGRITY_VERSION = 1
 ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION = 2
 ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION = 1
+OPERATING_REVIEW_SCHEMA_VERSION = 1
+OPERATING_REVIEW_INTEGRITY_VERSION = 1
 NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT = 10.0
 INSTRUMENT_REGISTRY_REVIEW_MONTHS = 3
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
@@ -1257,6 +1259,18 @@ def operating_policy_methodology() -> dict[str, Any]:
         "behavior": {
             "required_review_streak": REQUIRED_REVIEW_STREAK,
             "baseline_before_reviews": True,
+            "review_schema_version": OPERATING_REVIEW_SCHEMA_VERSION,
+            "review_integrity": {
+                "version": OPERATING_REVIEW_INTEGRITY_VERSION,
+                "algorithm": "sha256_canonical_json",
+                "scope": "entire_review_except_record_sha256",
+                "source": "portfolio_review_endpoint",
+                "required_for_current_policy": True,
+                "mismatch_treatment": (
+                    "exclude_from_adherence_and_block_large_allocation"
+                ),
+                "checksum_is_signature": False,
+            },
         },
         "profile": {
             "reconfirmation_months": PROFILE_RECONFIRMATION_MONTHS,
@@ -1571,6 +1585,114 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return f"p{ACCOUNT_PILOT_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
+def operating_review_integrity_required(review: dict[str, Any]) -> bool:
+    """현재 보호 형식으로 표시된 분기 점검은 정책 지문이 바뀌어도 검증한다."""
+    if not isinstance(review, dict):
+        return False
+    return bool(
+        review.get("schema_version") == OPERATING_REVIEW_SCHEMA_VERSION
+        or review.get("record_integrity_version")
+        == OPERATING_REVIEW_INTEGRITY_VERSION
+        or str(review.get("policy_fingerprint") or "").startswith(
+            f"v{OPERATING_POLICY_VERSION}-"
+        )
+    )
+
+
+def operating_review_record_sha256(review: dict[str, Any]) -> str:
+    """분기 점검 한 건의 전체 내용 체크섬을 만든다.
+
+    API 밖 수정과 우발적 손상을 찾기 위한 지문이며 비밀키 전자서명은 아니다.
+    """
+    if not isinstance(review, dict):
+        raise ValueError("분기 점검 기록은 객체 형식이어야 해요.")
+    canonical = {
+        key: value for key, value in review.items()
+        if key != "record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("분기 점검 기록을 무결성 지문으로 직렬화할 수 없어요.") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_operating_review_record(
+    review: dict[str, Any], *, required: bool,
+) -> dict[str, Any]:
+    """보호 형식 분기 점검의 스키마·출처·내용 체크섬을 검증한다."""
+    if not required:
+        return {"valid": True, "required": False, "error": None}
+    try:
+        if not isinstance(review, dict):
+            raise ValueError("분기 점검 기록은 객체 형식이어야 해요.")
+        if review.get("schema_version") != OPERATING_REVIEW_SCHEMA_VERSION:
+            raise ValueError(
+                f"분기 점검 스키마가 v{OPERATING_REVIEW_SCHEMA_VERSION}가 아니에요."
+            )
+        if (
+            review.get("record_integrity_version")
+            != OPERATING_REVIEW_INTEGRITY_VERSION
+        ):
+            raise ValueError("분기 점검 무결성 버전이 현재 방식과 다릅니다.")
+        if str(review.get("data_source") or "") != "portfolio_review_endpoint":
+            raise ValueError("분기 점검의 서버 기록 출처를 확인할 수 없어요.")
+
+        reviewed_at = str(review.get("reviewed_at") or "")
+        parsed_reviewed_at = date.fromisoformat(reviewed_at)
+        if parsed_reviewed_at.isoformat() != reviewed_at:
+            raise ValueError("분기 점검일 형식이 올바르지 않아요.")
+
+        policy_fingerprint = str(review.get("policy_fingerprint") or "").strip()
+        prefix, separator, digest = policy_fingerprint.partition("-")
+        if (
+            separator != "-"
+            or not prefix.startswith("v")
+            or not prefix[1:].isdigit()
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest.lower())
+        ):
+            raise ValueError("분기 점검의 운용정책 지문이 올바르지 않아요.")
+
+        checks = (
+            "no_impulse_trades",
+            "protected_funds_untouched",
+            "allocation_based_decisions",
+        )
+        if any(type(review.get(key)) is not bool for key in checks):
+            raise ValueError("분기 점검의 세 가지 운용 규칙 값이 올바르지 않아요.")
+        if type(review.get("baseline_only")) is not bool:
+            raise ValueError("분기 점검의 정책 시작점 표시가 올바르지 않아요.")
+        if type(review.get("rules_followed")) is not bool:
+            raise ValueError("분기 점검의 규칙 준수 결과가 올바르지 않아요.")
+        expected_followed = (
+            False if review["baseline_only"]
+            else all(bool(review[key]) for key in checks)
+        )
+        if review["rules_followed"] is not expected_followed:
+            raise ValueError("분기 점검의 규칙 준수 결과와 확인값이 일치하지 않아요.")
+        if review["baseline_only"] and not all(bool(review[key]) for key in checks):
+            raise ValueError("정책 시작 기준점의 운용 규칙 확인값이 올바르지 않아요.")
+
+        stored_sha256 = str(review.get("record_sha256") or "").strip().lower()
+        if len(stored_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_sha256
+        ):
+            raise ValueError("분기 점검 레코드 SHA-256이 누락되거나 올바르지 않아요.")
+        expected_sha256 = operating_review_record_sha256(review)
+        if not hmac.compare_digest(stored_sha256, expected_sha256):
+            raise ValueError("분기 점검 레코드 SHA-256이 현재 내용과 일치하지 않아요.")
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "required": True, "error": str(exc)}
+    return {"valid": True, "required": True, "error": None}
 
 
 def account_observations_fingerprint(observations: list[dict[str, Any]]) -> str:
@@ -1904,8 +2026,35 @@ def summarize_adherence(
     review_history: list[dict[str, Any]] | None,
     current_policy_fingerprint: str | None = None,
 ) -> dict[str, Any]:
+    raw_history = review_history or []
+    if not isinstance(raw_history, list):
+        raw_history = [raw_history]
+    valid_history: list[dict[str, Any]] = []
+    integrity_checked = 0
+    integrity_verified = 0
+    integrity_errors = 0
+    integrity_required = bool(
+        str(current_policy_fingerprint or "").startswith(
+            f"v{OPERATING_POLICY_VERSION}-"
+        )
+    )
+    for row in raw_history:
+        if not isinstance(row, dict):
+            integrity_errors += 1
+            continue
+        required = operating_review_integrity_required(row)
+        integrity_required = integrity_required or required
+        verification = verify_operating_review_record(row, required=required)
+        if required:
+            integrity_checked += 1
+        if not verification["valid"]:
+            integrity_errors += 1
+            continue
+        if required:
+            integrity_verified += 1
+        valid_history.append(row)
     stored_history = sorted(
-        review_history or [], key=lambda row: str(row.get("reviewed_at", "")),
+        valid_history, key=lambda row: str(row.get("reviewed_at", "")),
     )
     policy_history = (
         [
@@ -1946,7 +2095,12 @@ def summarize_adherence(
     baseline_recorded_at = (
         str(baseline_records[0].get("reviewed_at")) if baseline_records else None
     )
-    if not policy_history and excluded_policy_reviews:
+    if integrity_errors:
+        message = (
+            f"분기 점검 기록 {integrity_errors}건의 스키마·출처 또는 SHA-256이 "
+            "맞지 않아 준수 횟수에서 제외했어요. 원본을 확인하기 전에는 큰 비중 검토를 잠가요."
+        )
+    elif not policy_history and excluded_policy_reviews:
         message = (
             f"이전 운용정책 점검 {excluded_policy_reviews}회는 보관만 하고 현재 정책 기록으로 "
             "인정하지 않아요. 현재 정책의 시작 기준점을 먼저 기록하세요."
@@ -1976,8 +2130,19 @@ def summarize_adherence(
         ),
         "policy_records": len(policy_history),
         "baseline_recorded_at": baseline_recorded_at,
-        "stored_reviews": len(stored_history),
+        "stored_reviews": len(raw_history),
+        "usable_reviews": len(stored_history),
         "excluded_policy_reviews": excluded_policy_reviews,
+        "record_integrity_required": integrity_required,
+        "record_integrity_version": OPERATING_REVIEW_INTEGRITY_VERSION,
+        "record_schema_version": OPERATING_REVIEW_SCHEMA_VERSION,
+        "record_integrity_checked_records": integrity_checked,
+        "record_integrity_verified_records": integrity_verified,
+        "record_integrity_error_records": integrity_errors,
+        "record_integrity_boundary": (
+            "각 점검의 전체 내용 체크섬으로 API 밖 수정과 우발적 손상을 탐지해요. "
+            "비밀키 전자서명이 아니므로 작성자 신원이나 수익·안전성을 인증하지는 않아요."
+        ),
         "policy_fingerprint": current_policy_fingerprint,
         "message": message,
     }
@@ -3871,8 +4036,12 @@ def build_large_allocation_readiness(
     current_streak = int(adherence.get("quarterly_streak", adherence.get("current_streak")) or 0)
     review_fresh = not bool(review_schedule and review_schedule.get("is_due"))
     baseline_pending = int(adherence.get("policy_records") or 0) == 0
+    behavior_integrity_ready = int(
+        adherence.get("record_integrity_error_records") or 0
+    ) == 0
     behavior_ready = (
-        not baseline_pending
+        behavior_integrity_ready
+        and not baseline_pending
         and current_streak >= required_review_streak
         and review_fresh
     )
@@ -3881,7 +4050,12 @@ def build_large_allocation_readiness(
         f" 이전 정책 점검 {excluded_policy_reviews}회는 연속 기록에서 제외했어요."
         if excluded_policy_reviews else ""
     )
-    if baseline_pending:
+    if not behavior_integrity_ready:
+        behavior_detail = str(
+            adherence.get("message")
+            or "분기 점검 기록 무결성을 확인하기 전에는 큰 비중 검토를 잠가요."
+        )
+    elif baseline_pending:
         behavior_detail = (
             "현재 운용정책의 시작 기준점을 먼저 기록하세요. 오늘 기록은 분기 준수 횟수에 "
             "포함하지 않고 다음 점검일을 정하는 기준으로만 사용해요."
@@ -3969,7 +4143,11 @@ def build_large_allocation_readiness(
         },
         {
             "id": "behavior_record", "label": "분기 규칙 준수 기록",
-            "status": "passed" if behavior_ready else "pending",
+            "status": (
+                "passed" if behavior_ready
+                else "blocked" if not behavior_integrity_ready
+                else "pending"
+            ),
             "detail": behavior_detail,
         },
     ]
@@ -3979,6 +4157,7 @@ def build_large_allocation_readiness(
         not protected_ready or not profile_freshness_ready or not registry_ready
         or not stress_ready or integrity_blocked
         or history_blocked or overlay_blocked or forward_blocked or path_blocked or goal_blocked
+        or not behavior_integrity_ready
     ):
         status = "blocked"
         headline = "큰 비중 투입을 검토할 단계가 아니에요"

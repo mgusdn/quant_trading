@@ -893,6 +893,10 @@
   grid-column: 1 / -1;
 }
 
+.adherence-box small.warning-text {
+  color: var(--warn);
+}
+
 .review-checklist {
   background: var(--surface-2);
   border: 1px solid var(--border-soft);
