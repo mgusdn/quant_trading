@@ -2351,7 +2351,8 @@ export function PortfolioPage() {
                   {plan.account_pilot.latest_cash_flow_time_valued && (
                     <small className="hint account-pilot-limit">
                       최근 큰 현금흐름 {plan.account_pilot.latest_cash_flow_valuation_count}건은
-                      서버가 직전에 조회한 평가액으로 하위기간 수익률을 연결했어요.
+                      서버가 직전에 조회한 평가액으로 하위기간 수익률과 손실감시에 연결했어요.
+                      큰 비중 준비용 연속 횟수는 새 계좌 규모에서 다시 시작합니다.
                     </small>
                   )}
                   {plan.account_pilot.current_policy_observations > 0

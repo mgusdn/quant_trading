@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 30
+OPERATING_POLICY_VERSION = 31
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 28
+ACCOUNT_PILOT_POLICY_VERSION = 29
 NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT = 10.0
 INSTRUMENT_REGISTRY_REVIEW_MONTHS = 3
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
@@ -1061,6 +1061,12 @@ def account_pilot_methodology() -> dict[str, Any]:
         "large_cash_flow_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
         "large_cash_flow_basis": "gross_absolute_flows_divided_by_beginning_value",
         "large_cash_flow_requires_subperiod_valuation": True,
+        "large_cash_flow_readiness_treatment": (
+            "reset_streak_even_when_cash_flow_time_valued"
+        ),
+        "cash_flow_time_valued_usage": (
+            "performance_and_loss_surveillance_not_readiness_streak"
+        ),
         "subperiod_valuation_supported": True,
         "subperiod_valuation_source": "toss_account_query_before_each_external_cash_flow",
         "subperiod_linking": "geometric",
@@ -2245,7 +2251,9 @@ def analyze_account_pilot(
             "외부 입·출금의 금액과 날짜를 분리한 Modified Dietz 월간 추정치예요. "
             f"절대액 합계가 시작 평가액의 {large_cash_flow_pct:.1f}% 이상이면 모든 입·출금 "
             "직전에 서버가 토스 계좌를 조회한 평가액이 있을 때만 하위기간을 기하 연결한 "
-            "시간가중 수익률로 바꿔 계산해요. "
+            "시간가중 수익률로 바꿔 계산해요. 정확한 평가액이 있어도 큰 자본을 새로 투입한 "
+            "뒤의 행동을 아직 관찰한 것은 아니므로 큰 비중 준비용 연속 횟수는 다시 시작하고, "
+            "계산된 수익률은 성과 기록과 손실감시에만 보존해요. "
             "브로커 미실현 손익률이나 단순 평가액 증감을 성과로 사용하지 않아요. "
             f"구간 시작·종료 비중이 목표에서 {maximum_target_deviation_pct:.1f}%p "
             f"미만이어야 큰 비중용 연속 관찰로 셉니다. 최소 {ACCOUNT_PILOT_MIN_INTERVAL_DAYS}일 "
@@ -2584,7 +2592,7 @@ def analyze_account_pilot(
     for row in interval_rows:
         if (
             row["status"] == "valid" and row["policy_adherent"]
-            and not row["large_cash_flow_requires_revaluation"]
+            and not row["large_cash_flow_detected"]
         ):
             active_segment.append(row)
         else:
@@ -2763,6 +2771,14 @@ def analyze_account_pilot(
             f"{large_cash_flow_pct:.1f}% 이상이에요. 모든 입·출금 직전의 서버 계좌 평가액이 "
             "없어 Modified Dietz 추정치는 참고로만 남기고 큰 비중용 연속 관찰은 다시 시작해요."
         )
+    elif latest_interval and latest_interval["large_cash_flow_detected"]:
+        status = "observing"
+        message = (
+            "이번 구간의 큰 외부 입·출금은 직전 서버 평가액으로 시간가중 수익률과 "
+            "손실감시에 정확히 연결했어요. 다만 새로 커진 자본으로 정책을 지킨 기간은 아직 "
+            f"관찰하지 않았으므로 큰 비중 준비용 {required_intervals}개 연속 횟수는 오늘 "
+            "계좌값부터 다시 시작해요."
+        )
     elif latest_interval_status == "loss_checkpoint":
         status = "observing"
         message = str(
@@ -2814,7 +2830,7 @@ def analyze_account_pilot(
         "measurement_qualified_intervals": sum(
             1 for row in interval_rows
             if row["status"] == "valid" and row["policy_adherent"]
-            and not row["large_cash_flow_requires_revaluation"]
+            and not row["large_cash_flow_detected"]
         ),
         "loss_surveillance_intervals": sum(
             1 for row in interval_rows

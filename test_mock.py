@@ -719,6 +719,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["rebalancing"]["noncash_reduction_only_after_excess_cash"] is True
     assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
+    assert methodology["account"]["pilot"]["large_cash_flow_readiness_treatment"] == (
+        "reset_streak_even_when_cash_flow_time_valued"
+    )
     assert methodology["account"]["pilot"]["early_loss_checkpoint_supported"] is True
     assert methodology["account"]["pilot"]["early_loss_checkpoint_counts_as_monthly_return"] is False
     assert (
@@ -886,12 +889,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m30-")
+    assert methodology_fingerprint.startswith("m31-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c30-")
-    assert pilot_methodology_fingerprint.startswith("pm28-")
-    assert policy_fingerprint.startswith("v30-")
-    assert pilot_fingerprint.startswith("p28-")
+    assert core_methodology_fingerprint.startswith("c31-")
+    assert pilot_methodology_fingerprint.startswith("pm29-")
+    assert policy_fingerprint.startswith("v31-")
+    assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -6079,8 +6082,9 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     expected_linked_return = ((10_500_000 / 10_000_000)
                               * (11_550_000 / 11_500_000) - 1) * 100
     assert valued["status"] == "observing"
-    assert valued["current_interval_streak"] == 1
-    assert valued["measurement_qualified_intervals"] == 1
+    assert valued["current_interval_streak"] == 0
+    assert valued["measurement_qualified_intervals"] == 0
+    assert valued["loss_surveillance_intervals"] == 1
     assert valued["latest_large_cash_flow_requires_revaluation"] is False
     assert valued["latest_cash_flow_time_valued"] is True
     assert valued["latest_cash_flow_valuation_count"] == 1
@@ -6088,6 +6092,39 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert valued["intervals"][0]["cash_flow_time_valued"] is True
     assert valued["intervals"][0]["return_method"] == "cash_flow_time_twr"
     assert abs(valued["intervals"][0]["return_pct"] - expected_linked_return) < 1e-6
+    assert "연속 횟수는 오늘 계좌값부터 다시 시작" in valued["message"]
+
+    sufficient_value = float(observations[-1]["total_value_krw"])
+    expansion_amount = sufficient_value * 0.1
+    expanded_after_sufficient = portfolio.analyze_account_pilot(
+        [
+            *observations,
+            {
+                **observations[-1],
+                "recorded_at": "2026-09-01T09:00:00+09:00",
+                "total_value_krw": sufficient_value + expansion_amount,
+                "external_cash_flows": [{
+                    "occurred_on": "2026-08-16",
+                    "amount_krw": expansion_amount,
+                    "valuation_id": "server-snapshot-after-sufficient",
+                    "valuation_recorded_at": "2026-08-16T08:30:00+09:00",
+                    "valuation_before_krw": sufficient_value,
+                    "valuation_expected_amount_krw": expansion_amount,
+                    "valuation_policy_fingerprint": policy_id,
+                    "valuation_source": "toss_account_query",
+                }],
+            },
+        ],
+        policy_id,
+        declared_loss_ceiling_pct=10,
+        as_of=date(2026, 9, 2),
+    )
+    assert expanded_after_sufficient["status"] == "observing"
+    assert expanded_after_sufficient["meets_large_allocation_standard"] is False
+    assert expanded_after_sufficient["current_interval_streak"] == 0
+    assert expanded_after_sufficient["measurement_qualified_intervals"] == 12
+    assert expanded_after_sufficient["loss_surveillance_intervals"] == 13
+    assert expanded_after_sufficient["latest_cash_flow_time_valued"] is True
 
     mismatched_valuation = [dict(row) for row in cash_flow_time_valued]
     mismatched_valuation[1] = {
@@ -6581,7 +6618,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p28-current-policy"
+    current_policy_id = "p29-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
