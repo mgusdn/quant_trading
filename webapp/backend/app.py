@@ -2021,6 +2021,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
         assessment = portfolio.assess_profile(saved)
         profile_freshness = portfolio.assess_profile_freshness(saved.get("updated_at"))
+        instrument_registry_guard = portfolio.assess_instrument_registry()
         market_regime = _load_market_regime()
         allocation = portfolio.target_allocation(
             assessment["confirmed_risk_level"], market_regime["regime"],
@@ -2051,6 +2052,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             assessment, stress_test, historical_evidence, adherence, review,
             market_regime=market_regime, profile_freshness=profile_freshness,
             protected_capital_guard=protected_capital_guard,
+            instrument_registry_guard=instrument_registry_guard,
         )
         fixed_shock_ready = stress_test["capital_guard"]["status"] == "within_limits"
         historical_conflict = (
@@ -2062,6 +2064,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             and fixed_shock_ready
             and not historical_conflict
             and profile_freshness["is_current"]
+            and instrument_registry_guard["is_current"]
         )
         if assessment["status"] != "ready":
             capital_pause_reason = "투자 준비 항목을 해결하기 전에는 신규 투입과 리밸런싱 금액 제안을 만들지 않아요."
@@ -2069,6 +2072,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             capital_pause_reason = protected_capital_guard["message"]
         elif not profile_freshness["is_current"]:
             capital_pause_reason = profile_freshness["message"]
+        elif not instrument_registry_guard["is_current"]:
+            capital_pause_reason = instrument_registry_guard["message"]
         elif not fixed_shock_ready:
             capital_pause_reason = stress_test["capital_guard"]["message"]
         elif historical_conflict:
@@ -2291,10 +2296,13 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             warnings.append(protected_capital_guard["message"])
         if not profile_freshness["is_current"]:
             warnings.append(profile_freshness["message"])
+        if not instrument_registry_guard["is_current"]:
+            warnings.append(instrument_registry_guard["message"])
         return {
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
             "profile_freshness": profile_freshness,
+            "instrument_registry_guard": instrument_registry_guard,
             "protected_capital_guard": protected_capital_guard,
             "allocation": allocation,
             "market_regime": market_regime,

@@ -3080,7 +3080,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m28-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m29-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3100,6 +3100,41 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert len(body["instruments"]) == 7
     create_order.assert_not_called()
     print("✅ /api/portfolio-plan: 계좌 없이 목표비중/상품 예시 + 주문 호출 없음 OK")
+
+
+def test_portfolio_plan_stale_instrument_registry_blocks_all_amounts():
+    profile = _portfolio_profile(
+        experience_level="over_3y", max_loss_budget_krw=4_000_000,
+    )
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    stale_registry = portfolio.assess_instrument_registry(as_of=date(2026, 12, 4))
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(
+             portfolio, "assess_instrument_registry", return_value=stale_registry,
+         ), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    criterion = next(
+        row for row in body["large_allocation_readiness"]["criteria"]
+        if row["id"] == "instrument_registry"
+    )
+    assert body["instrument_registry_guard"]["status"] == "blocked"
+    assert criterion["status"] == "blocked"
+    assert body["large_allocation_readiness"]["status"] == "blocked"
+    assert body["contribution_plan"]["status"] == "blocked"
+    assert sum(body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert stale_registry["message"] in body["warnings"]
+    create_order.assert_not_called()
+    print("✅ /api/portfolio-plan: 상품 레지스트리 기한 만료 시 모든 금액·주문 차단 OK")
 
 
 def test_portfolio_plan_accepts_legacy_profile_without_loss_budget():
@@ -3654,8 +3689,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     gate = response.json()["large_allocation_readiness"]
     assert gate["status"] == "evidence_needed"
     assert gate["can_consider_large_allocation"] is False
-    assert gate["checks_passed"] == 13
-    assert gate["checks_total"] == 15
+    assert gate["checks_passed"] == 14
+    assert gate["checks_total"] == 16
     no_account_checks = {row["id"]: row for row in gate["criteria"]}
     assert no_account_checks["account_connection"]["status"] == "pending"
     assert no_account_checks["account_pilot"]["status"] == "pending"
@@ -3873,7 +3908,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 23
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 24
     assert any(
         row["id"] == "account_pilot" and row["status"] == "passed"
         for row in cash_limited_body["large_allocation_readiness"]["criteria"]
@@ -4089,8 +4124,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 21
-    assert concentrated_gate["checks_total"] == 23
+    assert concentrated_gate["checks_passed"] == 22
+    assert concentrated_gate["checks_total"] == 24
     assert concentrated_checks["account_connection"] == "passed"
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
@@ -4510,6 +4545,7 @@ if __name__ == "__main__":
     test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level()
     test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal()
     test_portfolio_plan_without_account_returns_target_and_no_orders()
+    test_portfolio_plan_stale_instrument_registry_blocks_all_amounts()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_blocks_all_amounts_when_protected_capital_does_not_reconcile()
     test_portfolio_security_types_use_fresh_official_metadata_in_batches()

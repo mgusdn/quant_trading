@@ -2593,6 +2593,11 @@ export function PortfolioPage() {
                 <span>자산군별 ETF 예시</span>
                 <span className="hint">미국 우선 · 국내 대안</span>
               </div>
+              <div className={`surface-note ${plan.instrument_registry_guard.is_current ? "" : "warning-note"}`}
+                style={{ marginBottom: 14 }}>
+                <span className="surface-note-dot" />
+                <span>{plan.instrument_registry_guard.message}</span>
+              </div>
               <div className="instrument-grid">
                 {ASSET_ORDER.map((asset) => (
                   <div className="instrument-card" key={asset}>
@@ -2607,6 +2612,7 @@ export function PortfolioPage() {
                   </div>
                 ))}
               </div>
+              <div className="hint" style={{ marginTop: 12 }}>{plan.instrument_registry_guard.boundary}</div>
             </div>
           )}
 

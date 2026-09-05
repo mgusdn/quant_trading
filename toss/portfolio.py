@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 28
+OPERATING_POLICY_VERSION = 29
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -53,6 +53,7 @@ ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
 ACCOUNT_PILOT_POLICY_VERSION = 27
 UNREGISTERED_FUND_LIMIT_PCT = 10.0
+INSTRUMENT_REGISTRY_REVIEW_MONTHS = 3
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
     "VI_STATIC", "VI_DYNAMIC", "VI_STATIC_AND_DYNAMIC",
 })
@@ -824,6 +825,122 @@ def instrument_examples() -> list[dict[str, Any]]:
     return [item.copy() for item in INSTRUMENTS]
 
 
+def assess_instrument_registry(
+    *,
+    as_of: date | None = None,
+    instruments: list[dict[str, Any]] | None = None,
+    review_months: int = INSTRUMENT_REGISTRY_REVIEW_MONTHS,
+) -> dict[str, Any]:
+    """고정 구현 예시의 수동 확인일과 공식 URL이 아직 유효한지 검사한다.
+
+    네트워크를 자동 호출하거나 상품의 적합성을 인증하지 않는다. 다만 오래된 고정
+    레지스트리를 영구히 신뢰해 금액 판단을 만드는 경로는 실패-폐쇄로 막는다.
+    """
+    if review_months < 1 or review_months > 24:
+        raise ValueError("상품 레지스트리 재확인 주기는 1~24개월이어야 해요.")
+    today = as_of or date.today()
+    rows = INSTRUMENTS if instruments is None else instruments
+    issues: list[dict[str, Any]] = []
+    reviewed: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+
+    for raw in rows:
+        item = raw if isinstance(raw, dict) else {}
+        symbol = str(item.get("symbol") or "").strip().upper()
+        name = str(item.get("name") or "").strip() or None
+        verified_raw = str(item.get("verified_at") or "").strip()
+        official_url = str(item.get("url") or "").strip()
+        common = {
+            "symbol": symbol or None,
+            "name": name,
+            "verified_at": verified_raw or None,
+            "next_review_date": None,
+            "age_days": None,
+            "official_url": official_url or None,
+        }
+        reason: str | None = None
+        verified_date: date | None = None
+        if not symbol:
+            reason = "상품 코드가 누락됐어요."
+        elif symbol in seen_symbols:
+            reason = f"상품 코드 {symbol}가 중복됐어요."
+        else:
+            seen_symbols.add(symbol)
+        if reason is None and not name:
+            reason = f"{symbol}의 상품명이 누락됐어요."
+        if reason is None and not _is_public_https_url(official_url):
+            reason = f"{symbol}의 공개 HTTPS 공식 상품 URL을 확인할 수 없어요."
+        if reason is None:
+            try:
+                verified_date = date.fromisoformat(verified_raw)
+            except ValueError:
+                reason = f"{symbol}의 상품 확인일을 읽을 수 없어요."
+        if reason is None and verified_date is not None and verified_date > today:
+            reason = f"{symbol}의 상품 확인일이 미래예요."
+
+        next_review: date | None = None
+        if verified_date is not None:
+            month_index = verified_date.year * 12 + verified_date.month - 1 + review_months
+            due_year, due_zero_based_month = divmod(month_index, 12)
+            due_month = due_zero_based_month + 1
+            next_review = date(
+                due_year,
+                due_month,
+                min(verified_date.day, monthrange(due_year, due_month)[1]),
+            )
+            common["next_review_date"] = next_review.isoformat()
+            common["age_days"] = (today - verified_date).days
+        if reason is None and next_review is not None and today >= next_review:
+            reason = (
+                f"{symbol}은 {verified_raw} 확인 뒤 {review_months}개월이 지나 상품 목적과 "
+                "공식 페이지를 다시 확인해야 해요."
+            )
+
+        result = {**common, "status": "blocked" if reason else "current"}
+        if reason:
+            result["reason"] = reason
+            issues.append(result)
+        else:
+            reviewed.append(result)
+
+    within_limit = bool(rows) and not issues and len(reviewed) == len(rows)
+    next_dates = [
+        date.fromisoformat(str(row["next_review_date"]))
+        for row in reviewed if row.get("next_review_date")
+    ]
+    next_review_date = min(next_dates).isoformat() if next_dates else None
+    if within_limit:
+        message = (
+            f"고정 상품 예시 {len(reviewed)}개의 공개 HTTPS 공식 페이지와 수동 확인일을 "
+            f"검사했어요. {next_review_date} 전에 다시 확인해야 하며, 상품 적합성이나 "
+            "미래 성과를 인증하는 검사는 아니에요."
+        )
+        status = "current"
+    elif not rows:
+        message = "고정 상품 예시가 없어 금액 판단에 사용할 구현 수단을 확인할 수 없어요."
+        status = "blocked"
+    else:
+        message = (
+            "고정 상품 예시의 공식 페이지 또는 최근 수동 확인 근거가 부족해 금액 판단을 "
+            "잠갔어요: " + "; ".join(str(row["reason"]) for row in issues)
+        )
+        status = "blocked"
+    return {
+        "status": status,
+        "is_current": within_limit,
+        "review_months": review_months,
+        "checked_at": today.isoformat(),
+        "next_review_date": next_review_date,
+        "reviewed_instruments": reviewed,
+        "issues": issues,
+        "message": message,
+        "boundary": (
+            "이 검사는 코드에 기록된 공식 URL 형식과 마지막 수동 확인일의 최신성만 확인해요. "
+            "페이지 내용을 자동 검증하거나 비용·추적오차·유동성·수익을 보장하지 않아요."
+        ),
+    }
+
+
 def _allocate_whole_won(amount: int, weights: dict[str, float]) -> dict[str, int]:
     raw = {asset: amount * max(weights.get(asset, 0.0), 0.0) for asset in ASSET_CLASSES}
     total_weight = sum(raw.values())
@@ -1071,6 +1188,13 @@ def operating_policy_methodology() -> dict[str, Any]:
         "cost_defaults": {
             "additional_annual_cost_pct": DEFAULT_ADDITIONAL_ANNUAL_COST_PCT,
             "rebalance_cost_bps": DEFAULT_REBALANCE_COST_BPS,
+        },
+        "instrument_registry": {
+            "review_months": INSTRUMENT_REGISTRY_REVIEW_MONTHS,
+            "all_examples_required_for_amounts": True,
+            "public_https_url_required": True,
+            "automatic_network_verification": False,
+            "stale_treatment": "block_amounts_and_large_allocation",
         },
         "forward_observation": {
             "minimum_months": MIN_FORWARD_OBSERVATION_MONTHS,
@@ -3053,6 +3177,7 @@ def build_large_allocation_readiness(
     market_regime: dict[str, Any] | None = None,
     profile_freshness: dict[str, Any] | None = None,
     protected_capital_guard: dict[str, Any] | None = None,
+    instrument_registry_guard: dict[str, Any] | None = None,
     *,
     required_review_streak: int = REQUIRED_REVIEW_STREAK,
 ) -> dict[str, Any]:
@@ -3092,6 +3217,15 @@ def build_large_allocation_readiness(
         profile_freshness.get("message")
         if profile_freshness is not None else
         "이 호출에서는 프로필 확인 시점 검사를 생략했어요."
+    )
+    registry_guard_required = instrument_registry_guard is not None
+    registry_ready = (
+        not registry_guard_required or bool(instrument_registry_guard.get("is_current"))
+    )
+    registry_detail = str(
+        instrument_registry_guard.get("message")
+        if instrument_registry_guard is not None else
+        "이 호출에서는 고정 상품 예시의 확인 시점 검사를 생략했어요."
     )
     stress_status = stress_test.get("capital_guard", {}).get("status")
     stress_ready = stress_status == "within_limits"
@@ -3291,6 +3425,11 @@ def build_large_allocation_readiness(
             "status": "passed" if profile_freshness_ready else "blocked",
             "detail": profile_freshness_detail,
         }] if profile_freshness_required else []),
+        *([{
+            "id": "instrument_registry", "label": "상품 예시 최근 확인",
+            "status": "passed" if registry_ready else "blocked",
+            "detail": registry_detail,
+        }] if registry_guard_required else []),
         {
             "id": "fixed_shock", "label": "고정 충격과 손실예산",
             "status": "passed" if stress_ready else ("blocked" if stress_blocked else "pending"),
@@ -3350,7 +3489,8 @@ def build_large_allocation_readiness(
     checks_passed = sum(1 for criterion in criteria if criterion["status"] == "passed")
 
     if (
-        not protected_ready or not profile_freshness_ready or not stress_ready or integrity_blocked
+        not protected_ready or not profile_freshness_ready or not registry_ready
+        or not stress_ready or integrity_blocked
         or history_blocked or overlay_blocked or forward_blocked or path_blocked or goal_blocked
     ):
         status = "blocked"

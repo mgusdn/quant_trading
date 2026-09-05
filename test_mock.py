@@ -814,6 +814,13 @@ def test_portfolio_contribution_policy_and_adherence_history():
         )
     )
     assert methodology["account"]["classification"]["unregistered_fund_limit_pct"] == 10
+    assert methodology["instrument_registry"] == {
+        "review_months": 3,
+        "all_examples_required_for_amounts": True,
+        "public_https_url_required": True,
+        "automatic_network_verification": False,
+        "stale_treatment": "block_amounts_and_large_allocation",
+    }
     assert (
         methodology["account"]["pilot"]["ineligible_instrument_observation_treatment"]
         == "retain_loss_observations_but_block_amounts"
@@ -864,11 +871,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m28-")
+    assert methodology_fingerprint.startswith("m29-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c28-")
+    assert core_methodology_fingerprint.startswith("c29-")
     assert pilot_methodology_fingerprint.startswith("pm27-")
-    assert policy_fingerprint.startswith("v28-")
+    assert policy_fingerprint.startswith("v29-")
     assert pilot_fingerprint.startswith("p27-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -1020,6 +1027,59 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert baseline["baseline_recorded_at"] == "2026-09-04"
     assert "최소 한 분기" in baseline["message"]
     print("✅ portfolio: 월 적립·투자 가능 자산 경계·보장 불가·규칙 준수 이력 OK")
+
+
+def test_portfolio_instrument_registry_fails_closed_when_manual_review_expires():
+    current = portfolio.assess_instrument_registry(as_of=date(2026, 12, 3))
+    assert current["status"] == "current"
+    assert current["is_current"] is True
+    assert current["next_review_date"] == "2026-12-04"
+    assert len(current["reviewed_instruments"]) == len(portfolio.INSTRUMENTS)
+
+    expired = portfolio.assess_instrument_registry(as_of=date(2026, 12, 4))
+    assert expired["status"] == "blocked"
+    assert expired["is_current"] is False
+    assert len(expired["issues"]) == len(portfolio.INSTRUMENTS)
+    assert "3개월이 지나" in expired["message"]
+
+    bad_url = portfolio.assess_instrument_registry(
+        as_of=date(2026, 9, 5),
+        instruments=[{
+            **portfolio.INSTRUMENTS[0],
+            "url": "http://example.com/fake",
+        }],
+    )
+    assert bad_url["status"] == "blocked"
+    assert "공개 HTTPS" in bad_url["issues"][0]["reason"]
+
+    invalid_date = portfolio.assess_instrument_registry(
+        as_of=date(2026, 9, 5),
+        instruments=[{
+            **portfolio.INSTRUMENTS[0],
+            "verified_at": "2026-99-99",
+        }],
+    )
+    assert invalid_date["status"] == "blocked"
+    assert "확인일을 읽을 수 없" in invalid_date["issues"][0]["reason"]
+
+    profile = _portfolio_profile(experience_level="over_3y", max_loss_budget_krw=4_000_000)
+    assessment = portfolio.assess_profile(profile)
+    stress = portfolio.build_stress_test(
+        10_000_000, portfolio.BASE_ALLOCATIONS["aggressive"],
+        max_loss_budget_krw=4_000_000, declared_loss_tolerance="over_25",
+    )
+    readiness = portfolio.build_large_allocation_readiness(
+        assessment, stress, portfolio.missing_total_return_evidence(),
+        portfolio.summarize_adherence(None),
+        instrument_registry_guard=expired,
+    )
+    criterion = next(
+        row for row in readiness["criteria"] if row["id"] == "instrument_registry"
+    )
+    assert readiness["status"] == "blocked"
+    assert readiness["can_consider_large_allocation"] is False
+    assert criterion["status"] == "blocked"
+    print("✅ portfolio 상품 레지스트리: 3개월 수동 재확인·공식 HTTPS·금액 차단 OK")
 
 
 def test_portfolio_profile_freshness_requires_quarterly_reconfirmation():
@@ -6623,6 +6683,7 @@ if __name__ == "__main__":
     test_portfolio_market_regime_uses_completed_months_and_ignores_current_month()
     test_portfolio_market_overlay_compares_drawdown_and_turnover_without_tuning()
     test_portfolio_contribution_policy_and_adherence_history()
+    test_portfolio_instrument_registry_fails_closed_when_manual_review_expires()
     test_portfolio_profile_freshness_requires_quarterly_reconfirmation()
     test_portfolio_goal_funding_quantifies_required_return_without_recommending_it()
     test_portfolio_goal_target_distinguishes_purchasing_power_and_nominal_amounts()

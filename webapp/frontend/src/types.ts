@@ -364,6 +364,35 @@ export interface PortfolioProfileFreshness {
   message: string
 }
 
+export interface PortfolioInstrumentRegistryGuard {
+  status: "current" | "blocked"
+  is_current: boolean
+  review_months: number
+  checked_at: string
+  next_review_date: string | null
+  reviewed_instruments: Array<{
+    symbol: string | null
+    name: string | null
+    verified_at: string | null
+    next_review_date: string | null
+    age_days: number | null
+    official_url: string | null
+    status: "current"
+  }>
+  issues: Array<{
+    symbol: string | null
+    name: string | null
+    verified_at: string | null
+    next_review_date: string | null
+    age_days: number | null
+    official_url: string | null
+    status: "blocked"
+    reason: string
+  }>
+  message: string
+  boundary: string
+}
+
 export interface PortfolioProtectedCapitalGuard {
   status: "needs_inputs" | "cashflow_shortfall" | "insufficient_emergency" | "insufficient_near_term" | "overallocated" | "ready"
   meets_large_allocation_standard: boolean
@@ -842,7 +871,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "profile_freshness" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_scope" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_concentration" | "account_pilot"
+    id: "protected_capital" | "profile_freshness" | "instrument_registry" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_product_scope" | "account_scope" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_instrument_eligibility" | "account_concentration" | "account_pilot"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string
@@ -1347,6 +1376,7 @@ export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
   profile_freshness: PortfolioProfileFreshness
+  instrument_registry_guard: PortfolioInstrumentRegistryGuard
   protected_capital_guard: PortfolioProtectedCapitalGuard
   allocation: AllocationSet
   market_regime: PortfolioMarketRegime
