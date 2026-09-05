@@ -689,6 +689,7 @@ export interface PortfolioAccountAnalysis {
     current_policy_post_amendment_observation_at: string | null
     record_integrity_blocked: boolean
     record_integrity_error_records: number
+    cash_flow_valuation_integrity_error_records: number
     message: string
   }
 }
@@ -702,6 +703,7 @@ export interface PortfolioAccountCashFlow {
   valuation_expected_amount_krw?: number
   valuation_policy_fingerprint?: string
   valuation_source?: "toss_account_query"
+  valuation_record_sha256?: string
 }
 
 export interface PortfolioPendingCashFlowValuation {
@@ -887,6 +889,16 @@ export interface PortfolioAccountPilot {
   cash_flow_valuation_records: number
   superseded_cash_flow_valuation_records: number
   excluded_cash_flow_valuation_records: number
+  cash_flow_valuation_integrity_required: boolean
+  cash_flow_valuation_integrity_version: number
+  cash_flow_valuation_schema_version: number
+  cash_flow_valuation_integrity_checked_records: number
+  cash_flow_valuation_integrity_verified_records: number
+  cash_flow_valuation_integrity_error_records: number
+  cash_flow_valuation_duplicate_records: number
+  cash_flow_valuation_missing_linked_records: number
+  cash_flow_valuation_mismatched_linked_records: number
+  cash_flow_valuation_integrity_boundary: string
   pending_cash_flow_valuations: PortfolioPendingCashFlowValuation[]
   intervals: PortfolioAccountPilotInterval[]
   latest_interval_status: "baseline_needed" | "baseline" | "valid" | "invalid" | "gap_restart" | "loss_checkpoint"

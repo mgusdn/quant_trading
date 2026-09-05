@@ -603,7 +603,9 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         integrity_path = Path(tmpdir) / "portfolio_observations_integrity.json"
         signed = _signed_pilot_observation({
             "recorded_at": "2026-09-01T09:00:00+09:00",
-            "policy_fingerprint": "p30-integrity-store-test",
+            "policy_fingerprint": (
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-integrity-store-test"
+            ),
             "total_value_krw": 10_000_000,
             "external_cash_flows": [],
         }, role="monthly_observation")
@@ -618,7 +620,7 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         except ValueError as exc:
             assert "SHA-256" in str(exc)
         else:
-            raise AssertionError("손상된 p30 관찰을 저장하면 안 됩니다.")
+            raise AssertionError("손상된 보호 형식 관찰을 저장하면 안 됩니다.")
         disguised = {
             **signed,
             "recorded_at": "2026-10-01T09:00:00+09:00",
@@ -629,7 +631,7 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         except ValueError as exc:
             assert "SHA-256" in str(exc)
         else:
-            raise AssertionError("p30 스키마의 정책 지문 손상을 저장하면 안 됩니다.")
+            raise AssertionError("보호 형식 관찰의 정책 지문 손상을 저장하면 안 됩니다.")
         _, signed_amended = portfolio_observation_store.amend_external_cash_flows(
             signed["recorded_at"], signed["policy_fingerprint"],
             [{"occurred_on": "2026-09-01", "amount_krw": 100_000}],
@@ -733,6 +735,40 @@ def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks()
             assert "이미 있어요" in str(exc)
         else:
             raise AssertionError("같은 평가 식별자를 중복 저장하면 안 됩니다.")
+        integrity_path = Path(tmpdir) / "cash_flow_valuation_integrity.json"
+        signed = _signed_cash_flow_valuation({
+            "valuation_id": "a" * 64,
+            "recorded_at": "2026-09-05T09:00:00+09:00",
+            "expected_occurrence_on": "2026-09-05",
+            "expected_amount_krw": 1_000_000,
+            "policy_fingerprint": (
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-valuation-store"
+            ),
+            "total_value_krw": 10_500_000,
+        })
+        portfolio_cash_flow_valuation_store.append(signed, path=integrity_path)
+        damaged = {**signed, "total_value_krw": 1}
+        try:
+            portfolio_cash_flow_valuation_store.append(
+                damaged, path=integrity_path,
+            )
+        except ValueError as exc:
+            assert "SHA-256" in str(exc)
+        else:
+            raise AssertionError("손상된 현금흐름 시점 평가를 저장하면 안 됩니다.")
+        disguised = {
+            **signed,
+            "valuation_id": "b" * 64,
+            "policy_fingerprint": "p30-disguised-valuation",
+        }
+        try:
+            portfolio_cash_flow_valuation_store.append(
+                disguised, path=integrity_path,
+            )
+        except ValueError as exc:
+            assert "SHA-256" in str(exc)
+        else:
+            raise AssertionError("보호 스키마의 정책 지문 손상을 저장하면 안 됩니다.")
         capacity_path = Path(tmpdir) / "portfolio_cash_flow_valuations_capacity.json"
         portfolio_cash_flow_valuation_store.append(
             valuation, path=capacity_path, max_entries=2,
@@ -1296,6 +1332,23 @@ def _signed_pilot_observation(
     return signed
 
 
+def _signed_cash_flow_valuation(valuation: dict) -> dict:
+    signed = {
+        **valuation,
+        "schema_version": portfolio.ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION,
+        "record_integrity_version": (
+            portfolio.ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION
+        ),
+        "data_source": "toss_account_query",
+        "purpose": "before_external_cash_flow",
+        "user_confirmation": True,
+    }
+    signed["record_sha256"] = (
+        portfolio.account_cash_flow_valuation_record_sha256(signed)
+    )
+    return signed
+
+
 def _official_holdings(payload):
     """테스트 보유자산을 토스 공식 평가액·손익 합계 형식으로 보강한다."""
     totals = {"krw": 0.0, "usd": 0.0}
@@ -1761,12 +1814,20 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
     assert before_flow_initial.status_code == 200, before_flow_initial.text
     assert before_flow.status_code == 200, before_flow.text
     valuation_body = before_flow.json()
+    assert valuation_body["valuation"]["schema_version"] == 2
+    assert valuation_body["valuation"]["record_integrity_version"] == 1
+    assert portfolio.verify_account_cash_flow_valuation_record(
+        valuation_body["valuation"], required=True,
+    )["valid"] is True
     assert valuation_body["valuation"]["total_value_krw"] == 10_500_000
     assert valuation_body["valuation"]["data_source"] == "toss_account_query"
     assert valuation_body["valuation"]["expected_occurrence_on"] == date.today().isoformat()
     assert valuation_body["pending_cash_flow_valuations"][0]["expected_amount_krw"] == 1_000_000
     assert valuation_body["cash_flow_valuation_records"] == 2
     assert valuation_body["superseded_cash_flow_valuation_records"] == 1
+    assert valuation_body["cash_flow_valuation_integrity_checked_records"] == 2
+    assert valuation_body["cash_flow_valuation_integrity_verified_records"] == 2
+    assert valuation_body["cash_flow_valuation_integrity_error_records"] == 0
     assert len(valuation_body["pending_cash_flow_valuations"]) == 1
     assert observed.status_code == 200, observed.text
     observed_body = observed.json()
@@ -1775,6 +1836,7 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
     assert flow["valuation_id"] != before_flow_initial.json()["valuation"]["valuation_id"]
     assert flow["valuation_before_krw"] == 10_500_000
     assert flow["valuation_source"] == "toss_account_query"
+    assert flow["valuation_record_sha256"] == valuation_body["valuation"]["record_sha256"]
     pilot = observed_body["account_pilot"]
     assert pilot["latest_cash_flow_time_valued"] is True
     assert pilot["latest_large_cash_flow_requires_revaluation"] is False
@@ -1788,6 +1850,58 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
     assert "extra_forbidden" in forged.text
     assert duplicate_flow.status_code == 400
     assert "시점을 구분할 수 없어요" in duplicate_flow.json()["detail"]
+    damaged_valuation = {
+        **before_flow_initial.json()["valuation"],
+        "total_value_krw": 1,
+    }
+    damaged_summary = appmod._cash_flow_valuation_summary(
+        pilot_fingerprint, observations, [damaged_valuation],
+    )
+    assert damaged_summary["cash_flow_valuation_records"] == 1
+    assert damaged_summary["cash_flow_valuation_integrity_error_records"] == 2
+    assert damaged_summary["cash_flow_valuation_missing_linked_records"] == 1
+    assert damaged_summary["pending_cash_flow_valuations"] == []
+    missing_backing_summary = appmod._cash_flow_valuation_summary(
+        pilot_fingerprint, observations, [],
+    )
+    assert missing_backing_summary["cash_flow_valuation_records"] == 0
+    assert missing_backing_summary["cash_flow_valuation_integrity_error_records"] == 1
+    assert missing_backing_summary["cash_flow_valuation_missing_linked_records"] == 1
+    mismatched_observations = json.loads(json.dumps(observations))
+    mismatched_observations[-1]["external_cash_flows"][0][
+        "valuation_record_sha256"
+    ] = "0" * 64
+    mismatched_observations[-1]["record_sha256"] = (
+        portfolio.account_observation_record_sha256(
+            mismatched_observations[-1],
+        )
+    )
+    mismatched_backing_summary = appmod._cash_flow_valuation_summary(
+        pilot_fingerprint, mismatched_observations, valuations,
+    )
+    assert mismatched_backing_summary[
+        "cash_flow_valuation_mismatched_linked_records"
+    ] == 1
+    assert mismatched_backing_summary[
+        "cash_flow_valuation_integrity_error_records"
+    ] == 1
+    with mock.patch.object(
+        portfolio_cash_flow_valuation_store, "load",
+        return_value=[damaged_valuation],
+    ):
+        try:
+            appmod._attach_cash_flow_valuations(
+                [{
+                    "occurred_on": date.today().isoformat(),
+                    "amount_krw": 1_000_000,
+                }],
+                pilot_fingerprint,
+                observations,
+            )
+        except ValueError as exc:
+            assert "손상되어 연결할 수 없어요" in str(exc)
+        else:
+            raise AssertionError("손상된 서버 평가를 현금흐름에 연결하면 안 됩니다.")
     create_order.assert_not_called()
     print("✅ 큰 입출금 직전 서버 평가액: 시간가중 연결·위조/중복사용 방지·무주문 OK")
 
@@ -1913,7 +2027,7 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
     target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
     end_on = date.today()
     start_on = end_on - timedelta(days=30)
-    flow_on = start_on + timedelta(days=15)
+    flow_on = end_on
     stored = [
         _signed_pilot_observation({
             "schema_version": 1,
@@ -1974,15 +2088,15 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
         stored[index] = updated
         return list(stored), updated
 
-    later_snapshot = {
-        "valuation_id": "too-late-for-correction",
+    later_snapshot = _signed_cash_flow_valuation({
+        "valuation_id": "c" * 64,
         "recorded_at": f"{end_on.isoformat()}T12:00:00+09:00",
         "expected_occurrence_on": flow_on.isoformat(),
         "expected_amount_krw": 200_000,
         "policy_fingerprint": pilot_fingerprint,
         "total_value_krw": 10_100_000,
         "data_source": "toss_account_query",
-    }
+    })
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
@@ -2249,16 +2363,16 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         },
         current_observation,
     ]
-    cash_flow_valuations = [{
+    cash_flow_valuations = [_signed_cash_flow_valuation({
         "schema_version": 1,
-        "valuation_id": "valuation-export-1",
+        "valuation_id": "d" * 64,
         "recorded_at": f"{date.today().isoformat()}T11:00:00+09:00",
         "expected_occurrence_on": date.today().isoformat(),
         "expected_amount_krw": 1_000_000,
         "policy_fingerprint": pilot_fingerprint,
         "total_value_krw": 10_000_000,
         "data_source": "toss_account_query",
-    }]
+    })]
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(
@@ -2293,7 +2407,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm30-")
+    assert body["methodology_fingerprint"].startswith("pm31-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2307,6 +2421,15 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
     )
     assert body["account_pilot"]["latest_amendment_count"] == 0
     assert len(body["account_pilot"]["pending_cash_flow_valuations"]) == 1
+    assert (
+        body["account_pilot"]["cash_flow_valuation_integrity_checked_records"]
+        == 1
+    )
+    assert (
+        body["account_pilot"]["cash_flow_valuation_integrity_verified_records"]
+        == 1
+    )
+    assert body["account_pilot"]["cash_flow_valuation_integrity_error_records"] == 0
     assert body["import_supported"] is False
     assert "다시 가져오거나" in body["boundary"]
     assert "인증" in body["boundary"]
@@ -4130,7 +4253,9 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         **sufficient_account_pilot,
         "current_policy_loss_breach": False,
         "record_integrity_required": True,
-        "record_integrity_error_records": 1,
+        "record_integrity_error_records": 0,
+        "cash_flow_valuation_integrity_required": True,
+        "cash_flow_valuation_integrity_error_records": 1,
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
@@ -4152,6 +4277,9 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert (
         damaged_record_body["account_pilot_loss_guard"]["status"]
         == "record_integrity_failed"
+    )
+    assert "입·출금 직전 평가 1건" in (
+        damaged_record_body["account_pilot_loss_guard"]["message"]
     )
     assert damaged_record_body["contribution_plan"]["status"] == "blocked"
     assert sum(

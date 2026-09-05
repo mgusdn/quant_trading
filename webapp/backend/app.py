@@ -1381,11 +1381,89 @@ def _cash_flow_valuation_summary(
     valuations: list[dict[str, Any]],
 ) -> dict[str, Any]:
     used_ids = _used_cash_flow_valuation_ids(observations)
-    current = [
+    integrity_checks = {
+        id(item): portfolio.verify_account_cash_flow_valuation_record(
+            item, required=True,
+        )
+        for item in valuations
+        if isinstance(item, dict)
+        and portfolio.account_cash_flow_valuation_integrity_required(item)
+    }
+    integrity_errors = [
+        str(check["error"])
+        for check in integrity_checks.values()
+        if check["error"]
+    ]
+    integrity_error_ids = {
+        str(item.get("valuation_id") or "").strip()
+        for item in valuations
+        if isinstance(item, dict)
+        and id(item) in integrity_checks
+        and not integrity_checks[id(item)]["valid"]
+        and str(item.get("valuation_id") or "").strip()
+    }
+    current_all = [
         item for item in valuations
         if isinstance(item, dict)
         and str(item.get("policy_fingerprint") or "") == policy_fingerprint
     ]
+    current = [
+        item for item in current_all
+        if id(item) not in integrity_checks or integrity_checks[id(item)]["valid"]
+    ]
+    integrity_required = str(policy_fingerprint).startswith(
+        f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
+    )
+    current_ids = [
+        str(item.get("valuation_id") or "").strip()
+        for item in current
+        if str(item.get("valuation_id") or "").strip()
+    ]
+    seen_ids: set[str] = set()
+    duplicate_ids: set[str] = set()
+    for valuation_id in current_ids:
+        if valuation_id in seen_ids:
+            duplicate_ids.add(valuation_id)
+        seen_ids.add(valuation_id)
+    current_by_id = {
+        str(item.get("valuation_id") or "").strip(): item
+        for item in current
+        if str(item.get("valuation_id") or "").strip()
+    }
+    linked_hashes: dict[str, set[str]] = {}
+    if integrity_required:
+        for observation in observations:
+            if (
+                not isinstance(observation, dict)
+                or str(observation.get("policy_fingerprint") or "")
+                != policy_fingerprint
+            ):
+                continue
+            flows = observation.get("external_cash_flows") or []
+            if not isinstance(flows, list):
+                continue
+            for flow in flows:
+                if not isinstance(flow, dict):
+                    continue
+                valuation_id = str(flow.get("valuation_id") or "").strip()
+                if valuation_id:
+                    linked_hashes.setdefault(valuation_id, set()).add(str(
+                        flow.get("valuation_record_sha256") or ""
+                    ).strip().lower())
+    missing_linked_ids = sorted(
+        valuation_id for valuation_id in linked_hashes
+        if valuation_id not in current_by_id
+    )
+    mismatched_linked_ids = sorted(
+        valuation_id for valuation_id, hashes in linked_hashes.items()
+        if valuation_id in current_by_id
+        and hashes != {
+            str(current_by_id[valuation_id].get("record_sha256") or "").strip().lower()
+        }
+    )
+    additional_linked_error_ids = (
+        set(missing_linked_ids) | set(mismatched_linked_ids)
+    ) - integrity_error_ids
     latest_by_flow: dict[tuple[str, float], dict[str, Any]] = {}
     for item in current:
         key = (
@@ -1413,12 +1491,38 @@ def _cash_flow_valuation_summary(
     ]
     pending.sort(key=lambda item: item["recorded_at"], reverse=True)
     return {
-        "cash_flow_valuation_records": len(current),
+        "cash_flow_valuation_records": len(current_all),
         "superseded_cash_flow_valuation_records": len(current) - len(active),
         "excluded_cash_flow_valuation_records": sum(
             1 for item in valuations
             if isinstance(item, dict)
             and str(item.get("policy_fingerprint") or "") != policy_fingerprint
+        ),
+        "cash_flow_valuation_integrity_required": integrity_required,
+        "cash_flow_valuation_integrity_version": (
+            portfolio.ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION
+        ),
+        "cash_flow_valuation_schema_version": (
+            portfolio.ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION
+        ),
+        "cash_flow_valuation_integrity_checked_records": len(integrity_checks),
+        "cash_flow_valuation_integrity_verified_records": sum(
+            1 for check in integrity_checks.values() if check["valid"]
+        ),
+        "cash_flow_valuation_integrity_error_records": (
+            len(integrity_errors)
+            + len(additional_linked_error_ids)
+            + len(duplicate_ids - integrity_error_ids)
+        ),
+        "cash_flow_valuation_duplicate_records": len(duplicate_ids),
+        "cash_flow_valuation_missing_linked_records": len(missing_linked_ids),
+        "cash_flow_valuation_mismatched_linked_records": len(
+            mismatched_linked_ids
+        ),
+        "cash_flow_valuation_integrity_boundary": (
+            "입·출금 직전 서버 평가의 SHA-256도 우발적 손상과 정상 API 밖 변경을 "
+            "탐지하고 연결된 원본의 누락도 확인하지만 비밀키 전자서명이나 토스 거래 "
+            "증명은 아니에요."
         ),
         "pending_cash_flow_valuations": pending,
     }
@@ -1538,15 +1642,32 @@ def _attach_cash_flow_valuations(
 ) -> list[dict[str, Any]]:
     """정책·날짜·금액이 정확히 맞는 미사용 서버 평가액만 현금흐름에 연결한다."""
     valuations = portfolio_cash_flow_valuation_store.load()
+    usable_valuations: list[dict[str, Any]] = []
+    for item in valuations:
+        if not isinstance(item, dict):
+            continue
+        integrity = portfolio.verify_account_cash_flow_valuation_record(
+            item,
+            required=portfolio.account_cash_flow_valuation_integrity_required(
+                item,
+            ),
+        )
+        if not integrity["valid"]:
+            if str(item.get("policy_fingerprint") or "") == policy_fingerprint:
+                raise ValueError(
+                    "현재 정책의 현금흐름 시점 평가 기록이 손상되어 연결할 수 없어요: "
+                    + str(integrity["error"])
+                )
+            continue
+        usable_valuations.append(item)
     used_ids = _used_cash_flow_valuation_ids(
         observations, exclude_recorded_at=exclude_recorded_at,
     )
     attached: list[dict[str, Any]] = []
     for flow in flows:
         candidates = [
-            item for item in valuations
-            if isinstance(item, dict)
-            and str(item.get("policy_fingerprint") or "") == policy_fingerprint
+            item for item in usable_valuations
+            if str(item.get("policy_fingerprint") or "") == policy_fingerprint
             and str(item.get("expected_occurrence_on") or "") == flow["occurred_on"]
             and abs(
                 float(item.get("expected_amount_krw") or 0)
@@ -1582,6 +1703,9 @@ def _attach_cash_flow_valuations(
             "valuation_expected_amount_krw": float(valuation["expected_amount_krw"]),
             "valuation_policy_fingerprint": policy_fingerprint,
             "valuation_source": "toss_account_query",
+            "valuation_record_sha256": str(
+                valuation.get("record_sha256") or ""
+            ),
         })
     return attached
 
@@ -1750,7 +1874,10 @@ def api_portfolio_account_cash_flow_valuation(
         ).hexdigest()
         current_weights = account_analysis.get("current_weights") or {}
         valuation = {
-            "schema_version": 1,
+            "schema_version": portfolio.ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION,
+            "record_integrity_version": (
+                portfolio.ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION
+            ),
             "valuation_id": valuation_id,
             "recorded_at": recorded_at,
             "expected_occurrence_on": expected_on,
@@ -1775,6 +1902,9 @@ def api_portfolio_account_cash_flow_valuation(
             "purpose": "before_external_cash_flow",
             "user_confirmation": True,
         }
+        valuation["record_sha256"] = (
+            portfolio.account_cash_flow_valuation_record_sha256(valuation)
+        )
         items = portfolio_cash_flow_valuation_store.append(valuation)
         return {
             "valuation": valuation,

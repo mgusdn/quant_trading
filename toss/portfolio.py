@@ -52,9 +52,11 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 30
+ACCOUNT_PILOT_POLICY_VERSION = 31
 ACCOUNT_OBSERVATION_SCHEMA_VERSION = 5
 ACCOUNT_OBSERVATION_INTEGRITY_VERSION = 1
+ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION = 2
+ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION = 1
 NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT = 10.0
 INSTRUMENT_REGISTRY_REVIEW_MONTHS = 3
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
@@ -1063,6 +1065,17 @@ def account_pilot_methodology() -> dict[str, Any]:
         "cash_flow_valuation_capacity_behavior": (
             "reject_new_write_without_deleting_history"
         ),
+        "cash_flow_valuation_schema_version": (
+            ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION
+        ),
+        "cash_flow_valuation_integrity": {
+            "version": ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION,
+            "algorithm": "sha256_canonical_json",
+            "scope": "entire_valuation_except_record_sha256",
+            "required_for_current_policy": True,
+            "mismatch_treatment": "exclude_from_linking_and_block_all_amount_suggestions",
+            "checksum_is_signature": False,
+        },
         "audit_write_serialization": "thread_lock_and_sidecar_flock",
         "audit_write_durability": "file_fsync_atomic_replace_directory_fsync",
         "maximum_interval_days": ACCOUNT_PILOT_MAX_INTERVAL_DAYS,
@@ -1600,7 +1613,7 @@ def account_observation_record_sha256(observation: dict[str, Any]) -> str:
 def verify_account_observation_record(
     observation: dict[str, Any], *, required: bool,
 ) -> dict[str, Any]:
-    """p30 관찰의 스키마·출처·전체 레코드 체크섬을 검증한다."""
+    """현재 보호 형식 관찰의 스키마·출처·전체 레코드 체크섬을 검증한다."""
     if not required:
         return {"valid": True, "required": False, "error": None}
     try:
@@ -1622,6 +1635,26 @@ def verify_account_observation_record(
             "loss_checkpoint",
         }:
             raise ValueError("관찰 역할을 확인할 수 없어요.")
+        if str(observation.get("policy_fingerprint") or "").startswith(
+            f"p{ACCOUNT_PILOT_POLICY_VERSION}-"
+        ):
+            flows = observation.get("external_cash_flows") or []
+            if not isinstance(flows, list):
+                raise ValueError("관찰의 외부 입·출금 목록 형식이 올바르지 않아요.")
+            for flow in flows:
+                if not isinstance(flow, dict):
+                    raise ValueError("관찰의 외부 입·출금 항목 형식이 올바르지 않아요.")
+                if not str(flow.get("valuation_id") or "").strip():
+                    continue
+                valuation_sha256 = str(
+                    flow.get("valuation_record_sha256") or ""
+                ).strip().lower()
+                if len(valuation_sha256) != 64 or any(
+                    char not in "0123456789abcdef" for char in valuation_sha256
+                ):
+                    raise ValueError(
+                        "연결된 현금흐름 시점 평가의 SHA-256이 누락되거나 올바르지 않아요."
+                    )
         if len(stored_sha256) != 64 or any(
             char not in "0123456789abcdef" for char in stored_sha256
         ):
@@ -1646,6 +1679,110 @@ def account_cash_flow_valuations_fingerprint(
         valuations, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def account_cash_flow_valuation_integrity_required(
+    valuation: dict[str, Any],
+) -> bool:
+    """현재 보호 형식이라고 표시된 평가 기록은 정책 지문 손상도 놓치지 않는다."""
+    if not isinstance(valuation, dict):
+        return False
+    return bool(
+        valuation.get("schema_version")
+        == ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION
+        or valuation.get("record_integrity_version")
+        == ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION
+        or str(valuation.get("policy_fingerprint") or "").startswith(
+            f"p{ACCOUNT_PILOT_POLICY_VERSION}-"
+        )
+    )
+
+
+def account_cash_flow_valuation_record_sha256(
+    valuation: dict[str, Any],
+) -> str:
+    """입·출금 직전 서버 평가 한 건의 재현 가능한 체크섬을 만든다."""
+    if not isinstance(valuation, dict):
+        raise ValueError("현금흐름 시점 평가는 객체 형식이어야 해요.")
+    canonical = {
+        key: value for key, value in valuation.items()
+        if key != "record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "현금흐름 시점 평가를 무결성 지문으로 직렬화할 수 없어요."
+        ) from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_account_cash_flow_valuation_record(
+    valuation: dict[str, Any], *, required: bool,
+) -> dict[str, Any]:
+    """현재 보호 형식 평가의 스키마·출처·전체 레코드 체크섬을 검증한다."""
+    if not required:
+        return {"valid": True, "required": False, "error": None}
+    try:
+        schema_version = valuation.get("schema_version")
+        integrity_version = valuation.get("record_integrity_version")
+        source = str(valuation.get("data_source") or "")
+        purpose = str(valuation.get("purpose") or "")
+        policy_fingerprint = str(
+            valuation.get("policy_fingerprint") or ""
+        ).strip()
+        valuation_id = str(valuation.get("valuation_id") or "").strip().lower()
+        stored_sha256 = str(valuation.get("record_sha256") or "").strip().lower()
+        if schema_version != ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION:
+            raise ValueError(
+                "현금흐름 시점 평가 스키마가 "
+                f"v{ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION}가 아니에요."
+            )
+        if integrity_version != ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION:
+            raise ValueError("현금흐름 시점 평가 무결성 버전이 현재 방식과 다릅니다.")
+        if source != "toss_account_query":
+            raise ValueError("현금흐름 시점 평가의 서버 조회 출처를 확인할 수 없어요.")
+        if purpose != "before_external_cash_flow":
+            raise ValueError("현금흐름 시점 평가의 기록 목적을 확인할 수 없어요.")
+        if valuation.get("user_confirmation") is not True:
+            raise ValueError("현금흐름 시점 평가의 사용자 확인을 검증할 수 없어요.")
+        if not policy_fingerprint:
+            raise ValueError("현금흐름 시점 평가의 정책 지문이 없어요.")
+        if len(valuation_id) != 64 or any(
+            char not in "0123456789abcdef" for char in valuation_id
+        ):
+            raise ValueError("현금흐름 시점 평가 식별자가 올바르지 않아요.")
+        if len(stored_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_sha256
+        ):
+            raise ValueError("현금흐름 시점 평가 SHA-256이 누락되거나 올바르지 않아요.")
+        recorded_at = datetime.fromisoformat(str(valuation.get("recorded_at") or ""))
+        expected_on = date.fromisoformat(
+            str(valuation.get("expected_occurrence_on") or "")
+        )
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("현금흐름 시점 평가 기록 시각에 시간대가 없어요.")
+        if recorded_at.date() != expected_on:
+            raise ValueError("현금흐름 예정일이 서버 평가 기록일과 다릅니다.")
+        expected_amount = float(valuation.get("expected_amount_krw"))
+        total_value = float(valuation.get("total_value_krw"))
+        if (
+            not math.isfinite(expected_amount) or expected_amount == 0
+            or not math.isfinite(total_value) or total_value <= 0
+        ):
+            raise ValueError("현금흐름 시점 평가액과 예정금액이 올바르지 않아요.")
+        expected_sha256 = account_cash_flow_valuation_record_sha256(valuation)
+        if not hmac.compare_digest(stored_sha256, expected_sha256):
+            raise ValueError("현금흐름 시점 평가 SHA-256이 현재 내용과 일치하지 않아요.")
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "required": True, "error": str(exc)}
+    return {"valid": True, "required": True, "error": None}
 
 
 def build_goal_funding_plan(profile: dict[str, Any]) -> dict[str, Any]:
@@ -4396,9 +4533,18 @@ def build_account_pilot_loss_guard(
     record_integrity_error_records = int(
         pilot.get("record_integrity_error_records") or 0
     )
+    cash_flow_valuation_integrity_error_records = int(
+        pilot.get("cash_flow_valuation_integrity_error_records") or 0
+    )
     record_integrity_blocked = bool(
-        pilot.get("record_integrity_required")
-        and record_integrity_error_records > 0
+        (
+            pilot.get("record_integrity_required")
+            and record_integrity_error_records > 0
+        )
+        or (
+            pilot.get("cash_flow_valuation_integrity_required")
+            and cash_flow_valuation_integrity_error_records > 0
+        )
     )
     drawdown_raw = pilot.get("loss_breach_drawdown_pct")
     ceiling_raw = pilot.get("loss_breach_ceiling_pct")
@@ -4431,6 +4577,9 @@ def build_account_pilot_loss_guard(
         ),
         "record_integrity_blocked": record_integrity_blocked,
         "record_integrity_error_records": record_integrity_error_records,
+        "cash_flow_valuation_integrity_error_records": (
+            cash_flow_valuation_integrity_error_records
+        ),
     }
     if active_breach:
         breach_detail = (
@@ -4467,9 +4616,10 @@ def build_account_pilot_loss_guard(
             "within_limit": False,
             "blocks_amounts": True,
             "message": (
-                f"저장된 실계좌 관찰 {record_integrity_error_records}건의 서버 기록 "
-                "체크섬이 맞지 않아요. 손상된 기록을 금액 판단에 사용하지 않고, 원본을 "
-                "내보내 확인한 뒤 새 p30 기준점부터 다시 관찰하기 전에는 월 적립·"
+                f"저장된 실계좌 관찰 {record_integrity_error_records}건, 입·출금 직전 "
+                f"평가 {cash_flow_valuation_integrity_error_records}건의 서버 기록 체크섬을 "
+                "확인할 수 없어요. 손상된 기록을 금액 판단에 사용하지 않고, 원본을 "
+                "내보내 확인한 뒤 새 p31 기준점부터 다시 관찰하기 전에는 월 적립·"
                 "리밸런싱 참고금액·신규 진입 비교와 큰 비중 검토를 잠가요."
             ),
         }

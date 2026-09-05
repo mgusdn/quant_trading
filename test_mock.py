@@ -730,6 +730,15 @@ def test_portfolio_contribution_policy_and_adherence_history():
         ),
         "checksum_is_signature": False,
     }
+    assert methodology["account"]["pilot"]["cash_flow_valuation_schema_version"] == 2
+    assert methodology["account"]["pilot"]["cash_flow_valuation_integrity"] == {
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_valuation_except_record_sha256",
+        "required_for_current_policy": True,
+        "mismatch_treatment": "exclude_from_linking_and_block_all_amount_suggestions",
+        "checksum_is_signature": False,
+    }
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
     assert methodology["account"]["pilot"]["large_cash_flow_readiness_treatment"] == (
         "reset_streak_even_when_cash_flow_time_valued"
@@ -941,9 +950,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m38-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c38-")
-    assert pilot_methodology_fingerprint.startswith("pm30-")
+    assert pilot_methodology_fingerprint.startswith("pm31-")
     assert policy_fingerprint.startswith("v38-")
-    assert pilot_fingerprint.startswith("p30-")
+    assert pilot_fingerprint.startswith("p31-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -3608,6 +3617,14 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     pending_pilot_loss = portfolio.build_account_pilot_loss_guard(None)
     assert pending_pilot_loss["status"] == "pending"
     assert pending_pilot_loss["blocks_amounts"] is False
+    damaged_valuation_guard = portfolio.build_account_pilot_loss_guard({
+        **continuity_pilot,
+        "cash_flow_valuation_integrity_required": True,
+        "cash_flow_valuation_integrity_error_records": 1,
+    })
+    assert damaged_valuation_guard["status"] == "record_integrity_failed"
+    assert damaged_valuation_guard["blocks_amounts"] is True
+    assert "입·출금 직전 평가 1건" in damaged_valuation_guard["message"]
 
     invested_growth = {**clean, "total_value_krw": 120, "values_krw": {
         "equity": 96, "bond": 12, "gold": 6, "cash": 6,
@@ -6321,6 +6338,35 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert portfolio.account_cash_flow_valuations_fingerprint([{
         "valuation_id": "valuation-1", "total_value_krw": 10_000_001,
     }]) != valuation_fingerprint
+    protected_valuation = {
+        "schema_version": portfolio.ACCOUNT_CASH_FLOW_VALUATION_SCHEMA_VERSION,
+        "record_integrity_version": (
+            portfolio.ACCOUNT_CASH_FLOW_VALUATION_INTEGRITY_VERSION
+        ),
+        "valuation_id": "a" * 64,
+        "recorded_at": "2026-09-05T09:00:00+09:00",
+        "expected_occurrence_on": "2026-09-05",
+        "expected_amount_krw": 1_000_000,
+        "policy_fingerprint": (
+            f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-integrity-test"
+        ),
+        "total_value_krw": 10_000_000,
+        "data_source": "toss_account_query",
+        "purpose": "before_external_cash_flow",
+        "user_confirmation": True,
+    }
+    protected_valuation["record_sha256"] = (
+        portfolio.account_cash_flow_valuation_record_sha256(protected_valuation)
+    )
+    assert portfolio.verify_account_cash_flow_valuation_record(
+        protected_valuation, required=True,
+    )["valid"] is True
+    damaged_valuation = {**protected_valuation, "total_value_krw": 1}
+    damaged_check = portfolio.verify_account_cash_flow_valuation_record(
+        damaged_valuation, required=True,
+    )
+    assert damaged_check["valid"] is False
+    assert "SHA-256" in str(damaged_check["error"])
     value = 10_000_000.0
     for index, observed_on in enumerate(observation_dates[1:], start=1):
         start_on = date.fromisoformat(observation_dates[index - 1])

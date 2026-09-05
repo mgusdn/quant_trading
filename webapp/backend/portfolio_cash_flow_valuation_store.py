@@ -59,6 +59,18 @@ def append(
         or valuation.get("data_source") != "toss_account_query"
     ):
         raise ValueError("현금흐름 시점 평가 기록의 필수값이 올바르지 않아요.")
+    from toss import portfolio  # 평가 기록도 관찰과 같은 단일 무결성 구현을 쓴다.
+    integrity = portfolio.verify_account_cash_flow_valuation_record(
+        valuation,
+        required=portfolio.account_cash_flow_valuation_integrity_required(
+            valuation,
+        ),
+    )
+    if not integrity["valid"]:
+        raise ValueError(
+            "현금흐름 시점 평가 레코드 무결성을 확인할 수 없어요: "
+            + str(integrity["error"])
+        )
 
     resolved_path = Path(path)
     with private_json_lock(resolved_path):
