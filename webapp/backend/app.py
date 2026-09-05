@@ -856,6 +856,7 @@ def _load_security_types(
     보유 심볼을 받았을 때는 모든 종목을 오래된 전체종목 캐시 대신
     ``GET /api/v1/stocks``로 확인한다. 조회 실패는 계좌 검증을 중단하고,
     응답에서 빠진 종목은 이후 분석에서 미분류로 남겨 금액 제안을 차단한다.
+    메타데이터가 필요하면 국내 종목의 현재 활성 매수 유의사항도 공식 경로로 확인한다.
     """
     if client is not None and symbols is not None:
         normalized = list(dict.fromkeys(
@@ -865,6 +866,21 @@ def _load_security_types(
         rows: list[dict[str, Any]] = []
         for start in range(0, len(normalized), 200):
             rows.extend(market.get_stock_infos(client, normalized[start:start + 200]))
+        if include_metadata:
+            enriched_rows: list[dict[str, Any]] = []
+            for row in rows:
+                enriched = dict(row)
+                market_name = str(row.get("market") or "").strip().upper()
+                if market_name in {"KOSPI", "KOSDAQ", "KR_ETC"}:
+                    enriched["activeWarnings"] = market.get_stock_warnings(
+                        client, str(row.get("symbol") or ""),
+                    )
+                    enriched["activeWarningsChecked"] = True
+                else:
+                    enriched["activeWarnings"] = []
+                    enriched["activeWarningsChecked"] = False
+                enriched_rows.append(enriched)
+            rows = enriched_rows
         return (
             portfolio.build_security_reference_map(rows)
             if include_metadata else portfolio.build_security_type_map(rows)

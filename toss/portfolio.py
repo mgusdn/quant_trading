@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 25
+OPERATING_POLICY_VERSION = 26
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,17 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 24
+ACCOUNT_PILOT_POLICY_VERSION = 25
+NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
+    "VI_STATIC", "VI_DYNAMIC", "VI_STATIC_AND_DYNAMIC",
+})
+SUPPORTED_PORTFOLIO_MARKETS = frozenset({
+    "KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX", "KR_ETC", "US_ETC",
+})
+SUPPORTED_PORTFOLIO_SECURITY_TYPES = frozenset({
+    "STOCK", "FOREIGN_STOCK", "DEPOSITARY_RECEIPT", "INFRASTRUCTURE_FUND",
+    "REIT", "ETF", "FOREIGN_ETF", "ETN", "STOCK_WARRANTS",
+})
 TOSS_HOLDINGS_API_SCOPE_NOTE = (
     "토스 보유자산 API는 국내·미국 주식을 반환하고 해외 옵션·직접 채권은 "
     "제외해요. 큰 비중 투자 검토와 실계좌 관찰 전에 연결 계좌에 이런 미포함 "
@@ -934,10 +944,14 @@ def account_pilot_methodology() -> dict[str, Any]:
         "holdings_api_scope": "kr_us_stocks_excludes_overseas_options_and_bonds",
         "holdings_api_scope_confirmation_required": True,
         "security_type_source": "fresh_get_api_v1_stocks_for_all_current_holdings",
+        "active_warning_source": (
+            "fresh_get_api_v1_stocks_symbol_warnings_for_korean_current_holdings"
+        ),
         "missing_security_type_treatment": "unclassified_and_blocked",
         "instrument_eligibility": (
-            "active_non_suspended_non_liquidation_and_unleveraged_fund_required"
+            "active_non_suspended_non_liquidation_unleveraged_and_no_blocking_warning_required"
         ),
+        "blocking_active_warning_policy": "all_except_transient_vi",
         "ineligible_instrument_observation_treatment": "retain_loss_observations_but_block_amounts",
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
@@ -1092,10 +1106,14 @@ def operating_policy_methodology() -> dict[str, Any]:
             },
             "classification": {
                 "security_type_source": "fresh_get_api_v1_stocks_for_all_current_holdings",
+                "active_warning_source": (
+                    "fresh_get_api_v1_stocks_symbol_warnings_for_korean_current_holdings"
+                ),
                 "missing_security_type_treatment": "unclassified_and_blocked",
                 "instrument_eligibility": (
-                    "active_non_suspended_non_liquidation_and_unleveraged_fund_required"
+                    "active_non_suspended_non_liquidation_unleveraged_and_no_blocking_warning_required"
                 ),
+                "blocking_active_warning_policy": "all_except_transient_vi",
                 "ineligible_instrument_observation_treatment": (
                     "retain_loss_observations_but_block_amounts"
                 ),
@@ -7050,6 +7068,12 @@ def build_security_reference_map(
             "krx_trading_suspended": detail.get("krxTradingSuspended"),
             "nxt_supported": detail.get("nxtSupported"),
             "nxt_trading_suspended": detail.get("nxtTradingSuspended"),
+            "active_warnings_checked": item.get("activeWarningsChecked") is True,
+            "active_warning_types": sorted({
+                str(row.get("warningType") or "").strip().upper()
+                for row in item.get("activeWarnings", [])
+                if isinstance(row, dict) and str(row.get("warningType") or "").strip()
+            }) if isinstance(item.get("activeWarnings"), list) else [],
         }
     return references
 
@@ -7562,6 +7586,7 @@ def analyze_account(
             status = ""
             market_name = ""
             leverage_factor: float | None = None
+            active_warning_types: list[str] = []
             if security_reference is None:
                 restriction_reason = "현재 공식 종목정보를 확인하지 못했어요."
             else:
@@ -7572,9 +7597,15 @@ def analyze_account(
                 ).upper()
                 if not security_type:
                     restriction_reason = "공식 종목유형이 누락됐어요."
+                elif security_type not in SUPPORTED_PORTFOLIO_SECURITY_TYPES:
+                    restriction_reason = f"지원하지 않는 공식 종목유형이에요: {security_type}"
                 elif status != "ACTIVE":
                     restriction_reason = (
                         f"공식 상장 상태가 {status or '누락'}이라 정상 운용 대상으로 볼 수 없어요."
+                    )
+                elif market_name not in SUPPORTED_PORTFOLIO_MARKETS:
+                    restriction_reason = (
+                        f"공식 상장 시장이 {market_name or '누락'}이라 상품 상태를 확정할 수 없어요."
                     )
                 elif reference_currency != currency:
                     restriction_reason = (
@@ -7620,6 +7651,27 @@ def analyze_account(
                         restriction_reason = "정리매매 중인 종목은 장기 기본비중에 포함하지 않아요."
                     elif krx_suspended or nxt_suspended is True:
                         restriction_reason = "거래정지 상태가 확인돼 신규 금액 판단을 중지해요."
+                    if restriction_reason is None:
+                        warnings_checked = (
+                            security_reference.get("active_warnings_checked") is True
+                        )
+                        raw_warning_types = security_reference.get("active_warning_types")
+                        if not warnings_checked or not isinstance(raw_warning_types, list):
+                            restriction_reason = "국내 종목의 활성 매수 유의사항을 확인하지 못했어요."
+                        else:
+                            active_warning_types = sorted({
+                                str(value or "").strip().upper()
+                                for value in raw_warning_types if str(value or "").strip()
+                            })
+                            blocking_warnings = [
+                                value for value in active_warning_types
+                                if value not in NON_BLOCKING_TRANSIENT_WARNING_TYPES
+                            ]
+                            if blocking_warnings:
+                                restriction_reason = (
+                                    "활성 매수 유의사항이 있어 큰 비중 운용 대상으로 볼 수 없어요: "
+                                    + ", ".join(blocking_warnings)
+                                )
             if restriction_reason is not None:
                 restricted_by_symbol[symbol] = {
                     "symbol": symbol,
@@ -7628,6 +7680,7 @@ def analyze_account(
                     "status": status or None,
                     "market": market_name or None,
                     "leverage_factor": leverage_factor,
+                    "active_warning_types": active_warning_types,
                     "reason": restriction_reason,
                 }
         if registered_asset_class is not None:
@@ -7796,7 +7849,8 @@ def analyze_account(
             "within_limit": True,
             "restricted_holdings": [],
             "message": (
-                "현재 공식 종목정보에서 상장·거래 상태와 ETF·ETN 레버리지 배수를 확인했어요. "
+                "현재 공식 종목정보에서 상장·거래 상태, 국내 활성 매수 유의사항과 "
+                "ETF·ETN 레버리지 배수를 확인했어요. "
                 "미국 종목의 장중 일시 거래중단은 이 정보만으로 확인할 수 없어요."
             ),
         }

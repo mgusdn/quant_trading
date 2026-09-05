@@ -400,6 +400,7 @@ def _security_reference(
     market_name: str = "NASDAQ",
     currency: str = "KRW",
     leverage_factor: str | None = None,
+    active_warning_types: tuple[str, ...] = (),
 ) -> dict:
     is_korean = market_name in {"KOSPI", "KOSDAQ", "KR_ETC"}
     return {
@@ -413,6 +414,8 @@ def _security_reference(
         "krx_trading_suspended": False if is_korean else None,
         "nxt_supported": False if is_korean else None,
         "nxt_trading_suspended": None,
+        "active_warnings_checked": is_korean,
+        "active_warning_types": list(active_warning_types),
     }
 
 
@@ -800,8 +803,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "unclassified_and_blocked"
     )
     assert (
+        methodology["account"]["classification"]["active_warning_source"]
+        == "fresh_get_api_v1_stocks_symbol_warnings_for_korean_current_holdings"
+    )
+    assert (
         methodology["account"]["classification"]["instrument_eligibility"]
-        == "active_non_suspended_non_liquidation_and_unleveraged_fund_required"
+        == "active_non_suspended_non_liquidation_unleveraged_and_no_blocking_warning_required"
     )
     assert (
         methodology["account"]["pilot"]["ineligible_instrument_observation_treatment"]
@@ -847,12 +854,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m25-")
+    assert methodology_fingerprint.startswith("m26-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c25-")
-    assert pilot_methodology_fingerprint.startswith("pm24-")
-    assert policy_fingerprint.startswith("v25-")
-    assert pilot_fingerprint.startswith("p24-")
+    assert core_methodology_fingerprint.startswith("c26-")
+    assert pilot_methodology_fingerprint.startswith("pm25-")
+    assert policy_fingerprint.startswith("v26-")
+    assert pilot_fingerprint.startswith("p25-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2966,6 +2973,8 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
             "liquidationTrading": False, "krxTradingSuspended": False,
             "nxtSupported": False, "nxtTradingSuspended": None,
         },
+        "activeWarningsChecked": True,
+        "activeWarnings": [],
     }])
     eligible = portfolio.analyze_account(
         [{"symbol": "005930", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
@@ -2976,6 +2985,72 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert eligible["instrument_eligibility_guard"]["status"] == "within_limit"
     assert eligible["actionable"] is True
+
+    investment_warning = portfolio.analyze_account(
+        [{"symbol": "WARN", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={
+            "WARN": _security_reference(
+                "STOCK", market_name="KOSPI",
+                active_warning_types=("INVESTMENT_WARNING",),
+            ),
+        },
+        require_security_metadata=True,
+    )
+    assert investment_warning["instrument_eligibility_guard"]["status"] == "blocked"
+    assert "INVESTMENT_WARNING" in investment_warning["instrument_eligibility_guard"]["message"]
+
+    unknown_warning = portfolio.analyze_account(
+        [{"symbol": "NEWCODE", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={
+            "NEWCODE": _security_reference(
+                "STOCK", market_name="KOSPI",
+                active_warning_types=("FUTURE_WARNING_CODE",),
+            ),
+        },
+        require_security_metadata=True,
+    )
+    assert unknown_warning["instrument_eligibility_guard"]["status"] == "blocked"
+    assert "FUTURE_WARNING_CODE" in unknown_warning["instrument_eligibility_guard"]["message"]
+
+    unknown_security_type = portfolio.analyze_account(
+        [{"symbol": "NEWTYPE", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={"NEWTYPE": _security_reference("FUTURE_SECURITY_TYPE")},
+        classification_overrides={"NEWTYPE": "equity"},
+        require_security_metadata=True,
+    )
+    assert unknown_security_type["instrument_eligibility_guard"]["status"] == "blocked"
+    assert "FUTURE_SECURITY_TYPE" in unknown_security_type["instrument_eligibility_guard"]["message"]
+
+    missing_market_reference = _security_reference("STOCK")
+    missing_market_reference["market"] = ""
+    missing_market = portfolio.analyze_account(
+        [{"symbol": "NOMARKET", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={"NOMARKET": missing_market_reference},
+        require_security_metadata=True,
+    )
+    assert missing_market["instrument_eligibility_guard"]["status"] == "blocked"
+    assert "상장 시장이 누락" in missing_market["instrument_eligibility_guard"]["message"]
+
+    transient_vi = portfolio.analyze_account(
+        [{"symbol": "VI", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={
+            "VI": _security_reference(
+                "STOCK", market_name="KOSPI", active_warning_types=("VI_STATIC",),
+            ),
+        },
+        require_security_metadata=True,
+    )
+    assert transient_vi["instrument_eligibility_guard"]["status"] == "within_limit"
 
     leveraged_reference = {
         "LEV2": _security_reference(
@@ -5589,6 +5664,34 @@ def test_get_stock_infos_uses_official_endpoint_and_rejects_untrusted_rows():
     print("✅ market.get_stock_infos: 공식 엔드포인트·중복 제거·응답 신뢰경계 검증 OK")
 
 
+def test_get_stock_warnings_preserves_unknown_codes_and_rejects_bad_rows():
+    client = make_client()
+    payload = {"result": [
+        {"warningType": "investment_warning", "exchange": "KRX"},
+        {"warningType": "future_warning_code", "exchange": None},
+    ]}
+    with mock.patch.object(client, "get", return_value=payload) as fake_get:
+        rows = market.get_stock_warnings(client, "005930")
+    fake_get.assert_called_once_with("/api/v1/stocks/005930/warnings")
+    assert [row["warningType"] for row in rows] == [
+        "INVESTMENT_WARNING", "FUTURE_WARNING_CODE",
+    ]
+
+    for symbol, response in (
+        ("BAD,$", {"result": []}),
+        ("005930", {"result": "not-a-list"}),
+        ("005930", {"result": ["not-an-object"]}),
+        ("005930", {"result": [{"warningType": ""}]}),
+    ):
+        with mock.patch.object(client, "get", return_value=response):
+            try:
+                market.get_stock_warnings(client, symbol)
+                raise AssertionError("잘못된 종목 유의사항을 거부해야 해요")
+            except ValueError:
+                pass
+    print("✅ market.get_stock_warnings: 활성 유의사항·신규 코드 신뢰경계 검증 OK")
+
+
 def test_cache_load_all_stocks_aggregates_markets_and_tags_market_field():
     c = make_client()
     per_market = {
@@ -6319,7 +6422,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p24-current-policy"
+    current_policy_id = "p25-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
@@ -6538,6 +6641,7 @@ if __name__ == "__main__":
     test_fetch_symbols_skips_404_and_continues_rest()
     test_get_all_stocks_calls_correct_endpoint_and_validates_market()
     test_get_stock_infos_uses_official_endpoint_and_rejects_untrusted_rows()
+    test_get_stock_warnings_preserves_unknown_codes_and_rejects_bad_rows()
     test_cache_load_all_stocks_aggregates_markets_and_tags_market_field()
     test_cache_load_all_stocks_refreshes_after_max_age()
     test_cache_search_stocks_ranks_symbol_then_name_then_contains()

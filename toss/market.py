@@ -79,6 +79,31 @@ def get_stock_infos(client: TossClient, symbols: list[str]) -> list[dict[str, An
     return normalized_result
 
 
+def get_stock_warnings(client: TossClient, symbol: str) -> list[dict[str, Any]]:
+    """한 종목의 현재 활성 매수 유의사항을 공식 응답에서 읽는다.
+
+    서버 문서가 알 수 없는 새 ``warningType``도 허용하라고 명시하므로 비어 있지
+    않은 코드는 대문자로 보존한다. 호출자가 큰 비중 정책에서 새 코드를 보수적으로
+    처리할 수 있도록 임의로 버리거나 기존 enum에 맞춰 축소하지 않는다.
+    """
+    normalized = str(symbol or "").strip().upper()
+    if not normalized or not _STOCK_SYMBOL_PATTERN.fullmatch(normalized):
+        raise ValueError(f"종목 심볼 형식이 올바르지 않아요: {symbol}")
+    data = client.get(f"/api/v1/stocks/{normalized}/warnings")
+    result = data.get("result") if isinstance(data, dict) else data
+    if not isinstance(result, list):
+        raise ValueError("종목 매수 유의사항 응답 형식이 올바르지 않아요.")
+    normalized_result: list[dict[str, Any]] = []
+    for row in result:
+        if not isinstance(row, dict):
+            raise ValueError("종목 매수 유의사항 항목 형식이 올바르지 않아요.")
+        warning_type = str(row.get("warningType") or "").strip().upper()
+        if not warning_type:
+            raise ValueError("종목 매수 유의사항에 warningType이 없어요.")
+        normalized_result.append({**row, "warningType": warning_type})
+    return normalized_result
+
+
 VALID_STOCK_MARKETS = (
     "KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX", "KR_ETC", "US_ETC",
 )

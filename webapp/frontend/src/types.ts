@@ -530,6 +530,7 @@ export interface PortfolioAccountAnalysis {
       status?: string | null
       market?: string | null
       leverage_factor?: number | null
+      active_warning_types?: string[]
       reason: string
     }>
     message: string

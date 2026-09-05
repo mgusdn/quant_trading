@@ -2135,7 +2135,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm24-")
+    assert body["methodology_fingerprint"].startswith("pm25-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -3005,7 +3005,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m25-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m26-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3117,17 +3117,27 @@ def test_portfolio_security_types_use_fresh_official_metadata_in_batches():
     symbols = [f"SYM{i:03d}" for i in range(201)] + ["sym000"]
 
     def stock_infos(_client, requested):
-        return [
-            {
+        rows = []
+        for symbol in requested:
+            is_korean = symbol == "SYM199"
+            rows.append({
                 "symbol": symbol,
                 "securityType": "ETF" if symbol == "SYM200" else "STOCK",
-                "status": "ACTIVE", "market": "NASDAQ", "currency": "KRW",
+                "status": "ACTIVE", "market": "KOSPI" if is_korean else "NASDAQ",
+                "currency": "KRW",
                 "leverageFactor": "1" if symbol == "SYM200" else None,
-            }
-            for symbol in requested
-        ]
+                "koreanMarketDetail": {
+                    "liquidationTrading": False, "krxTradingSuspended": False,
+                    "nxtSupported": False, "nxtTradingSuspended": None,
+                } if is_korean else None,
+            })
+        return rows
 
     with mock.patch.object(market, "get_stock_infos", side_effect=stock_infos) as lookup, \
+         mock.patch.object(
+             market, "get_stock_warnings",
+             return_value=[{"warningType": "INVESTMENT_WARNING"}],
+         ) as warning_lookup, \
          mock.patch.object(cache, "load_all_stocks") as stale_cache:
         security_types = appmod._load_security_types(
             account_client, symbols, include_metadata=True,
@@ -3139,6 +3149,9 @@ def test_portfolio_security_types_use_fresh_official_metadata_in_batches():
     assert security_types["SYM000"]["security_type"] == "STOCK"
     assert security_types["SYM200"]["security_type"] == "ETF"
     assert security_types["SYM200"]["leverage_factor"] == "1"
+    warning_lookup.assert_called_once_with(account_client, "SYM199")
+    assert security_types["SYM199"]["active_warnings_checked"] is True
+    assert security_types["SYM199"]["active_warning_types"] == ["INVESTMENT_WARNING"]
     stale_cache.assert_not_called()
     print("✅ 계좌 종목유형: 현재 보유 심볼만 공식 API에서 200개씩 조회 OK")
 
