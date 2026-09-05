@@ -2194,6 +2194,21 @@ export function PortfolioPage() {
                     </span>
                   </div>
                 )}
+                {plan.account.scale_continuity_guard && (
+                  <div className={`surface-note ${plan.account.scale_continuity_guard.blocks_amounts ? "warning-note" : ""}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>마지막 관찰 뒤 계좌 규모:</strong> {plan.account.scale_continuity_guard.message}
+                      {plan.account.scale_continuity_guard.maximum_continuity_preserving_total_increase_krw !== null && (
+                        <small style={{ display: "block", marginTop: 4 }}>
+                          새 관찰 전 계좌 총액 순증가 한도 {formatWon(plan.account.scale_continuity_guard.maximum_continuity_preserving_total_increase_krw)}
+                          {" · "}{plan.account.scale_continuity_guard.maximum_increase_pct.toFixed(0)}% 미만
+                        </small>
+                      )}
+                    </span>
+                  </div>
+                )}
                 {plan.account.valuation_reconciliation && (
                   <div className={`surface-note ${plan.account.valuation_reconciliation.within_tolerance ? "" : "warning-note"}`}
                     style={{ marginBottom: 8 }}>

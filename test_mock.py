@@ -900,6 +900,8 @@ def test_portfolio_contribution_policy_and_adherence_history():
         ]
         == "strictly_less_than"
     )
+    assert methodology["account"]["unobserved_account_scale"]["maximum_increase_pct"] == 10
+    assert methodology["account"]["unobserved_account_scale"]["boundary"] == "strictly_less_than"
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -909,11 +911,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m33-")
+    assert methodology_fingerprint.startswith("m34-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c33-")
+    assert core_methodology_fingerprint.startswith("c34-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v33-")
+    assert policy_fingerprint.startswith("v34-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -3393,11 +3395,12 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert allowed["status"] == "evidence_needed"
     assert allowed["can_consider_large_allocation"] is False
     assert allowed["checks_passed"] == 9
-    assert allowed["checks_total"] == 11
+    assert allowed["checks_total"] == 12
     allowed_checks = {row["id"]: row for row in allowed["criteria"]}
     assert allowed_checks["account_connection"]["status"] == "passed"
     assert allowed_checks["account_product_scope"]["status"] == "passed"
     assert allowed_checks["account_cash_continuity"]["status"] == "pending"
+    assert allowed_checks["account_scale_continuity"]["status"] == "pending"
     assert allowed_checks["account_pilot"]["status"] == "pending"
 
     pilot_pending = add_account_checks(
@@ -3408,7 +3411,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pilot_pending["status"] == "evidence_needed"
     assert pilot_pending["can_consider_large_allocation"] is False
-    assert pilot_pending["checks_total"] == 11
+    assert pilot_pending["checks_total"] == 12
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
@@ -3469,7 +3472,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         },
     )
     assert pilot_allowed["status"] == "eligible_for_review"
-    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 11
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 12
 
     continuity_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,
@@ -3499,6 +3502,42 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pending_continuity["status"] == "pending"
     assert pending_continuity["blocks_amounts"] is False
+
+    exact_scale = portfolio.build_account_scale_continuity_guard(
+        continuity_pilot, 11_000_000,
+    )
+    assert exact_scale["status"] == "over_limit"
+    assert exact_scale["blocks_amounts"] is True
+    assert exact_scale["unobserved_total_increase_pct"] == 10
+    assert exact_scale["maximum_continuity_preserving_total_increase_krw"] == 999_999
+    below_scale = portfolio.build_account_scale_continuity_guard(
+        continuity_pilot, 10_999_999,
+    )
+    assert below_scale["status"] == "within_limit"
+    assert below_scale["blocks_amounts"] is False
+    missing_scale = portfolio.build_account_scale_continuity_guard(
+        {**continuity_pilot, "latest_total_value_krw": None}, 10_999_999,
+    )
+    assert missing_scale["status"] == "incomplete"
+    assert missing_scale["blocks_amounts"] is True
+
+    invested_growth = {**clean, "total_value_krw": 120, "values_krw": {
+        "equity": 96, "bond": 12, "gold": 6, "cash": 6,
+    }}
+    invested_growth_gate = add_account_checks(
+        readiness, scope, loss, current_loss, invested_growth, {
+            "status": "sufficient", "meets_large_allocation_standard": True,
+            "message": "12개월 관찰 완료",
+            "latest_total_value_krw": 100,
+            "latest_cash_value_krw": 5,
+        },
+    )
+    invested_growth_checks = {
+        row["id"]: row for row in invested_growth_gate["criteria"]
+    }
+    assert invested_growth_checks["account_cash_continuity"]["status"] == "passed"
+    assert invested_growth_checks["account_scale_continuity"]["status"] == "blocked"
+    assert invested_growth_gate["status"] == "blocked"
 
     disconnected = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
         readiness, {

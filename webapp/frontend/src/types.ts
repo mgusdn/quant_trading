@@ -646,6 +646,18 @@ export interface PortfolioAccountAnalysis {
     maximum_continuity_preserving_increase_krw: number | null
     message: string
   }
+  scale_continuity_guard?: {
+    status: "pending" | "incomplete" | "within_limit" | "over_limit"
+    within_limit: boolean
+    blocks_amounts: boolean
+    maximum_increase_pct: number
+    latest_total_value_krw: number | null
+    current_total_value_krw: number | null
+    unobserved_total_increase_krw: number | null
+    unobserved_total_increase_pct: number | null
+    maximum_continuity_preserving_total_increase_krw: number | null
+    message: string
+  }
 }
 
 export interface PortfolioAccountCashFlow {
@@ -895,7 +907,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "profile_freshness" | "instrument_registry" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_product_scope" | "account_scope" | "account_cash_continuity" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_instrument_eligibility" | "account_concentration" | "account_pilot"
+    id: "protected_capital" | "profile_freshness" | "instrument_registry" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_product_scope" | "account_scope" | "account_cash_continuity" | "account_scale_continuity" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_instrument_eligibility" | "account_concentration" | "account_pilot"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string

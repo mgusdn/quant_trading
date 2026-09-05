@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 33
+OPERATING_POLICY_VERSION = 34
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1329,6 +1329,18 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "boundary": "strictly_less_than",
                 "over_limit_treatment": (
                     "block_amounts_and_large_allocation_until_observed"
+                ),
+            },
+            "unobserved_account_scale": {
+                "reference": "latest_current_policy_observation_total_value",
+                "current_source": "fresh_connected_account_total_value",
+                "maximum_increase_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
+                "boundary": "strictly_less_than",
+                "over_limit_treatment": (
+                    "block_amounts_and_large_allocation_until_observed"
+                ),
+                "market_gain_treatment": (
+                    "conservatively_require_new_observation_when_indistinguishable"
                 ),
             },
             "pilot": account_pilot_methodology(),
@@ -3886,6 +3898,110 @@ def build_account_cash_continuity_guard(
     }
 
 
+def build_account_scale_continuity_guard(
+    account_pilot: dict[str, Any] | None,
+    current_total_value_krw: float | None,
+    *,
+    maximum_increase_pct: float = ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
+) -> dict[str, Any]:
+    """이미 매수된 신규 자금도 마지막 관찰의 작은 계좌 규모를 재사용하지 못하게 한다.
+
+    계좌 총액 증가는 시장 수익과 외부 입금이 섞여 있어 원인을 자동 확정할 수 없다. 큰
+    자금 투입의 안전 게이트에서는 오탐보다 작은 파일럿 재사용이 더 위험하므로, 충분 상태의
+    마지막 관찰 총액보다 새 조회 총액이 경계 이상 커지면 새 월 관찰 전까지 금액을 잠근다.
+    """
+    try:
+        threshold_pct = float(maximum_increase_pct)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("미관찰 계좌 규모 증가 한도는 유한한 0 초과 비율이어야 해요.") from exc
+    if not math.isfinite(threshold_pct) or threshold_pct <= 0:
+        raise ValueError("미관찰 계좌 규모 증가 한도는 유한한 0 초과 비율이어야 해요.")
+
+    pilot_ready = bool(
+        account_pilot
+        and account_pilot.get("status") == "sufficient"
+        and account_pilot.get("meets_large_allocation_standard")
+    )
+    common = {
+        "maximum_increase_pct": threshold_pct,
+        "latest_total_value_krw": None,
+        "current_total_value_krw": None,
+        "unobserved_total_increase_krw": None,
+        "unobserved_total_increase_pct": None,
+        "maximum_continuity_preserving_total_increase_krw": None,
+    }
+    if not pilot_ready:
+        return {
+            **common,
+            "status": "pending",
+            "within_limit": False,
+            "blocks_amounts": False,
+            "message": (
+                "실계좌 파일럿이 충분 상태가 되면 마지막 관찰의 계좌 총액을 새 계좌 "
+                "조회와 대조해요."
+            ),
+        }
+
+    try:
+        latest_total = float(account_pilot.get("latest_total_value_krw"))
+        current_total = float(current_total_value_krw)
+        if (
+            not math.isfinite(latest_total) or latest_total <= 0
+            or not math.isfinite(current_total) or current_total < 0
+        ):
+            raise ValueError
+    except (TypeError, ValueError):
+        return {
+            **common,
+            "status": "incomplete",
+            "within_limit": False,
+            "blocks_amounts": True,
+            "message": (
+                "마지막 실계좌 관찰과 현재 계좌의 총액을 같은 기준으로 대조할 수 없어 "
+                "신규 투입·리밸런싱 금액과 큰 비중 검토를 잠갔어요."
+            ),
+        }
+
+    total_increase = max(current_total - latest_total, 0.0)
+    increase_pct = total_increase / latest_total * 100
+    threshold_amount = latest_total * threshold_pct / 100
+    maximum_increase = max(int(math.ceil(threshold_amount) - 1), 0)
+    within_limit = increase_pct + 1e-9 < threshold_pct
+    normalized = {
+        **common,
+        "latest_total_value_krw": int(round(latest_total)),
+        "current_total_value_krw": int(round(current_total)),
+        "unobserved_total_increase_krw": int(round(total_increase)),
+        "unobserved_total_increase_pct": round(increase_pct, 6),
+        "maximum_continuity_preserving_total_increase_krw": maximum_increase,
+    }
+    if within_limit:
+        return {
+            **normalized,
+            "status": "within_limit",
+            "within_limit": True,
+            "blocks_amounts": False,
+            "message": (
+                f"마지막 관찰 뒤 계좌 총액 순증가 {total_increase:,.0f}원이 당시 총액의 "
+                f"{increase_pct:.1f}%로 {threshold_pct:g}% 미만이에요. 외부 입·출금은 다음 "
+                "월 관찰에서 별도로 확인해야 해요."
+            ),
+        }
+    return {
+        **normalized,
+        "status": "over_limit",
+        "within_limit": False,
+        "blocks_amounts": True,
+        "message": (
+            f"현재 계좌 총액이 마지막 관찰보다 {total_increase:,.0f}원 늘어 당시 총액의 "
+            f"{increase_pct:.1f}%예요. 내부 계좌 규모 경계 {threshold_pct:g}% 이상이므로 새 "
+            "월 관찰 전에는 신규 투입·리밸런싱 금액과 큰 비중 검토를 잠가요. 이미 ETF를 "
+            "매수했거나 시장 상승으로 늘어난 금액도 자동으로 구분할 수 없어 보수적으로 "
+            "같은 절차를 적용해요."
+        ),
+    }
+
+
 def add_unavailable_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     account_pilot: dict[str, Any] | None,
@@ -4004,6 +4120,17 @@ def add_account_checks_to_large_allocation_readiness(
         or "상장·거래 상태와 레버리지 배수를 현재 공식 종목정보로 확인해야 해요."
     )
     pilot_ready, pilot_blocked, pilot_detail = _account_pilot_gate_state(account_pilot)
+    scale_continuity_guard = account_analysis.get("scale_continuity_guard")
+    if not isinstance(scale_continuity_guard, dict):
+        scale_continuity_guard = build_account_scale_continuity_guard(
+            account_pilot, account_analysis.get("total_value_krw"),
+        )
+    scale_continuity_ready = scale_continuity_guard.get("status") == "within_limit"
+    scale_continuity_blocked = scale_continuity_guard.get("blocks_amounts") is True
+    scale_continuity_detail = str(
+        scale_continuity_guard.get("message")
+        or "마지막 관찰 뒤 현재 계좌 총액 증가를 확인해야 해요."
+    )
     cash_continuity_guard = account_analysis.get("cash_continuity_guard")
     if not isinstance(cash_continuity_guard, dict):
         account_values = account_analysis.get("values_krw")
@@ -4052,6 +4179,15 @@ def add_account_checks_to_large_allocation_readiness(
                 "blocked" if cash_continuity_blocked else "pending"
             ),
             "detail": cash_continuity_detail,
+        },
+        {
+            "id": "account_scale_continuity",
+            "label": "마지막 관찰 뒤 계좌 규모",
+            "status": (
+                "passed" if scale_continuity_ready else
+                "blocked" if scale_continuity_blocked else "pending"
+            ),
+            "detail": scale_continuity_detail,
         },
         {
             "id": "account_loss",
@@ -4113,7 +4249,8 @@ def add_account_checks_to_large_allocation_readiness(
         "checks_total": len(criteria),
     }
     if (
-        not holdings_scope_ready or not scope_ready or cash_continuity_blocked
+        not holdings_scope_ready or not scope_ready
+        or cash_continuity_blocked or scale_continuity_blocked
         or not loss_ready or not current_loss_ready
         or reference_loss_blocked or not classification_ready or not instrument_ready
         or not concentration_ready

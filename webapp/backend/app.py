@@ -2156,11 +2156,15 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_pilot,
                     (preliminary_account.get("values_krw") or {}).get("cash"),
                 )
+                scale_continuity_guard = portfolio.build_account_scale_continuity_guard(
+                    account_pilot, preliminary_account.get("total_value_krw"),
+                )
                 account_safety_ready = bool(
                     capital_ready
                     and holdings_api_scope_confirmed
                     and scope_guard["can_use_account_amounts"]
                     and not cash_continuity_guard["blocks_amounts"]
+                    and not scale_continuity_guard["blocks_amounts"]
                     and preliminary_account["instrument_eligibility_guard"]["within_limit"]
                     and account_loss_guard["status"] == "within_limits"
                     and current_loss_guard["status"] == "within_limits"
@@ -2174,6 +2178,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_safety_reason = scope_guard["message"]
                 elif cash_continuity_guard["blocks_amounts"]:
                     account_safety_reason = cash_continuity_guard["message"]
+                elif scale_continuity_guard["blocks_amounts"]:
+                    account_safety_reason = scale_continuity_guard["message"]
                 elif not preliminary_account["instrument_eligibility_guard"]["within_limit"]:
                     account_safety_reason = preliminary_account[
                         "instrument_eligibility_guard"
@@ -2211,6 +2217,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     "holdings_api_scope_note": portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE,
                     "scope_guard": scope_guard,
                     "cash_continuity_guard": cash_continuity_guard,
+                    "scale_continuity_guard": scale_continuity_guard,
                     "loss_guard": account_loss_guard,
                     "reference_loss_guard": account_reference_loss_guard,
                     "current_loss_guard": current_loss_guard,
