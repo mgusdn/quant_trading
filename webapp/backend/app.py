@@ -845,7 +845,29 @@ def _load_market_regime() -> dict[str, Any]:
         }
 
 
-def _load_security_types() -> dict[str, str]:
+def _load_security_types(
+    client: TossClient | None = None,
+    symbols: list[str] | None = None,
+) -> dict[str, str]:
+    """계좌 보유종목은 현재 공식 응답으로 분류하고, 그 밖에는 캐시만 읽는다.
+
+    보유 심볼을 받았을 때는 고정 상품 레지스트리에 없는 종목을 오래된 전체종목
+    캐시 대신 ``GET /api/v1/stocks``로 확인한다. 조회 실패는 계좌 검증을 중단하고,
+    응답에서 빠진 종목은 이후 분석에서 미분류로 남겨 금액 제안을 차단한다.
+    """
+    if client is not None and symbols is not None:
+        normalized = list(dict.fromkeys(
+            str(symbol or "").strip().upper() for symbol in symbols
+            if (
+                str(symbol or "").strip()
+                and str(symbol or "").strip().upper()
+                not in portfolio.INSTRUMENT_ASSET_CLASS
+            )
+        ))
+        rows: list[dict[str, Any]] = []
+        for start in range(0, len(normalized), 200):
+            rows.extend(market.get_stock_infos(client, normalized[start:start + 200]))
+        return portfolio.build_security_type_map(rows)
     try:
         stocks = cache.load_all_stocks(
             None, max_age_hours=24 * 365 * 100, cache_dir=CACHE_DIR,
@@ -1451,9 +1473,14 @@ def _read_complete_portfolio_account(
         exchange_rate = market.get_exchange_rate(client)
     except Exception:  # noqa: BLE001
         exchange_rate = None
+    holdings_items = holdings.get("items", [])
+    security_types = _load_security_types(
+        client,
+        [str(item.get("symbol") or "") for item in holdings_items],
+    )
     account_analysis = portfolio.analyze_account(
-        holdings.get("items", []), buying_krw, buying_usd, exchange_rate,
-        target_weights, security_types=_load_security_types(),
+        holdings_items, buying_krw, buying_usd, exchange_rate,
+        target_weights, security_types=security_types,
         classification_overrides=saved.get("classification_overrides", {}),
         threshold_pct=portfolio.PORTFOLIO_REBALANCE_THRESHOLD_PCT,
         can_rebalance=False,
@@ -2054,7 +2081,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     ),
                     require_reported_profit_loss=True,
                 )
-                security_types = _load_security_types()
+                security_types = _load_security_types(
+                    client,
+                    [str(item.get("symbol") or "") for item in holdings_items],
+                )
                 preliminary_account = portfolio.analyze_account(
                     holdings_items, buying_krw, buying_usd, exchange_rate,
                     allocation["final"], security_types=security_types,

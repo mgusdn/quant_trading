@@ -6,9 +6,13 @@ symbol 표기: 국내 6자리 코드("005930"), 미국 티커("AAPL")
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from .client import TossClient
+
+
+_STOCK_SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9.\-]+$")
 
 
 def get_prices(client: TossClient, symbols: list[str]) -> list[dict[str, Any]]:
@@ -22,6 +26,56 @@ def get_prices(client: TossClient, symbols: list[str]) -> list[dict[str, Any]]:
         raise ValueError("현재가 조회는 한 번에 최대 200개 종목까지 가능해요.")
     data = client.get("/api/v1/prices", params={"symbols": ",".join(symbols)})
     return data.get("result", []) if isinstance(data, dict) else data
+
+
+def get_stock_infos(client: TossClient, symbols: list[str]) -> list[dict[str, Any]]:
+    """현재 보유 심볼의 공식 종목 유형을 최대 200개씩 조회한다.
+
+    포트폴리오 계좌 분석은 일반 주식과 ETF를 이름으로 추측하지 않는다. 토스의
+    ``GET /api/v1/stocks`` 응답에 있는 ``securityType``을 사용하고, 누락된 심볼은
+    호출자가 미분류로 남겨 금액 제안을 막는다.
+    """
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_symbol in symbols:
+        symbol = str(raw_symbol or "").strip().upper()
+        if not symbol or not _STOCK_SYMBOL_PATTERN.fullmatch(symbol):
+            raise ValueError(f"종목 심볼 형식이 올바르지 않아요: {raw_symbol}")
+        if symbol not in seen:
+            normalized.append(symbol)
+            seen.add(symbol)
+    if not normalized:
+        return []
+    if len(normalized) > 200:
+        raise ValueError("종목 기본 정보 조회는 한 번에 최대 200개 종목까지 가능해요.")
+    data = client.get("/api/v1/stocks", params={"symbols": ",".join(normalized)})
+    result = data.get("result") if isinstance(data, dict) else data
+    if not isinstance(result, list):
+        raise ValueError("종목 기본 정보 응답 형식이 올바르지 않아요.")
+    requested = set(normalized)
+    types_by_symbol: dict[str, str] = {}
+    normalized_result: list[dict[str, Any]] = []
+    for row in result:
+        if not isinstance(row, dict):
+            raise ValueError("종목 기본 정보 항목 형식이 올바르지 않아요.")
+        response_symbol = str(row.get("symbol") or "").strip().upper()
+        if response_symbol not in requested:
+            raise ValueError(
+                f"요청하지 않은 종목 기본 정보가 포함됐어요: {response_symbol or '알 수 없음'}"
+            )
+        response_type = str(row.get("securityType") or "").strip().upper()
+        previous_type = types_by_symbol.get(response_symbol)
+        if previous_type is not None and previous_type != response_type:
+            raise ValueError(
+                f"같은 종목의 유형이 서로 다르게 반환됐어요: {response_symbol}"
+            )
+        types_by_symbol[response_symbol] = response_type
+        normalized_result.append({
+            **row,
+            "symbol": response_symbol,
+            "securityType": response_type,
+        })
+    return normalized_result
 
 
 VALID_STOCK_MARKETS = (

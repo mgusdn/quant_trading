@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 22
+OPERATING_POLICY_VERSION = 23
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 21
+ACCOUNT_PILOT_POLICY_VERSION = 22
 TOSS_HOLDINGS_API_SCOPE_NOTE = (
     "토스 보유자산 API는 국내·미국 주식을 반환하고 해외 옵션·직접 채권은 "
     "제외해요. 큰 비중 투자 검토와 실계좌 관찰 전에 연결 계좌에 이런 미포함 "
@@ -933,6 +933,8 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "holdings_api_scope": "kr_us_stocks_excludes_overseas_options_and_bonds",
         "holdings_api_scope_confirmation_required": True,
+        "security_type_source": "fresh_get_api_v1_stocks_for_unregistered_current_holdings",
+        "missing_security_type_treatment": "unclassified_and_blocked",
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
         "known_stock_classification": "equity_even_when_override_conflicts",
@@ -1083,6 +1085,8 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "unconfirmed_blocks_amounts_and_large_allocation": True,
             },
             "classification": {
+                "security_type_source": "fresh_get_api_v1_stocks_for_unregistered_current_holdings",
+                "missing_security_type_treatment": "unclassified_and_blocked",
                 "registered_instrument_precedence": True,
                 "known_stock_forced_to_equity": True,
                 "override_scope": "unregistered_non_stock_or_unknown_only",

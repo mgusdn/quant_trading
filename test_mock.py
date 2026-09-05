@@ -721,6 +721,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "official_base_quote_match_positive_finite_rate"
     )
     assert methodology["account"]["pilot"]["holdings_api_scope_confirmation_required"] is True
+    assert (
+        methodology["account"]["pilot"]["security_type_source"]
+        == "fresh_get_api_v1_stocks_for_unregistered_current_holdings"
+    )
+    assert (
+        methodology["account"]["classification"]["security_type_source"]
+        == "fresh_get_api_v1_stocks_for_unregistered_current_holdings"
+    )
+    assert (
+        methodology["account"]["classification"]["missing_security_type_treatment"]
+        == "unclassified_and_blocked"
+    )
     assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["response_pair_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["reference_rate_not_execution_rate"] is True
@@ -754,12 +766,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m22-")
+    assert methodology_fingerprint.startswith("m23-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c22-")
-    assert pilot_methodology_fingerprint.startswith("pm21-")
-    assert policy_fingerprint.startswith("v22-")
-    assert pilot_fingerprint.startswith("p21-")
+    assert core_methodology_fingerprint.startswith("c23-")
+    assert pilot_methodology_fingerprint.startswith("pm22-")
+    assert policy_fingerprint.startswith("v23-")
+    assert pilot_fingerprint.startswith("p22-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -5366,6 +5378,42 @@ def test_get_all_stocks_calls_correct_endpoint_and_validates_market():
     print("✅ market.get_all_stocks: 엔드포인트 파라미터 + market 검증 OK")
 
 
+def test_get_stock_infos_uses_official_endpoint_and_rejects_untrusted_rows():
+    client = make_client()
+    response_rows = [
+        {"symbol": "aapl", "name": "Apple", "securityType": "stock"},
+        {"symbol": "069500", "name": "KODEX 200", "securityType": "ETF"},
+    ]
+    with mock.patch.object(client, "get", return_value={"result": response_rows}) as fake_get:
+        rows = market.get_stock_infos(client, ["aapl", "069500", "AAPL"])
+    fake_get.assert_called_once_with(
+        "/api/v1/stocks", params={"symbols": "AAPL,069500"},
+    )
+    assert rows == [
+        {"symbol": "AAPL", "name": "Apple", "securityType": "STOCK"},
+        {"symbol": "069500", "name": "KODEX 200", "securityType": "ETF"},
+    ]
+
+    invalid_cases = (
+        (["AAPL,$BAD"], {"result": []}),
+        (["AAPL"], {"result": "not-a-list"}),
+        (["AAPL"], {"result": [{"symbol": "MSFT", "securityType": "STOCK"}]}),
+        (["AAPL"], {"result": [
+            {"symbol": "AAPL", "securityType": "STOCK"},
+            {"symbol": "AAPL", "securityType": "ETF"},
+        ]}),
+    )
+    for symbols, payload in invalid_cases:
+        with mock.patch.object(client, "get", return_value=payload):
+            try:
+                market.get_stock_infos(client, symbols)
+                raise AssertionError("잘못된 종목 기본 정보인데 예외가 안 났어요")
+            except ValueError:
+                pass
+    assert market.get_stock_infos(client, []) == []
+    print("✅ market.get_stock_infos: 공식 엔드포인트·중복 제거·응답 신뢰경계 검증 OK")
+
+
 def test_cache_load_all_stocks_aggregates_markets_and_tags_market_field():
     c = make_client()
     per_market = {
@@ -6096,7 +6144,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p21-current-policy"
+    current_policy_id = "p22-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
@@ -6314,6 +6362,7 @@ if __name__ == "__main__":
     test_fetch_symbols_skips_cached_and_sleeps_between_network_calls()
     test_fetch_symbols_skips_404_and_continues_rest()
     test_get_all_stocks_calls_correct_endpoint_and_validates_market()
+    test_get_stock_infos_uses_official_endpoint_and_rejects_untrusted_rows()
     test_cache_load_all_stocks_aggregates_markets_and_tags_market_field()
     test_cache_load_all_stocks_refreshes_after_max_age()
     test_cache_search_stocks_ranks_symbol_then_name_then_contains()

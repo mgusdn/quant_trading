@@ -2116,7 +2116,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm21-")
+    assert body["methodology_fingerprint"].startswith("pm22-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2986,7 +2986,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m22-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m23-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3093,6 +3093,32 @@ def test_portfolio_plan_blocks_all_amounts_when_protected_capital_does_not_recon
     print("✅ /api/portfolio-plan: 보호자금 중복·월 현금흐름 적자 시 모든 금액 제안 차단 OK")
 
 
+def test_portfolio_security_types_use_fresh_official_metadata_in_batches():
+    account_client = object()
+    symbols = [f"SYM{i:03d}" for i in range(201)] + ["sym000"]
+
+    def stock_infos(_client, requested):
+        return [
+            {
+                "symbol": symbol,
+                "securityType": "ETF" if symbol == "SYM200" else "STOCK",
+            }
+            for symbol in requested
+        ]
+
+    with mock.patch.object(market, "get_stock_infos", side_effect=stock_infos) as lookup, \
+         mock.patch.object(cache, "load_all_stocks") as stale_cache:
+        security_types = appmod._load_security_types(account_client, symbols)
+
+    assert lookup.call_count == 2
+    assert lookup.call_args_list[0].args == (account_client, symbols[:200])
+    assert lookup.call_args_list[1].args == (account_client, ["SYM200"])
+    assert security_types["SYM000"] == "STOCK"
+    assert security_types["SYM200"] == "ETF"
+    stale_cache.assert_not_called()
+    print("✅ 계좌 종목유형: 현재 보유 심볼만 공식 API에서 200개씩 조회 OK")
+
+
 def test_portfolio_plan_connected_account_classifies_and_suggests():
     profile = _portfolio_profile(
         experience_level="over_3y", investable_assets_krw=100_000,
@@ -3116,11 +3142,14 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     def buying_power(_client, currency):
         return 10000 if currency == "KRW" else 0
 
+    account_client = object()
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
-         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(
+             appmod, "_load_security_types", return_value={"AAPL": "STOCK"},
+         ) as load_security_types, \
+         mock.patch.object(appmod, "get_client", return_value=account_client), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
@@ -3158,6 +3187,7 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
     assert account_body["rebalance_sequence"]["status"] == "review"
     assert account_body["rebalance_sequence"]["full_target_rebalance_after_trigger"] is True
+    load_security_types.assert_called_once_with(account_client, ["VT", "AAPL", "BND"])
     create_order.assert_not_called()
 
     unconfirmed_profile = {**profile, "toss_holdings_scope_confirmed": False}
@@ -4363,6 +4393,7 @@ if __name__ == "__main__":
     test_portfolio_plan_without_account_returns_target_and_no_orders()
     test_portfolio_plan_accepts_legacy_profile_without_loss_budget()
     test_portfolio_plan_blocks_all_amounts_when_protected_capital_does_not_reconcile()
+    test_portfolio_security_types_use_fresh_official_metadata_in_batches()
     test_portfolio_plan_connected_account_classifies_and_suggests()
     test_portfolio_plan_blocks_mismatched_toss_market_value_without_orders()
     test_portfolio_plan_blocks_amounts_when_connected_account_scope_is_larger()
