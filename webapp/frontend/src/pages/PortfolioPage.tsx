@@ -2179,6 +2179,21 @@ export function PortfolioPage() {
                     <span><strong>계좌 분석 범위:</strong> {plan.account.scope_guard.message}</span>
                   </div>
                 )}
+                {plan.account.cash_continuity_guard && (
+                  <div className={`surface-note ${plan.account.cash_continuity_guard.blocks_amounts ? "warning-note" : ""}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>마지막 관찰 뒤 현금 증가:</strong> {plan.account.cash_continuity_guard.message}
+                      {plan.account.cash_continuity_guard.maximum_continuity_preserving_increase_krw !== null && (
+                        <small style={{ display: "block", marginTop: 4 }}>
+                          새 관찰 전 현금 순증가 한도 {formatWon(plan.account.cash_continuity_guard.maximum_continuity_preserving_increase_krw)}
+                          {" · "}{plan.account.cash_continuity_guard.maximum_increase_pct.toFixed(0)}% 미만
+                        </small>
+                      )}
+                    </span>
+                  </div>
+                )}
                 {plan.account.valuation_reconciliation && (
                   <div className={`surface-note ${plan.account.valuation_reconciliation.within_tolerance ? "" : "warning-note"}`}
                     style={{ marginBottom: 8 }}>

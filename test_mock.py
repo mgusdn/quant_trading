@@ -888,6 +888,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["entry_comparison"]["maximum_new_cash_step_boundary"]
         == "strictly_less_than"
     )
+    assert (
+        methodology["account"]["unobserved_cash_continuity"][
+            "maximum_increase_pct"
+        ]
+        == 10
+    )
+    assert (
+        methodology["account"]["unobserved_cash_continuity"][
+            "boundary"
+        ]
+        == "strictly_less_than"
+    )
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -897,11 +909,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m32-")
+    assert methodology_fingerprint.startswith("m33-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c32-")
+    assert core_methodology_fingerprint.startswith("c33-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v32-")
+    assert policy_fingerprint.startswith("v33-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -3381,10 +3393,11 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert allowed["status"] == "evidence_needed"
     assert allowed["can_consider_large_allocation"] is False
     assert allowed["checks_passed"] == 9
-    assert allowed["checks_total"] == 10
+    assert allowed["checks_total"] == 11
     allowed_checks = {row["id"]: row for row in allowed["criteria"]}
     assert allowed_checks["account_connection"]["status"] == "passed"
     assert allowed_checks["account_product_scope"]["status"] == "passed"
+    assert allowed_checks["account_cash_continuity"]["status"] == "pending"
     assert allowed_checks["account_pilot"]["status"] == "pending"
 
     pilot_pending = add_account_checks(
@@ -3395,7 +3408,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pilot_pending["status"] == "evidence_needed"
     assert pilot_pending["can_consider_large_allocation"] is False
-    assert pilot_pending["checks_total"] == 10
+    assert pilot_pending["checks_total"] == 11
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
@@ -3451,10 +3464,41 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         readiness, scope, loss, current_loss, clean, {
             "status": "sufficient", "meets_large_allocation_standard": True,
             "message": "12개월 관찰 완료",
+            "latest_total_value_krw": 100,
+            "latest_cash_value_krw": 5,
         },
     )
     assert pilot_allowed["status"] == "eligible_for_review"
-    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 10
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 11
+
+    continuity_pilot = {
+        "status": "sufficient", "meets_large_allocation_standard": True,
+        "latest_total_value_krw": 10_000_000,
+        "latest_cash_value_krw": 500_000,
+    }
+    exact_continuity = portfolio.build_account_cash_continuity_guard(
+        continuity_pilot, 1_500_000,
+    )
+    assert exact_continuity["status"] == "over_limit"
+    assert exact_continuity["blocks_amounts"] is True
+    assert exact_continuity["unobserved_cash_increase_pct"] == 10
+    assert exact_continuity["maximum_continuity_preserving_increase_krw"] == 999_999
+    below_continuity = portfolio.build_account_cash_continuity_guard(
+        continuity_pilot, 1_499_999,
+    )
+    assert below_continuity["status"] == "within_limit"
+    assert below_continuity["blocks_amounts"] is False
+    missing_continuity = portfolio.build_account_cash_continuity_guard(
+        {**continuity_pilot, "latest_cash_value_krw": None}, 1_499_999,
+    )
+    assert missing_continuity["status"] == "incomplete"
+    assert missing_continuity["blocks_amounts"] is True
+    pending_continuity = portfolio.build_account_cash_continuity_guard(
+        {"status": "observing", "meets_large_allocation_standard": False},
+        1_500_000,
+    )
+    assert pending_continuity["status"] == "pending"
+    assert pending_continuity["blocks_amounts"] is False
 
     disconnected = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
         readiness, {
@@ -3497,8 +3541,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
 
     reference_over = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
-            "status": "sufficient", "meets_large_allocation_standard": True,
-            "message": "12개월 관찰 완료",
+            **continuity_pilot, "message": "12개월 관찰 완료",
         }, account_reference_loss_guard={
             "status": "over_limits", "within_limit": False,
             "message": "실제 계좌 환산손실 262만원이 예산 255만원을 초과",
@@ -3512,8 +3555,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
 
     reference_pending = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
-            "status": "sufficient", "meets_large_allocation_standard": True,
-            "message": "12개월 관찰 완료",
+            **continuity_pilot, "message": "12개월 관찰 완료",
         }, account_reference_loss_guard={
             "status": "needs_evidence", "within_limit": False,
             "message": "세 손실 기준이 필요",
@@ -6068,6 +6110,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["allocation_adherent_intervals"] == 12
     assert result["measurement_qualified_intervals"] == 12
     assert result["latest_total_value_krw"] == int(round(value))
+    assert result["latest_cash_value_krw"] == int(round(value * 0.05))
     assert result["latest_allocation_within_policy"] is True
     assert result["latest_max_deviation_pct"] == 0
     assert result["excluded_policy_observations"] == 1

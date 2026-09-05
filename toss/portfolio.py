@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 32
+OPERATING_POLICY_VERSION = 33
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1321,6 +1321,16 @@ def operating_policy_methodology() -> dict[str, Any]:
                     "lock_entry_options_and_observe_new_account_scale"
                 ),
             },
+            "unobserved_cash_continuity": {
+                "reference": "latest_current_policy_observation_cash_class_value",
+                "current_source": "fresh_connected_account_cash_class_value",
+                "threshold_basis": "latest_observation_total_value",
+                "maximum_increase_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
+                "boundary": "strictly_less_than",
+                "over_limit_treatment": (
+                    "block_amounts_and_large_allocation_until_observed"
+                ),
+            },
             "pilot": account_pilot_methodology(),
         },
         "protected_capital": {
@@ -2297,6 +2307,7 @@ def analyze_account_pilot(
             "current_interval_streak": 0,
             "latest_recorded_at": None,
             "latest_total_value_krw": None,
+            "latest_cash_value_krw": None,
             "earliest_next_observation_date": None,
             "observation_due_date": None,
             "is_stale": False,
@@ -2726,6 +2737,14 @@ def analyze_account_pilot(
             latest_total_value = None
     except (TypeError, ValueError):
         latest_total_value = None
+    latest_cash_value = None
+    latest_weights = latest_item.get("weights_pct")
+    if (
+        latest_total_value is not None
+        and latest_allocation["error"] is None
+        and isinstance(latest_weights, dict)
+    ):
+        latest_cash_value = latest_total_value * float(latest_weights["cash"]) / 100
     latest_interval_status = (
         "baseline" if len(matching) == 1 else str(interval_rows[-1]["status"])
     )
@@ -2853,6 +2872,9 @@ def analyze_account_pilot(
         "latest_recorded_at": str(latest_item.get("recorded_at")),
         "latest_total_value_krw": (
             int(round(latest_total_value)) if latest_total_value is not None else None
+        ),
+        "latest_cash_value_krw": (
+            int(round(latest_cash_value)) if latest_cash_value is not None else None
         ),
         "earliest_next_observation_date": (
             latest_on + timedelta(days=ACCOUNT_PILOT_MIN_INTERVAL_DAYS)
@@ -3755,6 +3777,115 @@ def _account_pilot_gate_state(
     return pilot_ready, pilot_blocked, detail
 
 
+def build_account_cash_continuity_guard(
+    account_pilot: dict[str, Any] | None,
+    current_cash_value_krw: float | None,
+    *,
+    maximum_increase_pct: float = ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
+) -> dict[str, Any]:
+    """마지막 관찰 뒤 확인되지 않은 큰 현금 증가가 금액 판단을 우회하지 못하게 한다.
+
+    파일럿이 아직 충분하지 않을 때는 기존 준비 절차가 이미 큰 비중을 잠그므로 이
+    검사를 별도 차단으로 중복 적용하지 않는다. 충분 상태일 때만 마지막 관찰의 현금
+    자산군과 새로 조회한 현금 자산군을 서버 값으로 대조한다. 증가는 마지막 관찰 총액
+    대비 큰 현금흐름 경계보다 엄격히 작아야 한다.
+    """
+    try:
+        threshold_pct = float(maximum_increase_pct)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("미관찰 현금 증가 한도는 유한한 0 초과 비율이어야 해요.") from exc
+    if not math.isfinite(threshold_pct) or threshold_pct <= 0:
+        raise ValueError("미관찰 현금 증가 한도는 유한한 0 초과 비율이어야 해요.")
+
+    pilot_ready = bool(
+        account_pilot
+        and account_pilot.get("status") == "sufficient"
+        and account_pilot.get("meets_large_allocation_standard")
+    )
+    common = {
+        "maximum_increase_pct": threshold_pct,
+        "latest_total_value_krw": None,
+        "latest_cash_value_krw": None,
+        "current_cash_value_krw": None,
+        "unobserved_cash_increase_krw": None,
+        "unobserved_cash_increase_pct": None,
+        "maximum_continuity_preserving_increase_krw": None,
+    }
+    if not pilot_ready:
+        return {
+            **common,
+            "status": "pending",
+            "within_limit": False,
+            "blocks_amounts": False,
+            "message": (
+                "실계좌 파일럿이 충분 상태가 되면 마지막 관찰 뒤 현금 자산군 증가를 "
+                "새 계좌 조회와 대조해요."
+            ),
+        }
+
+    try:
+        latest_total = float(account_pilot.get("latest_total_value_krw"))
+        latest_cash = float(account_pilot.get("latest_cash_value_krw"))
+        current_cash = float(current_cash_value_krw)
+        if (
+            not math.isfinite(latest_total) or latest_total <= 0
+            or not math.isfinite(latest_cash) or latest_cash < 0
+            or not math.isfinite(current_cash) or current_cash < 0
+            or latest_cash > latest_total + 1e-9
+        ):
+            raise ValueError
+    except (TypeError, ValueError):
+        return {
+            **common,
+            "status": "incomplete",
+            "within_limit": False,
+            "blocks_amounts": True,
+            "message": (
+                "마지막 실계좌 관찰과 현재 계좌의 현금 자산군 평가액을 같은 기준으로 "
+                "대조할 수 없어 신규 투입·리밸런싱 금액과 큰 비중 검토를 잠갔어요."
+            ),
+        }
+
+    cash_increase = max(current_cash - latest_cash, 0.0)
+    increase_pct = cash_increase / latest_total * 100
+    threshold_amount = latest_total * threshold_pct / 100
+    maximum_increase = max(int(math.ceil(threshold_amount) - 1), 0)
+    within_limit = increase_pct + 1e-9 < threshold_pct
+    normalized = {
+        **common,
+        "latest_total_value_krw": int(round(latest_total)),
+        "latest_cash_value_krw": int(round(latest_cash)),
+        "current_cash_value_krw": int(round(current_cash)),
+        "unobserved_cash_increase_krw": int(round(cash_increase)),
+        "unobserved_cash_increase_pct": round(increase_pct, 6),
+        "maximum_continuity_preserving_increase_krw": maximum_increase,
+    }
+    if within_limit:
+        return {
+            **normalized,
+            "status": "within_limit",
+            "within_limit": True,
+            "blocks_amounts": False,
+            "message": (
+                f"마지막 관찰 뒤 현금 자산군 순증가 {cash_increase:,.0f}원이 당시 계좌 총액의 "
+                f"{increase_pct:.1f}%로 {threshold_pct:g}% 미만이에요. 실제 외부 입·출금은 "
+                "다음 월 관찰에서 별도로 확인해야 해요."
+            ),
+        }
+    return {
+        **normalized,
+        "status": "over_limit",
+        "within_limit": False,
+        "blocks_amounts": True,
+        "message": (
+            f"마지막 관찰 뒤 현재 현금 자산군이 {cash_increase:,.0f}원 늘어 당시 계좌 총액의 "
+            f"{increase_pct:.1f}%예요. 내부 큰 현금흐름 경계 {threshold_pct:g}% 이상이므로, "
+            "이 증가분의 입·출금을 새 월 관찰에 확인하기 전에는 신규 투입·리밸런싱 금액과 "
+            "큰 비중 검토를 잠가요. 자산 매도로 늘어난 현금이어도 같은 방식으로 다시 확인해요."
+        ),
+    }
+
+
 def add_unavailable_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     account_pilot: dict[str, Any] | None,
@@ -3873,6 +4004,21 @@ def add_account_checks_to_large_allocation_readiness(
         or "상장·거래 상태와 레버리지 배수를 현재 공식 종목정보로 확인해야 해요."
     )
     pilot_ready, pilot_blocked, pilot_detail = _account_pilot_gate_state(account_pilot)
+    cash_continuity_guard = account_analysis.get("cash_continuity_guard")
+    if not isinstance(cash_continuity_guard, dict):
+        account_values = account_analysis.get("values_krw")
+        current_cash_value = (
+            account_values.get("cash") if isinstance(account_values, dict) else None
+        )
+        cash_continuity_guard = build_account_cash_continuity_guard(
+            account_pilot, current_cash_value,
+        )
+    cash_continuity_ready = cash_continuity_guard.get("status") == "within_limit"
+    cash_continuity_blocked = cash_continuity_guard.get("blocks_amounts") is True
+    cash_continuity_detail = str(
+        cash_continuity_guard.get("message")
+        or "마지막 관찰 뒤 현재 현금 자산군 증가를 확인해야 해요."
+    )
     holdings_scope_ready = holdings_api_scope_confirmed is True
     holdings_scope_detail = (
         "토스 API에서 제외되는 해외 옵션·직접 채권이 연결 계좌에 없음을 "
@@ -3897,6 +4043,15 @@ def add_account_checks_to_large_allocation_readiness(
             "label": "연결 계좌 분석 범위",
             "status": "passed" if scope_ready else "blocked",
             "detail": str(scope_guard.get("message") or "연결 계좌 분석 범위를 확인해야 해요."),
+        },
+        {
+            "id": "account_cash_continuity",
+            "label": "마지막 관찰 뒤 현금 증가",
+            "status": (
+                "passed" if cash_continuity_ready else
+                "blocked" if cash_continuity_blocked else "pending"
+            ),
+            "detail": cash_continuity_detail,
         },
         {
             "id": "account_loss",
@@ -3958,14 +4113,15 @@ def add_account_checks_to_large_allocation_readiness(
         "checks_total": len(criteria),
     }
     if (
-        not holdings_scope_ready or not scope_ready or not loss_ready or not current_loss_ready
+        not holdings_scope_ready or not scope_ready or cash_continuity_blocked
+        or not loss_ready or not current_loss_ready
         or reference_loss_blocked or not classification_ready or not instrument_ready
         or not concentration_ready
     ):
         result.update({
             "status": "blocked",
             "can_consider_large_allocation": False,
-            "headline": "연결 계좌의 분류·집중도·손실 기준을 먼저 맞추세요",
+            "headline": "연결 계좌의 현금 증가·분류·집중도·손실 기준을 먼저 맞추세요",
             "next_action": next(
                 criterion["detail"] for criterion in account_criteria
                 if criterion["status"] == "blocked"

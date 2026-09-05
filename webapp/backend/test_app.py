@@ -3096,7 +3096,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m32-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m33-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3330,7 +3330,8 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
         if row["id"].startswith("account_")
     }
     assert set(account_checks) == {
-        "account_connection", "account_product_scope", "account_scope", "account_loss",
+        "account_connection", "account_product_scope", "account_scope",
+        "account_cash_continuity", "account_loss",
         "account_reference_loss",
         "account_current_loss", "account_classification", "account_instrument_eligibility",
         "account_concentration",
@@ -3338,8 +3339,9 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     }
     assert all(
         row["status"] == "passed" for key, row in account_checks.items()
-        if key not in {"account_reference_loss", "account_pilot"}
+        if key not in {"account_cash_continuity", "account_reference_loss", "account_pilot"}
     )
+    assert account_checks["account_cash_continuity"]["status"] == "pending"
     assert account_checks["account_reference_loss"]["status"] == "pending"
     assert account_checks["account_pilot"]["status"] == "pending"
     assert account_body["connected"] is True and account_body["actionable"] is True
@@ -3691,6 +3693,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         "status": "sufficient", "meets_large_allocation_standard": True,
         "message": "실계좌 연속 12개월 관찰 완료",
         "latest_total_value_krw": 10_000_000,
+        "latest_cash_value_krw": 500_000,
         "large_cash_flow_pct": 10.0,
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
@@ -3925,66 +3928,52 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         cash_limited_response = TestClient(appmod.app).get("/api/portfolio-plan")
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
-    assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 24
+    assert cash_limited_body["large_allocation_readiness"]["status"] == "blocked"
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 25
     assert any(
         row["id"] == "account_pilot" and row["status"] == "passed"
         for row in cash_limited_body["large_allocation_readiness"]["criteria"]
     )
+    assert any(
+        row["id"] == "account_cash_continuity" and row["status"] == "blocked"
+        for row in cash_limited_body["large_allocation_readiness"]["criteria"]
+    )
+    continuity_guard = cash_limited_body["account"]["cash_continuity_guard"]
+    assert continuity_guard["status"] == "over_limit"
+    assert continuity_guard["latest_cash_value_krw"] == 500_000
+    assert continuity_guard["current_cash_value_krw"] == 2_500_000
+    assert continuity_guard["unobserved_cash_increase_krw"] == 2_000_000
+    assert continuity_guard["unobserved_cash_increase_pct"] == 20
+    assert continuity_guard["maximum_continuity_preserving_increase_krw"] == 999_999
+    assert cash_limited_body["account"]["actionable"] is False
+    assert cash_limited_body["account"]["suggestions"] == []
+    assert cash_limited_body["contribution_plan"]["status"] == "blocked"
     cash_entry = cash_limited_body["entry_plan_comparison"]
     assert cash_entry["status"] == "locked"
-    assert cash_entry["cash_check_status"] == "over_available_excess"
-    assert cash_entry["account_cash_krw"] == 2_500_000
-    assert cash_entry["account_buying_power_krw"] == 2_500_000
-    assert cash_entry["cash_class_excess_krw"] == 2_000_000
-    assert cash_entry["required_cash_reserve_krw"] == 500_000
-    assert cash_entry["available_excess_cash_krw"] == 2_000_000
-    assert "매도 없는 사용 가능액 2,000,000원보다 커요" in cash_entry["message"]
-    create_order.assert_not_called()
-
-    with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
-         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
-         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
-         mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
-         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
-         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
-         mock.patch.object(portfolio, "next_quarterly_review", return_value={
-             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
-         }), \
-         mock.patch.object(order, "create_market_order") as create_order:
-        cash_verified_response = TestClient(appmod.app).get("/api/portfolio-plan")
-    assert cash_verified_response.status_code == 200, cash_verified_response.text
-    cash_verified_body = cash_verified_response.json()
-    assert cash_verified_body["account"]["reference_loss_guard"]["status"] == "within_limits"
-    assert any(
-        row["id"] == "account_reference_loss" and row["status"] == "passed"
-        for row in cash_verified_body["large_allocation_readiness"]["criteria"]
-    )
-    verified_entry = cash_verified_body["entry_plan_comparison"]
-    assert verified_entry["status"] == "locked"
-    assert verified_entry["cash_check_status"] == "within_available_excess"
-    assert verified_entry["pilot_scale_check_status"] == "over_step"
-    assert verified_entry["pilot_scale_reference_value_krw"] == 10_000_000
-    assert verified_entry["maximum_continuity_preserving_inflow_krw"] == 999_999
-    assert "새 계좌 규모에서 월 관찰" in verified_entry["message"]
-    assert verified_entry["full_account_reference_loss_amount_krw"] == (
-        cash_verified_body["account"]["reference_loss_guard"]["reference_loss_amount_krw"]
-    )
-    assert verified_entry["full_account_loss_budget_krw"] == 4_000_000
+    assert cash_entry["cash_check_status"] == "not_checked"
     create_order.assert_not_called()
 
     scale_safe_profile = {**profile, "planned_lump_sum_krw": 999_999}
+    scale_safe_holdings = {"items": [
+        {"symbol": "VT", "name": "VT", "quantity": "7.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "BND", "name": "BND", "quantity": "0.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+        {"symbol": "IAU", "name": "IAU", "quantity": "0.5", "lastPrice": "1000000",
+         "averagePurchasePrice": "1000000", "currency": "KRW"},
+    ]}
+
+    def scale_safe_buying_power(_client, currency):
+        return 1_499_999 if currency == "KRW" else 0
+
     with mock.patch.object(portfolio_store, "load", return_value=scale_safe_profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
-         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
-         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(scale_safe_holdings)), \
+         mock.patch.object(order, "get_buying_power", side_effect=scale_safe_buying_power), \
          mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
          mock.patch.object(portfolio, "next_quarterly_review", return_value={
              "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
@@ -3992,7 +3981,12 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(order, "create_market_order") as create_order:
         scale_safe_response = TestClient(appmod.app).get("/api/portfolio-plan")
     assert scale_safe_response.status_code == 200, scale_safe_response.text
-    scale_safe_entry = scale_safe_response.json()["entry_plan_comparison"]
+    scale_safe_body = scale_safe_response.json()
+    scale_safe_readiness = scale_safe_body["large_allocation_readiness"]
+    assert scale_safe_readiness["status"] == "eligible_for_review"
+    assert scale_safe_readiness["checks_passed"] == scale_safe_readiness["checks_total"] == 25
+    assert scale_safe_body["account"]["cash_continuity_guard"]["status"] == "within_limit"
+    scale_safe_entry = scale_safe_body["entry_plan_comparison"]
     assert scale_safe_entry["status"] == "review_options"
     assert scale_safe_entry["pilot_scale_check_status"] == "within_step"
     assert scale_safe_entry["step_recheck_required"] is True
@@ -4019,10 +4013,14 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         {"symbol": "SGOV", "name": "SGOV", "quantity": "3", "lastPrice": "1000000",
          "averagePurchasePrice": "1000000", "currency": "KRW"},
     ]}
+    cash_equivalent_observed_pilot = {
+        **sufficient_account_pilot,
+        "latest_cash_value_krw": 2_500_000,
+    }
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
-         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=cash_equivalent_observed_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU", "SGOV")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -4060,9 +4058,13 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         "message": "실제 계좌 복합 환산손실 4,100,000원이 예산을 초과해요.",
         "method_boundary": "미래 손실 상한이 아닌 단순 환산",
     }
+    current_cash_observed_pilot = {
+        **sufficient_account_pilot,
+        "latest_cash_value_krw": 2_500_000,
+    }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
-         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=current_cash_observed_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
@@ -4168,7 +4170,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
     assert concentrated_gate["checks_passed"] == 21
-    assert concentrated_gate["checks_total"] == 24
+    assert concentrated_gate["checks_total"] == 25
     assert concentrated_checks["account_connection"] == "passed"
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"
