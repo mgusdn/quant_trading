@@ -731,6 +731,25 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert blocked["reason"] == "손실 기준 확인 필요"
 
     profile = _portfolio_profile()
+    protected_profile = portfolio.seal_profile_record({
+        **profile,
+        "updated_at": "2026-09-05T10:00:00+09:00",
+    })
+    assert portfolio.verify_profile_record(
+        protected_profile, required=True,
+    )["valid"] is True
+    damaged_profile = json.loads(json.dumps(protected_profile))
+    damaged_profile["max_loss_budget_krw"] += 1
+    assert portfolio.verify_profile_record(
+        damaged_profile, required=True,
+    )["valid"] is False
+    unknown_profile_version = dict(protected_profile)
+    unknown_profile_version["profile_record_schema_version"] = 999
+    unknown_profile_version.pop("profile_record_sha256")
+    assert portfolio.profile_record_integrity_required(unknown_profile_version) is True
+    assert portfolio.verify_profile_record(
+        unknown_profile_version, required=True,
+    )["valid"] is False
     methodology = portfolio.operating_policy_methodology()
     methodology_fingerprint = portfolio.operating_policy_methodology_fingerprint()
     core_methodology_fingerprint = portfolio.operating_policy_core_methodology_fingerprint()
@@ -993,11 +1012,21 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "mismatch_treatment": "block_historical_evidence_and_large_allocation",
         "checksum_is_signature": False,
     }
-    assert methodology_fingerprint.startswith("m40-")
+    assert methodology["profile"]["record_integrity"] == {
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_profile_except_profile_record_sha256",
+        "source": "portfolio_profile_store",
+        "required_for_current_policy": True,
+        "mismatch_treatment": "block_all_portfolio_analysis_and_writes",
+        "legacy_treatment": "require_explicit_profile_resave",
+        "checksum_is_signature": False,
+    }
+    assert methodology_fingerprint.startswith("m41-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c40-")
+    assert core_methodology_fingerprint.startswith("c41-")
     assert pilot_methodology_fingerprint.startswith("pm31-")
-    assert policy_fingerprint.startswith("v40-")
+    assert policy_fingerprint.startswith("v41-")
     assert pilot_fingerprint.startswith("p31-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")

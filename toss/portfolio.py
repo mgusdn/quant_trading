@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 40
+OPERATING_POLICY_VERSION = 41
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -77,6 +77,13 @@ TOSS_HOLDINGS_API_SCOPE_NOTE = (
     "상품이 없는지 직접 확인해야 해요."
 )
 PROFILE_RECONFIRMATION_MONTHS = 3
+PROFILE_RECORD_SCHEMA_VERSION = 1
+PROFILE_RECORD_INTEGRITY_VERSION = 1
+PROFILE_RECORD_DATA_SOURCE = "portfolio_profile_store"
+PROFILE_RECORD_INTEGRITY_BOUNDARY = (
+    "프로필 전체 체크섬은 설문·손실예산·분류 수정·점검 이력을 함께 묶어 앱 밖 "
+    "수정·손상을 탐지하지만, 비밀키 전자서명이나 입력 내용의 진실성 인증은 아니에요."
+)
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
 EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION = 1
@@ -1290,6 +1297,17 @@ def operating_policy_methodology() -> dict[str, Any]:
         },
         "profile": {
             "reconfirmation_months": PROFILE_RECONFIRMATION_MONTHS,
+            "record_schema_version": PROFILE_RECORD_SCHEMA_VERSION,
+            "record_integrity": {
+                "version": PROFILE_RECORD_INTEGRITY_VERSION,
+                "algorithm": "sha256_canonical_json",
+                "scope": "entire_profile_except_profile_record_sha256",
+                "source": PROFILE_RECORD_DATA_SOURCE,
+                "required_for_current_policy": True,
+                "mismatch_treatment": "block_all_portfolio_analysis_and_writes",
+                "legacy_treatment": "require_explicit_profile_resave",
+                "checksum_is_signature": False,
+            },
         },
         "account": {
             "scope_tolerance_pct": ACCOUNT_SCOPE_TOLERANCE_PCT,
@@ -1601,6 +1619,116 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return f"p{ACCOUNT_PILOT_POLICY_VERSION}-{hashlib.sha256(encoded).hexdigest()}"
+
+
+def profile_record_integrity_required(profile: dict[str, Any]) -> bool:
+    """프로필 보호 필드가 하나라도 있으면 현재 전체 레코드 검증을 강제한다."""
+    if not isinstance(profile, dict):
+        return False
+    return bool(
+        any(
+            key in profile
+            for key in (
+                "profile_record_schema_version",
+                "profile_record_integrity_version",
+                "profile_data_source",
+                "profile_record_sha256",
+            )
+        )
+    )
+
+
+def profile_record_sha256(profile: dict[str, Any]) -> str:
+    """설문과 운용 상태를 포함한 프로필 전체의 재현 가능한 체크섬을 만든다."""
+    if not isinstance(profile, dict):
+        raise ValueError("포트폴리오 프로필은 객체 형식이어야 해요.")
+    canonical = {
+        key: value for key, value in profile.items()
+        if key != "profile_record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("프로필을 무결성 지문으로 직렬화할 수 없어요.") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_profile_record(
+    profile: dict[str, Any], *, required: bool,
+) -> dict[str, Any]:
+    """프로필의 스키마·저장 출처·내부 점검 이력·전체 체크섬을 검증한다."""
+    if not required:
+        return {"valid": True, "required": False, "error": None}
+    try:
+        if not isinstance(profile, dict):
+            raise ValueError("포트폴리오 프로필은 객체 형식이어야 해요.")
+        if profile.get("profile_record_schema_version") != PROFILE_RECORD_SCHEMA_VERSION:
+            raise ValueError(
+                f"프로필 레코드 스키마가 v{PROFILE_RECORD_SCHEMA_VERSION}가 아니에요."
+            )
+        if (
+            profile.get("profile_record_integrity_version")
+            != PROFILE_RECORD_INTEGRITY_VERSION
+        ):
+            raise ValueError("프로필 레코드 무결성 버전이 현재 방식과 다릅니다.")
+        if str(profile.get("profile_data_source") or "") != PROFILE_RECORD_DATA_SOURCE:
+            raise ValueError("프로필의 서버 저장 출처를 확인할 수 없어요.")
+        if profile.get("schema_version") != 1:
+            raise ValueError("투자 프로필 설문 스키마가 v1이 아니에요.")
+        updated_at = datetime.fromisoformat(str(profile.get("updated_at") or ""))
+        if updated_at.tzinfo is None or updated_at.utcoffset() is None:
+            raise ValueError("프로필 저장 시각에 시간대가 없어요.")
+
+        review_history = profile.get("review_history", [])
+        if not isinstance(review_history, list) or any(
+            not isinstance(review, dict) for review in review_history
+        ):
+            raise ValueError("저장된 분기 점검 이력 형식이 올바르지 않아요.")
+        for review in review_history:
+            review_required = operating_review_integrity_required(review)
+            review_verification = verify_operating_review_record(
+                review, required=review_required,
+            )
+            if not review_verification["valid"]:
+                raise ValueError(
+                    "프로필 안의 분기 점검 기록 무결성이 맞지 않아요. "
+                    + str(review_verification["error"])
+                )
+
+        stored_sha256 = str(profile.get("profile_record_sha256") or "").strip().lower()
+        if len(stored_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_sha256
+        ):
+            raise ValueError("프로필 레코드 SHA-256이 누락되거나 올바르지 않아요.")
+        expected_sha256 = profile_record_sha256(profile)
+        if not hmac.compare_digest(stored_sha256, expected_sha256):
+            raise ValueError("프로필 레코드 SHA-256이 현재 내용과 일치하지 않아요.")
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "required": True, "error": str(exc)}
+    return {"valid": True, "required": True, "error": None}
+
+
+def seal_profile_record(profile: dict[str, Any]) -> dict[str, Any]:
+    """검증된 서버 쓰기 결과를 현재 프로필 보호 형식으로 봉인한다."""
+    if not isinstance(profile, dict):
+        raise ValueError("포트폴리오 프로필은 객체 형식이어야 해요.")
+    sealed = {
+        **profile,
+        "profile_record_schema_version": PROFILE_RECORD_SCHEMA_VERSION,
+        "profile_record_integrity_version": PROFILE_RECORD_INTEGRITY_VERSION,
+        "profile_data_source": PROFILE_RECORD_DATA_SOURCE,
+    }
+    sealed["profile_record_sha256"] = profile_record_sha256(sealed)
+    verification = verify_profile_record(sealed, required=True)
+    if not verification["valid"]:
+        raise ValueError(str(verification["error"]))
+    return sealed
 
 
 def operating_review_integrity_required(review: dict[str, Any]) -> bool:

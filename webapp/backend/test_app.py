@@ -2485,8 +2485,14 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
 def test_portfolio_store_round_trip_and_review_date():
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "profile.json"
-        saved = portfolio_store.save(_portfolio_profile(), path)
+        saved = portfolio_store.save(_portfolio_profile(
+            updated_at="2026-09-04T10:00:00+09:00",
+        ), path)
         assert portfolio_store.load(path) == saved
+        assert saved["profile_record_schema_version"] == 1
+        assert saved["profile_record_integrity_version"] == 1
+        assert saved["profile_data_source"] == "portfolio_profile_store"
+        assert portfolio.verify_profile_record(saved, required=True)["valid"] is True
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
         path.chmod(0o644)
@@ -2497,10 +2503,45 @@ def test_portfolio_store_round_trip_and_review_date():
         try:
             portfolio_store.save({"not_json": object()}, path)
             raise AssertionError("JSON 직렬화 실패로 기존 프로필을 덮으면 안 돼요")
-        except TypeError:
+        except (TypeError, ValueError):
             pass
         assert path.read_text(encoding="utf-8") == before_failed_save
         assert list(Path(td).glob(".profile.json.*.tmp")) == []
+
+        damaged_amount = json.loads(json.dumps(saved))
+        damaged_amount["max_loss_budget_krw"] += 1
+        try:
+            portfolio_store.save(damaged_amount, path)
+            raise AssertionError("손상된 보호 형식 프로필을 다시 저장하면 안 돼요")
+        except ValueError as error:
+            assert "무결성" in str(error)
+        path.write_text(json.dumps(damaged_amount), encoding="utf-8")
+        try:
+            portfolio_store.load(path)
+            raise AssertionError("앱 밖에서 바뀐 프로필을 읽으면 안 돼요")
+        except ValueError as error:
+            assert "SHA-256" in str(error)
+        try:
+            portfolio_store.load_for_replacement(path)
+            raise AssertionError("손상된 보호 프로필을 재저장용으로 읽으면 안 돼요")
+        except ValueError as error:
+            assert "SHA-256" in str(error)
+        portfolio_store.save(saved, path)
+
+        legacy_path = Path(td) / "legacy-profile.json"
+        legacy = _portfolio_profile(updated_at="2026-09-04T10:00:00+09:00")
+        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+        try:
+            portfolio_store.load(legacy_path)
+            raise AssertionError("미보호 기존 프로필로 계획을 계산하면 안 돼요")
+        except ValueError as error:
+            assert "스키마" in str(error)
+        assert portfolio_store.load_for_replacement(legacy_path) == legacy
+        migrated = portfolio_store.replace_preserving_operational_state(
+            legacy, legacy_path,
+        )
+        assert portfolio.verify_profile_record(migrated, required=True)["valid"] is True
+        assert portfolio_store.load(legacy_path) == migrated
 
         symlink_path = Path(td) / "profile-link.json"
         symlink_path.symlink_to(path)
@@ -2582,7 +2623,15 @@ def test_portfolio_store_round_trip_and_review_date():
         damaged_profile = portfolio_store.load(path)
         assert damaged_profile is not None
         damaged_profile["review_history"][0]["no_impulse_trades"] = False
-        portfolio_store.save(damaged_profile, path)
+        damaged_profile["profile_record_sha256"] = portfolio.profile_record_sha256(
+            damaged_profile,
+        )
+        try:
+            portfolio_store.save(damaged_profile, path)
+            raise AssertionError("내부 점검이 손상된 프로필을 저장하면 안 돼요")
+        except ValueError as error:
+            assert "분기 점검 기록 무결성" in str(error)
+        path.write_text(json.dumps(damaged_profile), encoding="utf-8")
         try:
             portfolio_store.mark_reviewed(
                 "2027-03-04", path,
@@ -2599,14 +2648,14 @@ def test_portfolio_store_round_trip_and_review_date():
 
         concurrent_path = Path(td) / "profile-concurrent.json"
         concurrent_profile = {
-            **_portfolio_profile(),
+            **_portfolio_profile(updated_at="2026-09-05T09:00:00+09:00"),
             "evidence_revision": 7,
         }
         portfolio_store.save(concurrent_profile, concurrent_path)
         original_load_unlocked = portfolio_store._load_unlocked
 
-        def slow_load_unlocked(target):
-            loaded = original_load_unlocked(target)
+        def slow_load_unlocked(target, require_integrity=True):
+            loaded = original_load_unlocked(target, require_integrity)
             time.sleep(0.005)
             return loaded
 
@@ -2650,6 +2699,9 @@ def test_portfolio_store_round_trip_and_review_date():
         assert {
             row["reviewed_at"] for row in concurrent_saved["review_history"]
         } == set(review_dates)
+        assert portfolio.verify_profile_record(
+            concurrent_saved, required=True,
+        )["valid"] is True
         profile_lock_path = concurrent_path.parent / f".{concurrent_path.name}.lock"
         assert stat.S_IMODE(profile_lock_path.stat().st_mode) == 0o600
     print("✅ portfolio_store: 0600·프로필/점검 동시쓰기 직렬화·저장/조회 OK")
@@ -3182,31 +3234,43 @@ def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
 
 def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     captured = {}
-    with mock.patch.object(portfolio_store, "load", return_value=None):
+    with mock.patch.object(portfolio_store, "load_for_replacement", return_value=None):
         missing = TestClient(appmod.app).get("/api/portfolio-profile")
     assert missing.status_code == 200
     assert missing.json()["profile"] is None
     assert missing.json()["profile_freshness"]["status"] == "missing"
+    assert missing.json()["profile_integrity"]["status"] == "missing"
 
     with mock.patch.object(
         portfolio_store, "replace_preserving_operational_state",
-        side_effect=lambda value: captured.update(value) or value,
+        side_effect=lambda value: (
+            captured.update(portfolio.seal_profile_record(value)) or captured
+        ),
     ):
         client = TestClient(appmod.app)
         response = client.put("/api/portfolio-profile", json=_portfolio_profile())
     assert response.status_code == 200, response.text
     assert response.json()["assessment"]["recommended_risk_level"] == "moderate"
     assert response.json()["profile_freshness"]["status"] == "current"
+    assert response.json()["profile_integrity"]["status"] == "match"
+    assert response.json()["profile_integrity"]["verified"] is True
     assert captured["schema_version"] == 1 and "updated_at" in captured
     assert captured["confirmed_risk_level"] == "moderate"
+    assert portfolio.verify_profile_record(captured, required=True)["valid"] is True
 
     preserved = {}
     existing = _portfolio_profile(evidence_revision=3)
+
+    def preserve_evidence_revision(value):
+        sealed = portfolio.seal_profile_record({
+            **value, "evidence_revision": existing["evidence_revision"],
+        })
+        preserved.update(sealed)
+        return preserved
+
     with mock.patch.object(
         portfolio_store, "replace_preserving_operational_state",
-        side_effect=lambda value: preserved.update({
-            **value, "evidence_revision": existing["evidence_revision"],
-        }) or preserved,
+        side_effect=preserve_evidence_revision,
     ):
         response = TestClient(appmod.app).put(
             "/api/portfolio-profile", json=_portfolio_profile(),
@@ -3214,11 +3278,36 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     assert response.status_code == 200, response.text
     assert preserved["evidence_revision"] == 3
 
-    stale_profile = _portfolio_profile(updated_at="2025-01-01T09:00:00+09:00")
-    with mock.patch.object(portfolio_store, "load", return_value=stale_profile):
+    stale_profile = portfolio.seal_profile_record(
+        _portfolio_profile(updated_at="2025-01-01T09:00:00+09:00"),
+    )
+    with mock.patch.object(
+        portfolio_store, "load_for_replacement", return_value=stale_profile,
+    ):
         stale = TestClient(appmod.app).get("/api/portfolio-profile")
     assert stale.status_code == 200
     assert stale.json()["profile_freshness"]["status"] == "stale"
+    assert stale.json()["profile_integrity"]["status"] == "match"
+
+    legacy_profile = _portfolio_profile(updated_at="2026-09-04T10:00:00+09:00")
+    with mock.patch.object(
+        portfolio_store, "load_for_replacement", return_value=legacy_profile,
+    ):
+        legacy_response = TestClient(appmod.app).get("/api/portfolio-profile")
+    assert legacy_response.status_code == 200, legacy_response.text
+    assert legacy_response.json()["profile"] == legacy_profile
+    assert legacy_response.json()["profile_integrity"]["status"] == "migration_required"
+    assert legacy_response.json()["profile_integrity"]["verified"] is False
+    assert "다시 저장" in legacy_response.json()["profile_integrity"]["message"]
+
+    damaged_profile = json.loads(json.dumps(stale_profile))
+    damaged_profile["max_loss_budget_krw"] += 1
+    with mock.patch.object(
+        portfolio_store, "load_for_replacement", return_value=damaged_profile,
+    ):
+        damaged_response = TestClient(appmod.app).get("/api/portfolio-profile")
+    assert damaged_response.status_code == 400
+    assert "SHA-256" in damaged_response.json()["detail"]
 
     with mock.patch.object(portfolio_store, "load", return_value=None):
         client = TestClient(appmod.app)
@@ -3322,7 +3411,10 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     normalized_overrides = {}
     with mock.patch.object(
         portfolio_store, "replace_preserving_operational_state",
-        side_effect=lambda value: normalized_overrides.update(value) or value,
+        side_effect=lambda value: (
+            normalized_overrides.update(portfolio.seal_profile_record(value))
+            or normalized_overrides
+        ),
     ):
         normalized = TestClient(appmod.app).put(
             "/api/portfolio-profile",
@@ -3420,6 +3512,8 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["assessment"]["confirmed_risk_level"] == "moderate"
+    assert body["profile_integrity"]["status"] == "match"
+    assert body["profile_integrity"]["verified"] is True
     assert body["allocation"]["final"] == {"equity": 65.0, "bond": 22.0, "gold": 8.0, "cash": 5.0}
     assert body["account"] is None
     assert body["contribution_plan"]["monthly_amount_krw"] == 300000
@@ -3430,7 +3524,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m40-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m41-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000

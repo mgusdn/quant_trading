@@ -629,6 +629,11 @@ export function PortfolioPage() {
             classification_overrides: response.profile.classification_overrides ?? {},
           })
           setAssessment(response.assessment)
+          if (response.profile_integrity.status !== "match") {
+            setError(response.profile_integrity.message)
+            setEditing(true)
+            return
+          }
           try {
             const next = await api.portfolioPlan(false)
             if (active) {
@@ -649,7 +654,12 @@ export function PortfolioPage() {
           setEditing(true)
         }
       })
-      .catch((e) => active && setError(message(e)))
+      .catch((e) => {
+        if (active) {
+          setError(message(e))
+          setEditing(true)
+        }
+      })
       .finally(() => active && setLoading(false))
     return () => { active = false }
   }, [])
@@ -1000,7 +1010,9 @@ export function PortfolioPage() {
     )
   )
   const profileStatusReady = Boolean(
-    plan?.assessment.status === "ready" && plan.profile_freshness.is_current,
+    plan?.assessment.status === "ready"
+      && plan.profile_freshness.is_current
+      && plan.profile_integrity.verified,
   )
 
   return (
@@ -1044,6 +1056,7 @@ export function PortfolioPage() {
                   ? "자산배분을 시작할 수 있어요"
                   : "현재 재무상태를 다시 확인해야 해요"}</h2>
               <div className="page-sub">{plan.profile_freshness.message}</div>
+              <small>{plan.profile_integrity.message}</small>
             </div>
             <span className={`badge lg ${profileStatusReady ? "accent" : "warning"}`}>
               {RISK_LABEL[plan.assessment.confirmed_risk_level]}

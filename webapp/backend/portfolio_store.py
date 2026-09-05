@@ -21,12 +21,30 @@ REQUIRED_ADHERENCE_CHECKS = (
 )
 
 
-def _load_unlocked(path: Path) -> dict[str, Any] | None:
+def _verify_profile_record(
+    profile: dict[str, Any], *, require_integrity: bool,
+) -> None:
+    required = (
+        require_integrity
+        or portfolio.profile_record_integrity_required(profile)
+    )
+    verification = portfolio.verify_profile_record(profile, required=required)
+    if not verification["valid"]:
+        raise ValueError(
+            "저장된 포트폴리오 프로필의 무결성이 맞지 않아요. "
+            + str(verification["error"])
+        )
+
+
+def _load_unlocked(
+    path: Path, require_integrity: bool = True,
+) -> dict[str, Any] | None:
     if not path.exists():
         return None
     value = read_private_json(path)
     if not isinstance(value, dict):
         raise ValueError("저장된 포트폴리오 프로필 형식이 올바르지 않아요.")
+    _verify_profile_record(value, require_integrity=require_integrity)
     return value
 
 
@@ -34,11 +52,19 @@ def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
     return _load_unlocked(Path(path))
 
 
+def load_for_replacement(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
+    """미보호 기존 프로필은 재저장 화면에서만 읽되, 보호 형식 손상은 거부한다."""
+    return _load_unlocked(Path(path), require_integrity=False)
+
+
 def save(profile: dict[str, Any], path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
     resolved_path = Path(path)
+    if portfolio.profile_record_integrity_required(profile):
+        _verify_profile_record(profile, require_integrity=True)
+    sealed = portfolio.seal_profile_record(profile)
     with private_json_lock(resolved_path):
-        write_private_json(profile, resolved_path)
-    return profile
+        write_private_json(sealed, resolved_path)
+    return sealed
 
 
 def update_profile(
@@ -54,8 +80,9 @@ def update_profile(
         updated = transform(dict(profile))
         if not isinstance(updated, dict):
             raise ValueError("수정된 포트폴리오 프로필 형식이 올바르지 않아요.")
-        write_private_json(updated, resolved_path)
-        return updated
+        sealed = portfolio.seal_profile_record(updated)
+        write_private_json(sealed, resolved_path)
+        return sealed
 
 
 def replace_preserving_operational_state(
@@ -64,7 +91,7 @@ def replace_preserving_operational_state(
     """설문을 교체하되 같은 순간에 기록된 점검·증거 개정 상태는 보존한다."""
     resolved_path = Path(path)
     with private_json_lock(resolved_path):
-        previous = _load_unlocked(resolved_path)
+        previous = _load_unlocked(resolved_path, require_integrity=False)
         updated = dict(profile)
         if previous:
             updated["evidence_revision"] = previous.get("evidence_revision", 0)
@@ -72,8 +99,9 @@ def replace_preserving_operational_state(
                 updated["last_reviewed_at"] = previous["last_reviewed_at"]
             if previous.get("review_history"):
                 updated["review_history"] = previous["review_history"]
-        write_private_json(updated, resolved_path)
-        return updated
+        sealed = portfolio.seal_profile_record(updated)
+        write_private_json(sealed, resolved_path)
+        return sealed
 
 
 def apply_review(

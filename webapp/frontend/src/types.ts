@@ -321,6 +321,10 @@ export interface PortfolioProfile {
   last_reviewed_at?: string
   review_history?: PortfolioReviewRecord[]
   updated_at?: string
+  profile_record_schema_version?: number
+  profile_record_integrity_version?: number
+  profile_data_source?: string
+  profile_record_sha256?: string
 }
 
 export interface PortfolioReviewRecord {
@@ -366,6 +370,17 @@ export interface PortfolioProfileFreshness {
   valid_months: number
   is_current: boolean
   message: string
+}
+
+export interface PortfolioProfileIntegrity {
+  status: "missing" | "match" | "migration_required"
+  verified: boolean
+  record_schema_version: number
+  record_integrity_version: number
+  data_source: string
+  error: string | null
+  message: string
+  boundary: string
 }
 
 export interface PortfolioInstrumentRegistryGuard {
@@ -426,6 +441,7 @@ export interface PortfolioProfileResponse {
   profile: PortfolioProfile | null
   assessment: PortfolioAssessment | null
   profile_freshness: PortfolioProfileFreshness
+  profile_integrity: PortfolioProfileIntegrity
 }
 
 export interface AllocationSet {
@@ -1496,6 +1512,7 @@ export interface PortfolioPlanResponse {
   generated_at: string
   assessment: PortfolioAssessment
   profile_freshness: PortfolioProfileFreshness
+  profile_integrity: PortfolioProfileIntegrity
   instrument_registry_guard: PortfolioInstrumentRegistryGuard
   protected_capital_guard: PortfolioProtectedCapitalGuard
   allocation: AllocationSet

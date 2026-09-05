@@ -1067,15 +1067,53 @@ def _portfolio_evidence_analysis(
         return result
 
 
+def _portfolio_profile_integrity(
+    status: str, error: str | None = None,
+) -> dict[str, Any]:
+    messages = {
+        "missing": "저장된 투자 프로필이 없어요.",
+        "match": "프로필 전체 레코드 SHA-256이 저장 당시 내용과 일치해요.",
+        "migration_required": (
+            "기존 미보호 프로필이에요. 내용을 확인하고 프로필을 다시 저장해야 "
+            "포트폴리오 분석을 시작할 수 있어요."
+        ),
+    }
+    return {
+        "status": status,
+        "verified": status == "match",
+        "record_schema_version": portfolio.PROFILE_RECORD_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.PROFILE_RECORD_INTEGRITY_VERSION,
+        "data_source": portfolio.PROFILE_RECORD_DATA_SOURCE,
+        "error": error,
+        "message": messages.get(status, error or "프로필 무결성을 확인할 수 없어요."),
+        "boundary": portfolio.PROFILE_RECORD_INTEGRITY_BOUNDARY,
+    }
+
+
 @app.get("/api/portfolio-profile")
 def api_portfolio_profile() -> dict[str, Any]:
     try:
-        saved = portfolio_store.load()
+        saved = portfolio_store.load_for_replacement()
+        if saved is not None and portfolio.profile_record_integrity_required(saved):
+            verification = portfolio.verify_profile_record(saved, required=True)
+            if not verification["valid"]:
+                raise ValueError(str(verification["error"]))
+            integrity_status = "match"
+            integrity_error: str | None = None
+        else:
+            integrity_status = "migration_required"
+            integrity_error = "프로필 전체 레코드 보호 필드가 없어요."
+        if saved is None:
+            integrity_status = "missing"
+            integrity_error = None
         return {
             "profile": saved,
             "assessment": portfolio.assess_profile(saved) if saved else None,
             "profile_freshness": portfolio.assess_profile_freshness(
                 saved.get("updated_at") if saved else None,
+            ),
+            "profile_integrity": _portfolio_profile_integrity(
+                integrity_status, integrity_error,
             ),
         }
     except Exception as e:  # noqa: BLE001
@@ -1102,6 +1140,7 @@ def api_portfolio_profile_save(req: PortfolioProfileRequest) -> dict[str, Any]:
             "profile": payload,
             "assessment": assessment,
             "profile_freshness": portfolio.assess_profile_freshness(payload["updated_at"]),
+            "profile_integrity": _portfolio_profile_integrity("match"),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -2579,6 +2618,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "assessment": assessment,
             "profile_freshness": profile_freshness,
+            "profile_integrity": _portfolio_profile_integrity("match"),
             "instrument_registry_guard": instrument_registry_guard,
             "protected_capital_guard": protected_capital_guard,
             "allocation": allocation,
