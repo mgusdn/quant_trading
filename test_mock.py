@@ -983,11 +983,21 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m39-")
+    assert methodology["historical_evidence"]["record_schema_version"] == 1
+    assert methodology["historical_evidence"]["record_integrity"] == {
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_evidence_record_except_record_sha256",
+        "source": "portfolio_evidence_endpoint",
+        "required_for_current_policy": True,
+        "mismatch_treatment": "block_historical_evidence_and_large_allocation",
+        "checksum_is_signature": False,
+    }
+    assert methodology_fingerprint.startswith("m40-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c39-")
+    assert core_methodology_fingerprint.startswith("c40-")
     assert pilot_methodology_fingerprint.startswith("pm31-")
-    assert policy_fingerprint.startswith("v39-")
+    assert policy_fingerprint.startswith("v40-")
     assert pilot_fingerprint.startswith("p31-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -1949,6 +1959,26 @@ def test_portfolio_total_return_history_quality_rebalancing_and_validation():
 
 
 def test_portfolio_evidence_integrity_separates_observed_and_hypothetical_data():
+    protected_record = {
+        "record_schema_version": portfolio.EVIDENCE_RECORD_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.EVIDENCE_RECORD_INTEGRITY_VERSION,
+        "data_source": "portfolio_evidence_endpoint",
+        "saved_at": "2026-09-04T10:00:00+09:00",
+        "profile_binding": {"schema_version": 1, "evidence_revision": 0},
+        "rows": [{"month": "2026-08", "equity": 1, "bond": 0, "gold": 0, "cash": 0}],
+    }
+    protected_record["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(protected_record)
+    )
+    assert portfolio.verify_total_return_evidence_record(
+        protected_record, required=True,
+    )["valid"] is True
+    damaged_record = json.loads(json.dumps(protected_record))
+    damaged_record["profile_binding"]["evidence_revision"] = 1
+    assert portfolio.verify_total_return_evidence_record(
+        damaged_record, required=True,
+    )["valid"] is False
+
     base_options = {
         "source_name": "자료 형태 검사",
         "includes_distributions": True,

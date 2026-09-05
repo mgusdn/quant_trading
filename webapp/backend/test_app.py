@@ -1374,6 +1374,17 @@ def _signed_operating_review(review: dict, policy_fingerprint: str) -> dict:
     return signed
 
 
+def _signed_total_return_evidence(evidence: dict) -> dict:
+    signed = {
+        **evidence,
+        "record_schema_version": portfolio.EVIDENCE_RECORD_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.EVIDENCE_RECORD_INTEGRITY_VERSION,
+        "data_source": "portfolio_evidence_endpoint",
+    }
+    signed["record_sha256"] = portfolio.total_return_evidence_record_sha256(signed)
+    return signed
+
+
 def _official_holdings(payload):
     """테스트 보유자산을 토스 공식 평가액·손익 합계 형식으로 보강한다."""
     totals = {"krw": 0.0, "usd": 0.0}
@@ -2657,6 +2668,29 @@ def test_portfolio_evidence_store_round_trip_clear_and_invalid_file():
         assert portfolio_evidence_store.load(path) == payload
         lock_path = path.parent / f".{path.name}.lock"
         assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+        protected = _signed_total_return_evidence({
+            **payload,
+            "saved_at": "2026-09-04T10:00:00+09:00",
+            "profile_binding": {"schema_version": 1, "evidence_revision": 0},
+        })
+        assert portfolio_evidence_store.save(protected, path) == protected
+        damaged = json.loads(json.dumps(protected))
+        damaged["profile_binding"]["evidence_revision"] = 1
+        try:
+            portfolio_evidence_store.save(damaged, path)
+            raise AssertionError("손상된 보호 형식 총수익 증거를 저장하면 안 돼요")
+        except ValueError as error:
+            assert "무결성" in str(error)
+        assert portfolio_evidence_store.load(path) == protected
+        wrong_version = json.loads(json.dumps(protected))
+        wrong_version["record_schema_version"] = 999
+        wrong_version.pop("record_sha256")
+        try:
+            portfolio_evidence_store.save(wrong_version, path)
+            raise AssertionError("알 수 없는 보호 버전의 총수익 증거를 저장하면 안 돼요")
+        except ValueError as error:
+            assert "스키마" in str(error)
+        assert portfolio_evidence_store.load(path) == protected
         path.write_text('{"rows": "not-a-list"}', encoding="utf-8")
         try:
             portfolio_evidence_store.load(path)
@@ -2699,6 +2733,7 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert evidence_body["evidence_integrity"]["fingerprint_status"] == "match"
     assert evidence_body["evidence_integrity"]["provenance_manifest_status"] == "match"
     assert evidence_body["profile_binding_status"] == "match"
+    assert evidence_body["record_integrity_status"] == "match"
     assert evidence_body["profile_evidence_revision"] == 0
     assert evidence_body["stored_evidence_revision"] == 0
     assert len(evidence_body["dataset_sha256"]) == 64
@@ -2749,6 +2784,12 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert captured["profile_binding"] == {
         "schema_version": 1, "evidence_revision": 0,
     }
+    assert captured["record_schema_version"] == 1
+    assert captured["record_integrity_version"] == 1
+    assert captured["data_source"] == "portfolio_evidence_endpoint"
+    assert portfolio.verify_total_return_evidence_record(
+        captured, required=True,
+    )["valid"] is True
     fetch.assert_not_called()
 
     with mock.patch.object(portfolio_evidence_store, "load", return_value=captured):
@@ -2757,8 +2798,32 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert "portfolio_evidence_bundle.json" in export_response.headers["content-disposition"]
     assert export_response.json()["provenance_manifest"] == captured["provenance_manifest"]
 
+    record_tampered = json.loads(json.dumps(captured))
+    record_tampered["saved_at"] = "2026-09-05T10:00:00+09:00"
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=record_tampered), \
+         mock.patch.object(appmod, "_load_market_regime", return_value={
+             "regime": "neutral", "data_as_of": None, "is_stale": True,
+             "reason": "테스트", "policy_note": "테스트", "evidence": [],
+         }):
+        response = TestClient(appmod.app).get("/api/portfolio-evidence")
+    assert response.status_code == 200, response.text
+    record_tampered_body = response.json()["evidence"]
+    assert record_tampered_body["record_integrity_status"] == "mismatch"
+    assert (
+        record_tampered_body["evidence_integrity"]["status"]
+        == "record_integrity_mismatch"
+    )
+    assert record_tampered_body["data_quality"] == "invalid"
+    with mock.patch.object(
+        portfolio_evidence_store, "load", return_value=record_tampered,
+    ):
+        rejected_export = TestClient(appmod.app).get("/api/portfolio-evidence/export")
+    assert rejected_export.status_code == 400
+
     tampered = json.loads(json.dumps(captured))
     tampered["rows"][0]["equity"] += 0.01
+    tampered["record_sha256"] = portfolio.total_return_evidence_record_sha256(tampered)
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=tampered), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -2776,6 +2841,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
 
     provenance_changed = json.loads(json.dumps(captured))
     provenance_changed["asset_sources"]["equity"]["series_name"] += " 수정"
+    provenance_changed["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(provenance_changed)
+    )
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=provenance_changed), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -2791,6 +2859,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
 
     signal_changed = json.loads(json.dumps(captured))
     signal_changed["market_signal_source"]["rows"][0]["close"] += 0.01
+    signal_changed["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(signal_changed)
+    )
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=signal_changed), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -2807,6 +2878,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
 
     manifest_missing = json.loads(json.dumps(captured))
     manifest_missing.pop("provenance_manifest")
+    manifest_missing["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(manifest_missing)
+    )
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=manifest_missing), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -2821,6 +2895,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
 
     unsealed_observed = json.loads(json.dumps(captured))
     unsealed_observed.pop("dataset_sha256")
+    unsealed_observed["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(unsealed_observed)
+    )
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=unsealed_observed), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -2836,6 +2913,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
 
     revision_mismatch = json.loads(json.dumps(captured))
     revision_mismatch["profile_binding"]["evidence_revision"] = 1
+    revision_mismatch["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(revision_mismatch)
+    )
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=revision_mismatch), \
          mock.patch.object(appmod, "_load_market_regime", return_value={
@@ -2866,9 +2946,9 @@ def test_portfolio_evidence_endpoints_validate_and_never_fetch_market_data():
     assert response.status_code == 200, response.text
     unbound_body = response.json()["evidence"]
     assert unbound_body["data_quality"] == "invalid"
-    assert unbound_body["profile_binding_status"] == "missing"
-    assert unbound_body["evidence_integrity"]["status"] == "profile_revision_mismatch"
-    assert "다시 확인해 저장" in unbound_body["quality_issues"][0]
+    assert unbound_body["record_integrity_status"] == "mismatch"
+    assert unbound_body["evidence_integrity"]["status"] == "record_integrity_mismatch"
+    assert "프로필 연결 정보" in unbound_body["quality_issues"][0]
 
     missing_asset_sources = {**payload, "asset_sources": {}}
     with mock.patch.object(portfolio_store, "load", return_value=profile):
@@ -3011,6 +3091,11 @@ def test_portfolio_evidence_revision_resets_policy_only_for_replacement():
     previous["dataset_sha256"] = portfolio.total_return_dataset_sha256(previous["rows"])
     previous["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(previous)
     profile = _portfolio_profile(evidence_revision=0)
+    previous.update({
+        "saved_at": "2026-08-04T10:00:00+09:00",
+        "profile_binding": {"schema_version": 1, "evidence_revision": 0},
+    })
+    previous = _signed_total_return_evidence(previous)
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
     profile["review_history"] = [_signed_operating_review({
         "reviewed_at": "2026-07-01",
@@ -3273,6 +3358,7 @@ def test_portfolio_plan_and_evidence_use_purchasing_power_adjusted_goal():
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
+    evidence = _signed_total_return_evidence(evidence)
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -3344,7 +3430,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m39-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m40-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3945,6 +4031,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
+    evidence = _signed_total_return_evidence(evidence)
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -4022,6 +4109,32 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert damaged_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
+    damaged_evidence_record = json.loads(json.dumps(evidence))
+    damaged_evidence_record["profile_binding"]["evidence_revision"] = 1
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(
+             portfolio_evidence_store, "load", return_value=damaged_evidence_record,
+         ), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        damaged_evidence_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert damaged_evidence_response.status_code == 200, damaged_evidence_response.text
+    damaged_evidence_body = damaged_evidence_response.json()
+    damaged_evidence_checks = {
+        row["id"]: row["status"]
+        for row in damaged_evidence_body["large_allocation_readiness"]["criteria"]
+    }
+    assert (
+        damaged_evidence_body["historical_evidence"]["evidence_integrity"]["status"]
+        == "record_integrity_mismatch"
+    )
+    assert damaged_evidence_checks["evidence_integrity"] == "blocked"
+    assert damaged_evidence_body["large_allocation_readiness"]["status"] == "blocked"
+    assert damaged_evidence_body["entry_plan_comparison"]["status"] == "locked"
+    create_order.assert_not_called()
+
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
@@ -4049,6 +4162,9 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
 
     mismatched_evidence = json.loads(json.dumps(evidence))
     mismatched_evidence["profile_binding"]["evidence_revision"] = 1
+    mismatched_evidence["record_sha256"] = (
+        portfolio.total_return_evidence_record_sha256(mismatched_evidence)
+    )
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=mismatched_evidence), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
@@ -4108,6 +4224,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     lagged_evidence["provenance_manifest"] = (
         portfolio.build_total_return_provenance_manifest(lagged_evidence)
     )
+    lagged_evidence = _signed_total_return_evidence(lagged_evidence)
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=lagged_evidence), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
@@ -4777,6 +4894,7 @@ def test_portfolio_plan_changed_policy_excludes_old_reviews_and_allows_new_basel
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
+    evidence = _signed_total_return_evidence(evidence)
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
@@ -4834,6 +4952,7 @@ def test_portfolio_plan_historical_evidence_uses_market_adjusted_final_weights()
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
+    evidence = _signed_total_return_evidence(evidence)
     regime = {
         "regime": "risk_on", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 위험선호", "policy_note": "테스트 정책", "evidence": [],
@@ -4895,6 +5014,7 @@ def test_portfolio_plan_historical_loss_conflict_blocks_all_amount_suggestions()
     evidence["market_signal_source"] = _portfolio_market_signal_source(evidence["rows"])
     evidence["dataset_sha256"] = portfolio.total_return_dataset_sha256(evidence["rows"])
     evidence["provenance_manifest"] = portfolio.build_total_return_provenance_manifest(evidence)
+    evidence = _signed_total_return_evidence(evidence)
     regime = {
         "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
         "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from private_json_store import private_json_lock, read_private_json, write_private_json
+from toss import portfolio
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_evidence.json"
@@ -24,6 +25,15 @@ def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any] | None:
 
 def save(evidence: dict[str, Any], path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
     resolved_path = Path(path)
+    required = portfolio.total_return_evidence_record_integrity_required(evidence)
+    verification = portfolio.verify_total_return_evidence_record(
+        evidence, required=required,
+    )
+    if not verification["valid"]:
+        raise ValueError(
+            "총수익 증거 레코드의 무결성이 맞지 않아 저장하지 않아요. "
+            + str(verification["error"])
+        )
     with private_json_lock(resolved_path):
         write_private_json(evidence, resolved_path)
     return evidence

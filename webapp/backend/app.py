@@ -910,6 +910,8 @@ def _portfolio_evidence_analysis(
     stored_evidence_revision: int | None = None
     profile_binding_status = "missing"
     profile_binding_error: str | None = None
+    record_integrity_status = "missing"
+    record_integrity_error: str | None = None
     try:
         if type(profile_evidence_revision) is not int or profile_evidence_revision < 0:
             raise ValueError("프로필의 총수익 증거 개정 번호가 올바르지 않아요.")
@@ -926,6 +928,14 @@ def _portfolio_evidence_analysis(
                 forward_baseline_recorded_at
             )
             return result
+        record_verification = portfolio.verify_total_return_evidence_record(
+            raw, required=True,
+        )
+        if not record_verification["valid"]:
+            record_integrity_status = "mismatch"
+            record_integrity_error = str(record_verification["error"])
+            raise ValueError(record_integrity_error)
+        record_integrity_status = "match"
         profile_binding = raw.get("profile_binding")
         if not isinstance(profile_binding, dict):
             profile_binding_error = (
@@ -1001,6 +1011,11 @@ def _portfolio_evidence_analysis(
         result["comparison_note"] = portfolio.ALLOCATION_COMPARISON_NOTE
         result["saved_at"] = raw.get("saved_at")
         result.update({
+            "record_integrity_status": record_integrity_status,
+            "record_integrity_error": None,
+            "record_schema_version": portfolio.EVIDENCE_RECORD_SCHEMA_VERSION,
+            "record_integrity_version": portfolio.EVIDENCE_RECORD_INTEGRITY_VERSION,
+            "record_integrity_boundary": portfolio.EVIDENCE_RECORD_INTEGRITY_BOUNDARY,
             "profile_binding_status": profile_binding_status,
             "profile_evidence_revision": profile_evidence_revision,
             "stored_evidence_revision": stored_evidence_revision,
@@ -1016,6 +1031,11 @@ def _portfolio_evidence_analysis(
             "status": "invalid",
             "data_quality": "invalid",
             "quality_issues": [f"저장된 총수익 데이터를 검증할 수 없어요: {error}"],
+            "record_integrity_status": record_integrity_status,
+            "record_integrity_error": record_integrity_error,
+            "record_schema_version": portfolio.EVIDENCE_RECORD_SCHEMA_VERSION,
+            "record_integrity_version": portfolio.EVIDENCE_RECORD_INTEGRITY_VERSION,
+            "record_integrity_boundary": portfolio.EVIDENCE_RECORD_INTEGRITY_BOUNDARY,
             "profile_binding_status": profile_binding_status,
             "profile_evidence_revision": (
                 profile_evidence_revision
@@ -1023,7 +1043,16 @@ def _portfolio_evidence_analysis(
             ),
             "stored_evidence_revision": stored_evidence_revision,
         })
-        if profile_binding_status != "match":
+        if record_integrity_status == "mismatch":
+            result["evidence_integrity"].update({
+                "status": "record_integrity_mismatch",
+                "meets_large_allocation_standard": False,
+                "message": (
+                    "총수익 증거 파일 전체의 스키마·서버 출처 또는 SHA-256이 맞지 않아요. "
+                    "원본 CSV 묶음을 다시 확인해 저장하기 전에는 큰 비중 판단에 사용하지 않아요."
+                ),
+            })
+        elif profile_binding_status != "match":
             result["evidence_integrity"].update({
                 "status": "profile_revision_mismatch",
                 "meets_large_allocation_standard": False,
@@ -1126,6 +1155,14 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
         if adherence["policy_records"] > 0:
             try:
                 previous_evidence = portfolio_evidence_store.load()
+                if previous_evidence is not None:
+                    previous_verification = (
+                        portfolio.verify_total_return_evidence_record(
+                            previous_evidence, required=True,
+                        )
+                    )
+                    if not previous_verification["valid"]:
+                        raise ValueError(str(previous_verification["error"]))
             except (ValueError, TypeError, OSError):
                 previous_evidence = {}
             evidence_update = portfolio.assess_total_return_evidence_update(
@@ -1238,6 +1275,14 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             "evidence_revision": int(saved.get("evidence_revision", 0)),
         }
         payload["saved_at"] = datetime.now(timezone.utc).astimezone().isoformat()
+        payload.update({
+            "record_schema_version": portfolio.EVIDENCE_RECORD_SCHEMA_VERSION,
+            "record_integrity_version": portfolio.EVIDENCE_RECORD_INTEGRITY_VERSION,
+            "data_source": "portfolio_evidence_endpoint",
+        })
+        payload["record_sha256"] = portfolio.total_return_evidence_record_sha256(
+            payload,
+        )
         if profile_to_save is not None:
             def reset_evidence_policy(current: dict[str, Any]) -> dict[str, Any]:
                 current_assessment = portfolio.assess_profile(current)
@@ -1261,6 +1306,13 @@ def api_portfolio_evidence_save(req: PortfolioEvidenceRequest) -> dict[str, Any]
             portfolio_store.update_profile(reset_evidence_policy)
         portfolio_evidence_store.save(payload)
         analysis["saved_at"] = payload["saved_at"]
+        analysis.update({
+            "record_integrity_status": "match",
+            "record_integrity_error": None,
+            "record_schema_version": portfolio.EVIDENCE_RECORD_SCHEMA_VERSION,
+            "record_integrity_version": portfolio.EVIDENCE_RECORD_INTEGRITY_VERSION,
+            "record_integrity_boundary": portfolio.EVIDENCE_RECORD_INTEGRITY_BOUNDARY,
+        })
         return {"evidence": analysis}
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -1273,6 +1325,14 @@ def api_portfolio_evidence_export() -> Response:
         raw = portfolio_evidence_store.load()
         if raw is None:
             raise ValueError("내보낼 총수익 검증 데이터가 없어요.")
+        verification = portfolio.verify_total_return_evidence_record(
+            raw, required=True,
+        )
+        if not verification["valid"]:
+            raise ValueError(
+                "총수익 증거 파일 전체의 무결성이 맞지 않아 내보내지 않아요. "
+                + str(verification["error"])
+            )
         portfolio.build_total_return_provenance_manifest(raw)
         body = json.dumps(raw, ensure_ascii=False, indent=2).encode("utf-8")
         return Response(

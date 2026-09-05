@@ -73,6 +73,7 @@ const EVIDENCE_INTEGRITY_LABEL = {
   hypothetical: "합성자료 · 연습 전용",
   suspicious: "자료 형태 재확인",
   profile_revision_mismatch: "프로필 개정 연결 불일치",
+  record_integrity_mismatch: "증거 파일 전체 지문 불일치",
   traceable_observed: "기존 출처 기록 보완 필요",
   unsealed_observed: "저장 지문 재확인 필요",
   fingerprint_mismatch: "데이터 지문 불일치",
@@ -1458,7 +1459,8 @@ export function PortfolioPage() {
               </div>
             )}
             {(Object.keys(plan.historical_evidence.asset_sources).length > 0
-              || plan.historical_evidence.dataset_sha256) && (
+              || plan.historical_evidence.dataset_sha256
+              || plan.historical_evidence.record_integrity_status === "mismatch") && (
               <div className="evidence-provenance">
                 <strong>{Object.keys(plan.historical_evidence.asset_sources).length > 0
                   ? "자산군별 시계열 기록" : "입력 데이터 지문"}</strong>
@@ -1525,6 +1527,14 @@ export function PortfolioPage() {
                 {plan.historical_evidence.profile_binding_status === "match" && (
                   <small>프로필 증거 개정 {plan.historical_evidence.stored_evidence_revision} · 연결 일치</small>
                 )}
+                {plan.historical_evidence.record_integrity_status === "match" && (
+                  <small>증거 파일 전체 레코드 SHA-256 · 저장 당시 내용 일치</small>
+                )}
+                {plan.historical_evidence.record_integrity_status === "mismatch" && (
+                  <small className="fall">
+                    증거 파일 전체 레코드 불일치 · {plan.historical_evidence.record_integrity_error}
+                  </small>
+                )}
                 {plan.historical_evidence.profile_binding_status !== "match" && (
                   <small className="fall">프로필 개정 연결을 확인할 수 없어 큰 비중 판단에는 사용하지 않습니다.</small>
                 )}
@@ -1536,6 +1546,7 @@ export function PortfolioPage() {
               : plan.historical_evidence.evidence_integrity.status === "hypothetical"
                 || plan.historical_evidence.evidence_integrity.status === "suspicious"
                 || plan.historical_evidence.evidence_integrity.status === "profile_revision_mismatch"
+                || plan.historical_evidence.evidence_integrity.status === "record_integrity_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "fingerprint_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "market_signal_mismatch"
                 || plan.historical_evidence.evidence_integrity.status === "provenance_manifest_mismatch"

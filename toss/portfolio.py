@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 39
+OPERATING_POLICY_VERSION = 40
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -80,6 +80,12 @@ PROFILE_RECONFIRMATION_MONTHS = 3
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 2
 EVIDENCE_REVISION_SCHEMA_VERSION = 1
 EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION = 1
+EVIDENCE_RECORD_SCHEMA_VERSION = 1
+EVIDENCE_RECORD_INTEGRITY_VERSION = 1
+EVIDENCE_RECORD_INTEGRITY_BOUNDARY = (
+    "총수익 증거 전체 체크섬은 프로필 연결과 저장 시각까지 포함해 앱 밖 수정·손상을 "
+    "탐지하지만, 비밀키 전자서명이나 원자료 진위 인증은 아니에요."
+)
 
 RISK_LABELS = {
     "defensive": "방어형",
@@ -1226,6 +1232,16 @@ def operating_policy_methodology() -> dict[str, Any]:
             "revision_schema_version": EVIDENCE_REVISION_SCHEMA_VERSION,
             "profile_binding_schema_version": EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION,
             "profile_evidence_revision_match_required": True,
+            "record_schema_version": EVIDENCE_RECORD_SCHEMA_VERSION,
+            "record_integrity": {
+                "version": EVIDENCE_RECORD_INTEGRITY_VERSION,
+                "algorithm": "sha256_canonical_json",
+                "scope": "entire_evidence_record_except_record_sha256",
+                "source": "portfolio_evidence_endpoint",
+                "required_for_current_policy": True,
+                "mismatch_treatment": "block_historical_evidence_and_large_allocation",
+                "checksum_is_signature": False,
+            },
             "append_only_updates_keep_policy": True,
             "replacement_resets_policy_records": True,
         },
@@ -1690,6 +1706,91 @@ def verify_operating_review_record(
         expected_sha256 = operating_review_record_sha256(review)
         if not hmac.compare_digest(stored_sha256, expected_sha256):
             raise ValueError("분기 점검 레코드 SHA-256이 현재 내용과 일치하지 않아요.")
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "required": True, "error": str(exc)}
+    return {"valid": True, "required": True, "error": None}
+
+
+def total_return_evidence_record_integrity_required(
+    evidence: dict[str, Any],
+) -> bool:
+    """보호 형식으로 표시된 총수익 증거 파일은 전체 레코드를 검증한다."""
+    if not isinstance(evidence, dict):
+        return False
+    return bool(
+        any(
+            key in evidence
+            for key in (
+                "record_schema_version",
+                "record_integrity_version",
+                "record_sha256",
+            )
+        )
+        or evidence.get("data_source") == "portfolio_evidence_endpoint"
+    )
+
+
+def total_return_evidence_record_sha256(evidence: dict[str, Any]) -> str:
+    """프로필 연결과 저장 시각까지 포함한 총수익 증거 전체 체크섬을 만든다."""
+    if not isinstance(evidence, dict):
+        raise ValueError("총수익 증거는 객체 형식이어야 해요.")
+    canonical = {
+        key: value for key, value in evidence.items()
+        if key != "record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("총수익 증거를 무결성 지문으로 직렬화할 수 없어요.") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_total_return_evidence_record(
+    evidence: dict[str, Any], *, required: bool,
+) -> dict[str, Any]:
+    """총수익 증거 파일의 스키마·서버 출처·프로필 연결·전체 체크섬을 검증한다."""
+    if not required:
+        return {"valid": True, "required": False, "error": None}
+    try:
+        if not isinstance(evidence, dict):
+            raise ValueError("총수익 증거는 객체 형식이어야 해요.")
+        if evidence.get("record_schema_version") != EVIDENCE_RECORD_SCHEMA_VERSION:
+            raise ValueError(
+                f"총수익 증거 레코드 스키마가 v{EVIDENCE_RECORD_SCHEMA_VERSION}가 아니에요."
+            )
+        if (
+            evidence.get("record_integrity_version")
+            != EVIDENCE_RECORD_INTEGRITY_VERSION
+        ):
+            raise ValueError("총수익 증거 레코드 무결성 버전이 현재 방식과 다릅니다.")
+        if str(evidence.get("data_source") or "") != "portfolio_evidence_endpoint":
+            raise ValueError("총수익 증거의 서버 저장 출처를 확인할 수 없어요.")
+        saved_at = datetime.fromisoformat(str(evidence.get("saved_at") or ""))
+        if saved_at.tzinfo is None or saved_at.utcoffset() is None:
+            raise ValueError("총수익 증거 저장 시각에 시간대가 없어요.")
+        binding = evidence.get("profile_binding")
+        if not isinstance(binding, dict):
+            raise ValueError("총수익 증거의 프로필 연결 정보가 없어요.")
+        if (
+            binding.get("schema_version") != EVIDENCE_PROFILE_BINDING_SCHEMA_VERSION
+            or type(binding.get("evidence_revision")) is not int
+            or binding["evidence_revision"] < 0
+        ):
+            raise ValueError("총수익 증거의 프로필 연결 정보가 올바르지 않아요.")
+        stored_sha256 = str(evidence.get("record_sha256") or "").strip().lower()
+        if len(stored_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_sha256
+        ):
+            raise ValueError("총수익 증거 레코드 SHA-256이 누락되거나 올바르지 않아요.")
+        expected_sha256 = total_return_evidence_record_sha256(evidence)
+        if not hmac.compare_digest(stored_sha256, expected_sha256):
+            raise ValueError("총수익 증거 레코드 SHA-256이 현재 내용과 일치하지 않아요.")
     except (TypeError, ValueError) as exc:
         return {"valid": False, "required": True, "error": str(exc)}
     return {"valid": True, "required": True, "error": None}
@@ -3926,7 +4027,7 @@ def build_large_allocation_readiness(
     integrity_blocked = integrity_status in {
         "hypothetical", "suspicious", "profile_revision_mismatch",
         "fingerprint_mismatch", "source_snapshot_mismatch", "market_signal_mismatch",
-        "provenance_manifest_mismatch",
+        "provenance_manifest_mismatch", "record_integrity_mismatch",
     }
     integrity_detail = str(
         evidence_integrity.get("message")
@@ -5692,6 +5793,11 @@ def missing_total_return_evidence() -> dict[str, Any]:
         "evaluation_basis": "unavailable",
         "evaluated_weights": None,
         "saved_at": None,
+        "record_integrity_status": "missing",
+        "record_integrity_error": None,
+        "record_schema_version": EVIDENCE_RECORD_SCHEMA_VERSION,
+        "record_integrity_version": EVIDENCE_RECORD_INTEGRITY_VERSION,
+        "record_integrity_boundary": EVIDENCE_RECORD_INTEGRITY_BOUNDARY,
         "profile_binding_status": "missing",
         "profile_evidence_revision": None,
         "stored_evidence_revision": None,
