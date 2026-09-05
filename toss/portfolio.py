@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 41
+OPERATING_POLICY_VERSION = 42
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1201,6 +1201,16 @@ def operating_policy_methodology() -> dict[str, Any]:
             "lookback_months": MARKET_TREND_LOOKBACK_MONTHS,
             "confirmation_months": MARKET_TREND_CONFIRMATION_MONTHS,
             "apply_from_next_month": True,
+            "cache": {
+                "schema_version": 2,
+                "record_integrity_version": 1,
+                "algorithm": "sha256_canonical_json",
+                "scope": "entire_cache_record_except_record_sha256",
+                "required_data_source": "toss_market_api",
+                "completed_month_rollback_blocked": True,
+                "invalid_or_legacy_treatment": "neutral_without_market_tilt",
+                "checksum_is_signature": False,
+            },
             "tilts_pct": {
                 regime: {asset: float(tilt[asset]) for asset in ASSET_CLASSES}
                 for regime, tilt in REGIME_TILTS.items()

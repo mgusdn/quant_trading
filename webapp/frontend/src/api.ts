@@ -155,7 +155,17 @@ export const api = {
   exportPortfolioAccountObservations: () =>
     fetch("/api/portfolio-account-observations/export").then(handleBlobResponse),
   refreshPortfolioMarket: () =>
-    postJson<{ symbol: string; candle_count: number; market_regime: PortfolioPlanResponse["market_regime"] }>(
+    postJson<{
+      symbol: string
+      candle_count: number
+      market_regime: PortfolioPlanResponse["market_regime"]
+      cache_update: {
+        mode: "initial" | "advanced" | "same_completed_month"
+        previous_data_as_of: string | null
+        current_data_as_of: string
+        completed_month_rollback_blocked: true
+      }
+    }>(
       "/api/portfolio-market/refresh", {},
     ),
   savePortfolioEvidence: (value: {

@@ -757,6 +757,16 @@ def test_portfolio_contribution_policy_and_adherence_history():
     policy_fingerprint = portfolio.operating_policy_fingerprint(profile, "moderate")
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, "moderate")
     assert methodology["policy_version"] == portfolio.OPERATING_POLICY_VERSION
+    assert methodology["market_rule"]["cache"] == {
+        "schema_version": 2,
+        "record_integrity_version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_cache_record_except_record_sha256",
+        "required_data_source": "toss_market_api",
+        "completed_month_rollback_blocked": True,
+        "invalid_or_legacy_treatment": "neutral_without_market_tilt",
+        "checksum_is_signature": False,
+    }
     assert methodology["rebalancing"]["threshold_pct"] == 5.0
     assert methodology["path_resampling"]["count"] == portfolio.PATH_RESAMPLE_COUNT
     assert methodology["rebalancing"]["trigger_scope"] == "any_asset_at_or_above_threshold"
@@ -1022,11 +1032,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
         "legacy_treatment": "require_explicit_profile_resave",
         "checksum_is_signature": False,
     }
-    assert methodology_fingerprint.startswith("m41-")
+    assert methodology_fingerprint.startswith("m42-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c41-")
+    assert core_methodology_fingerprint.startswith("c42-")
     assert pilot_methodology_fingerprint.startswith("pm31-")
-    assert policy_fingerprint.startswith("v41-")
+    assert policy_fingerprint.startswith("v42-")
     assert pilot_fingerprint.startswith("p31-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -6132,9 +6142,12 @@ def test_cache_load_reads_existing_file_without_client():
         metadata = cache.candle_cache_metadata("TEST", "1d", cache_dir=tmpdir)
     assert len(loaded) == 30
     assert loaded[0]["timestamp"] == bars[0]["timestamp"]
-    assert metadata["schema_version"] == 1
+    assert metadata["schema_version"] == 2
+    assert metadata["record_integrity_version"] == 1
+    assert metadata["data_source"] == cache.CANDLE_CACHE_DEFAULT_DATA_SOURCE
     assert metadata["symbol"] == "TEST" and metadata["interval"] == "1d"
     assert metadata["candle_count"] == 30 and len(metadata["candles_sha256"]) == 64
+    assert len(metadata["record_sha256"]) == 64
     print("✅ cache.load_candles: 캐시 파일이 있으면 client 없이도 오프라인으로 읽음 OK")
 
 
@@ -6188,6 +6201,45 @@ def test_cache_rejects_wrong_identity_legacy_format_and_tampered_content():
             raise AssertionError("연결 정보가 없는 기존 캐시를 자동 신뢰하면 안 돼요")
         except ValueError as error:
             assert "버전" in str(error) and "다시 갱신" in str(error)
+
+        path = cache.save_candles("BOUND", "1d", bars, cache_dir=tmpdir)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["fetched_at"] = "2026-01-01T00:00:00+00:00"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            cache.load_candles(None, "BOUND", need=30, cache_dir=tmpdir)
+            raise AssertionError("수집 시각이 바뀐 캐시 전체 지문을 신뢰하면 안 돼요")
+        except ValueError as error:
+            assert "전체 레코드 SHA-256" in str(error)
+
+        path = cache.save_candles("BOUND", "1d", bars, cache_dir=tmpdir)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["data_source"] = "unknown"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            cache.load_candles(None, "BOUND", need=30, cache_dir=tmpdir)
+            raise AssertionError("알 수 없는 출처의 캔들 캐시를 신뢰하면 안 돼요")
+        except ValueError as error:
+            assert "데이터 출처" in str(error)
+
+        try:
+            cache.save_candles(
+                "BOUND", "1d", bars, cache_dir=tmpdir, data_source="unknown",
+            )
+            raise AssertionError("알 수 없는 출처로 새 캔들 캐시를 만들면 안 돼요")
+        except ValueError as error:
+            assert "데이터 출처" in str(error)
+
+        path = cache.save_candles("BOUND", "1d", bars, cache_dir=tmpdir)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["fetched_at"] = "2999-01-01T00:00:00+00:00"
+        payload["record_sha256"] = cache.candle_cache_record_sha256(payload)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            cache.load_candles(None, "BOUND", need=30, cache_dir=tmpdir)
+            raise AssertionError("미래 수집 시각을 정상 캐시로 신뢰하면 안 돼요")
+        except ValueError as error:
+            assert "현재보다 미래" in str(error)
     print("✅ cache.load_candles: 종목·주기·버전·내용 지문 불일치 차단 OK")
 
 

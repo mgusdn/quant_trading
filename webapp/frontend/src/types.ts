@@ -466,11 +466,14 @@ export interface PortfolioMarketRegime {
   is_stale: boolean
   cache_metadata: {
     schema_version: number
+    record_integrity_version: number
+    data_source: "toss_market_api"
     symbol: string
     interval: string
     fetched_at: string
     candle_count: number
     candles_sha256: string
+    record_sha256: string
   } | null
 }
 

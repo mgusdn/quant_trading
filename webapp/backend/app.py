@@ -830,9 +830,15 @@ def _load_market_regime() -> dict[str, Any]:
     try:
         candles = cache.load_candles(None, "VT", need=1, cache_dir=CACHE_DIR)
         result = portfolio.analyze_market_regime(candles)
-        result["cache_metadata"] = cache.candle_cache_metadata(
+        cache_metadata = cache.candle_cache_metadata(
             "VT", "1d", cache_dir=CACHE_DIR,
         )
+        if cache_metadata["data_source"] != cache.CANDLE_CACHE_TOSS_DATA_SOURCE:
+            raise ValueError(
+                "VT 시장 캐시가 토스 시장 API 수집 기록으로 확인되지 않아요. "
+                "시장 데이터 업데이트로 다시 받으세요."
+            )
+        result["cache_metadata"] = cache_metadata
         return result
     except (ValueError, RuntimeError, KeyError) as e:
         detail = str(e)
@@ -2652,18 +2658,41 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
 def api_portfolio_market_refresh() -> dict[str, Any]:
     """사용자가 명시적으로 요청했을 때만 VT 일봉을 갱신한다."""
     try:
+        previous_market_regime = _load_market_regime()
         candles = market.get_all_candles(get_client(), "VT", interval="1d", limit=400)
         if not candles:
             raise RuntimeError("VT 일봉을 받지 못했어요.")
         market_regime = portfolio.analyze_market_regime(candles)
+        previous_data_as_of = previous_market_regime.get("data_as_of")
+        current_data_as_of = market_regime.get("data_as_of")
+        if (
+            previous_data_as_of
+            and current_data_as_of
+            and date.fromisoformat(str(current_data_as_of))
+            < date.fromisoformat(str(previous_data_as_of))
+        ):
+            raise ValueError(
+                "새 VT 데이터의 최신 완료월이 기존 캐시보다 과거예요 "
+                f"({current_data_as_of} < {previous_data_as_of}). 기존 캐시를 유지했어요."
+            )
         if market_regime["regime"] == "unavailable":
             raise ValueError(
                 f"새 VT 일봉으로 유효한 완료월 신호를 만들 수 없어 기존 캐시를 유지했어요. "
                 f"{market_regime['reason']}"
             )
-        cache.save_candles("VT", "1d", candles, cache_dir=CACHE_DIR)
+        cache.save_candles(
+            "VT", "1d", candles, cache_dir=CACHE_DIR,
+            data_source=cache.CANDLE_CACHE_TOSS_DATA_SOURCE,
+        )
         market_regime["cache_metadata"] = cache.candle_cache_metadata(
             "VT", "1d", cache_dir=CACHE_DIR,
+        )
+        cache_update_mode = (
+            "initial"
+            if not previous_data_as_of else
+            "advanced"
+            if str(current_data_as_of) > str(previous_data_as_of) else
+            "same_completed_month"
         )
         diagnostics: dict[str, Any] | None
         try:
@@ -2676,6 +2705,12 @@ def api_portfolio_market_refresh() -> dict[str, Any]:
         return {
             "symbol": "VT", "candle_count": len(candles),
             "market_regime": market_regime,
+            "cache_update": {
+                "mode": cache_update_mode,
+                "previous_data_as_of": previous_data_as_of,
+                "current_data_as_of": current_data_as_of,
+                "completed_month_rollback_blocked": True,
+            },
             "policy_diagnostics": diagnostics,
         }
     except Exception as e:  # noqa: BLE001

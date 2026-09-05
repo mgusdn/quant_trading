@@ -9,12 +9,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,14 @@ from . import market
 from .client import TossApiError, TossClient
 
 DEFAULT_CACHE_DIR = Path("data/cache")
-CANDLE_CACHE_SCHEMA_VERSION = 1
+CANDLE_CACHE_SCHEMA_VERSION = 2
+CANDLE_CACHE_INTEGRITY_VERSION = 1
+CANDLE_CACHE_DEFAULT_DATA_SOURCE = "application_candle_cache"
+CANDLE_CACHE_TOSS_DATA_SOURCE = "toss_market_api"
+CANDLE_CACHE_DATA_SOURCES = {
+    CANDLE_CACHE_DEFAULT_DATA_SOURCE,
+    CANDLE_CACHE_TOSS_DATA_SOURCE,
+}
 
 
 def _cache_path(symbol: str, interval: str, cache_dir: Path | str) -> Path:
@@ -68,16 +76,42 @@ def candles_sha256(candles: list[dict[str, Any]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def candle_cache_record_sha256(payload: dict[str, Any]) -> str:
+    """수집 시각·출처·캔들까지 포함한 캐시 파일 전체 체크섬을 만든다."""
+    if not isinstance(payload, dict):
+        raise ValueError("캔들 캐시 레코드는 JSON 객체여야 해요.")
+    canonical = {
+        key: value for key, value in payload.items()
+        if key != "record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("캔들 캐시를 무결성 지문으로 직렬화할 수 없어요.") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def save_candles(
     symbol: str,
     interval: str,
     candles: list[dict[str, Any]],
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    data_source: str = CANDLE_CACHE_DEFAULT_DATA_SOURCE,
 ) -> Path:
     """캔들과 형식 버전·정체성·개수·내용 지문을 원자적으로 저장한다."""
+    if data_source not in CANDLE_CACHE_DATA_SOURCES:
+        raise ValueError("캔들 캐시 데이터 출처가 허용된 값이 아니에요.")
     path = _cache_path(symbol, interval, cache_dir)
     payload = {
         "schema_version": CANDLE_CACHE_SCHEMA_VERSION,
+        "record_integrity_version": CANDLE_CACHE_INTEGRITY_VERSION,
+        "data_source": data_source,
         "symbol": symbol,
         "interval": interval,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -85,6 +119,7 @@ def save_candles(
         "candles_sha256": candles_sha256(candles),
         "candles": candles,
     }
+    payload["record_sha256"] = candle_cache_record_sha256(payload)
     _write_json_atomic(payload, path)
     return path
 
@@ -97,6 +132,10 @@ def _read_cache_payload(
         raise ValueError(f"캔들 캐시가 JSON 객체가 아니에요: {path}")
     if payload.get("schema_version") != CANDLE_CACHE_SCHEMA_VERSION:
         raise ValueError(f"캔들 캐시 버전이 없거나 올바르지 않아요. 다시 갱신하세요: {path}")
+    if payload.get("record_integrity_version") != CANDLE_CACHE_INTEGRITY_VERSION:
+        raise ValueError(f"캔들 캐시 레코드 무결성 버전이 올바르지 않아요: {path}")
+    if payload.get("data_source") not in CANDLE_CACHE_DATA_SOURCES:
+        raise ValueError(f"캔들 캐시 데이터 출처를 확인할 수 없어요: {path}")
     if payload.get("symbol") != expected_symbol or payload.get("interval") != expected_interval:
         raise ValueError(
             f"캔들 캐시 정체성이 요청과 달라요 "
@@ -107,8 +146,10 @@ def _read_cache_payload(
         fetched_at = datetime.fromisoformat(str(payload.get("fetched_at") or ""))
     except ValueError as exc:
         raise ValueError(f"캔들 캐시 수집 시각이 올바르지 않아요: {path}") from exc
-    if fetched_at.tzinfo is None:
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise ValueError(f"캔들 캐시 수집 시각에 시간대가 없어요: {path}")
+    if fetched_at.astimezone(timezone.utc) > datetime.now(timezone.utc) + timedelta(minutes=5):
+        raise ValueError(f"캔들 캐시 수집 시각이 현재보다 미래예요: {path}")
     candles = payload.get("candles")
     if not isinstance(candles, list) or any(not isinstance(row, dict) for row in candles):
         raise ValueError(f"캔들 캐시 데이터 형식이 올바르지 않아요: {path}")
@@ -117,6 +158,16 @@ def _read_cache_payload(
     stored_sha256 = str(payload.get("candles_sha256") or "")
     if len(stored_sha256) != 64 or stored_sha256 != candles_sha256(candles):
         raise ValueError(f"캔들 캐시 내용 지문이 일치하지 않아요. 다시 갱신하세요: {path}")
+    record_sha256 = str(payload.get("record_sha256") or "").strip().lower()
+    if len(record_sha256) != 64 or any(
+        char not in "0123456789abcdef" for char in record_sha256
+    ):
+        raise ValueError(f"캔들 캐시 전체 레코드 SHA-256이 올바르지 않아요: {path}")
+    expected_record_sha256 = candle_cache_record_sha256(payload)
+    if not hmac.compare_digest(record_sha256, expected_record_sha256):
+        raise ValueError(
+            f"캔들 캐시 전체 레코드 SHA-256이 현재 내용과 일치하지 않아요: {path}"
+        )
     return payload
 
 
@@ -136,11 +187,14 @@ def candle_cache_metadata(
     payload = _read_cache_payload(path, symbol, interval)
     return {
         "schema_version": payload["schema_version"],
+        "record_integrity_version": payload["record_integrity_version"],
+        "data_source": payload["data_source"],
         "symbol": payload["symbol"],
         "interval": payload["interval"],
         "fetched_at": payload["fetched_at"],
         "candle_count": payload["candle_count"],
         "candles_sha256": payload["candles_sha256"],
+        "record_sha256": payload["record_sha256"],
     }
 
 
@@ -167,7 +221,10 @@ def load_candles(
                 f"client 없이는 새로 수집할 수 없어요 — 로컬에서 --refresh 로 먼저 수집하세요."
             )
         candles = market.get_all_candles(client, symbol, interval=interval, limit=need)
-        save_candles(symbol, interval, candles, cache_dir=cache_dir)
+        save_candles(
+            symbol, interval, candles, cache_dir=cache_dir,
+            data_source=CANDLE_CACHE_TOSS_DATA_SOURCE,
+        )
     else:
         candles = _read_cache_file(path, symbol, interval)
 
@@ -213,7 +270,10 @@ def fetch_symbols(
             print(f"WARN: {symbol} 수집 실패({e}) — 상장폐지·티커 변경 가능성, 건너뜀", file=sys.stderr)
             fetched_any = True
             continue
-        save_candles(symbol, interval, candles, cache_dir=cache_dir)
+        save_candles(
+            symbol, interval, candles, cache_dir=cache_dir,
+            data_source=CANDLE_CACHE_TOSS_DATA_SOURCE,
+        )
         result[symbol] = len(candles)
         fetched_any = True
     return result

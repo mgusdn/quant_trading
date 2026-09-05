@@ -3524,7 +3524,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m41-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m42-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -5175,12 +5175,34 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
     save.assert_called_once()
     assert refreshed.json()["market_regime"]["cache_metadata"]["symbol"] == "VT"
     assert refreshed.json()["market_regime"]["cache_metadata"]["interval"] == "1d"
+    assert refreshed.json()["market_regime"]["cache_metadata"]["schema_version"] == 2
+    assert (
+        refreshed.json()["market_regime"]["cache_metadata"]["data_source"]
+        == cache.CANDLE_CACHE_TOSS_DATA_SOURCE
+    )
     assert len(refreshed.json()["market_regime"]["cache_metadata"]["candles_sha256"]) == 64
+    assert len(refreshed.json()["market_regime"]["cache_metadata"]["record_sha256"]) == 64
+    assert refreshed.json()["cache_update"] == {
+        "mode": "initial",
+        "previous_data_as_of": None,
+        "current_data_as_of": "2026-08-28",
+        "completed_month_rollback_blocked": True,
+    }
+    assert save.call_args.kwargs["data_source"] == cache.CANDLE_CACHE_TOSS_DATA_SOURCE
     assert set(refreshed.json()["policy_diagnostics"]) == set(portfolio.RISK_LEVELS)
     assert refreshed.json()["policy_diagnostics"]["moderate"]["baseline"]["turnover_pct"] == 0
 
     with tempfile.TemporaryDirectory() as td:
-        cache_path = cache.save_candles("VT", "1d", rising, cache_dir=td)
+        cache.save_candles("VT", "1d", rising, cache_dir=td)
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)):
+            untrusted_source = appmod._load_market_regime()
+        assert untrusted_source["regime"] == "unavailable"
+        assert "토스 시장 API 수집 기록" in untrusted_source["reason"]
+
+        cache_path = cache.save_candles(
+            "VT", "1d", rising, cache_dir=td,
+            data_source=cache.CANDLE_CACHE_TOSS_DATA_SOURCE,
+        )
         previous_cache = cache_path.read_bytes()
         future_only = [{
             "timestamp": f"{date.today().isoformat()}T09:00:00+09:00",
@@ -5194,6 +5216,23 @@ def test_portfolio_market_refresh_is_explicit_and_review_endpoint_records_date()
         assert rejected_refresh.status_code == 400
         assert "기존 캐시를 유지" in rejected_refresh.json()["detail"]
         save_invalid.assert_not_called()
+        assert cache_path.read_bytes() == previous_cache
+
+        rolled_back = [
+            row for row in rising
+            if not str(row["timestamp"]).startswith("2026-08-")
+        ]
+        with mock.patch.object(appmod, "CACHE_DIR", Path(td)), \
+             mock.patch.object(appmod, "get_client", return_value=object()), \
+             mock.patch.object(market, "get_all_candles", return_value=rolled_back), \
+             mock.patch.object(cache, "save_candles", wraps=cache.save_candles) as save_rollback:
+            rejected_rollback = TestClient(appmod.app).post(
+                "/api/portfolio-market/refresh",
+            )
+        assert rejected_rollback.status_code == 400
+        assert "기존 캐시보다 과거" in rejected_rollback.json()["detail"]
+        assert "기존 캐시를 유지" in rejected_rollback.json()["detail"]
+        save_rollback.assert_not_called()
         assert cache_path.read_bytes() == previous_cache
 
         missing_month = [

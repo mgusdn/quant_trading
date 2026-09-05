@@ -684,8 +684,15 @@ export function PortfolioPage() {
   const refreshMarket = async () => {
     setWorking(true)
     setError(null)
+    setPolicyNotice(null)
     try {
-      await api.refreshPortfolioMarket()
+      const refreshed = await api.refreshPortfolioMarket()
+      const update = refreshed.cache_update
+      setPolicyNotice(update.mode === "initial"
+        ? `VT 시장 캐시를 ${update.current_data_as_of} 기준으로 처음 저장했습니다.`
+        : update.mode === "advanced"
+          ? `VT 시장 캐시를 ${update.previous_data_as_of}에서 ${update.current_data_as_of} 기준으로 갱신했습니다.`
+          : `VT ${update.current_data_as_of} 완료월 자료를 다시 검증해 저장했습니다.`)
       await loadPlan()
     } catch (e) {
       setError(message(e))
@@ -2100,11 +2107,12 @@ export function PortfolioPage() {
             <div className="hint" style={{ marginTop: 10 }}>{plan.market_regime.policy_note}</div>
             {plan.market_regime.cache_metadata && (
               <div className="hint" style={{ marginTop: 6 }}
-                title={plan.market_regime.cache_metadata.candles_sha256}>
+                title={`전체 레코드 SHA-256 ${plan.market_regime.cache_metadata.record_sha256}\n캔들 SHA-256 ${plan.market_regime.cache_metadata.candles_sha256}`}>
                 무결성 확인 캐시 {plan.market_regime.cache_metadata.symbol}·{plan.market_regime.cache_metadata.interval}
                 {" · "}{plan.market_regime.cache_metadata.candle_count}개
                 {" · 저장 "}{new Date(plan.market_regime.cache_metadata.fetched_at).toLocaleString("ko-KR")}
-                {" · SHA-256 "}{plan.market_regime.cache_metadata.candles_sha256.slice(0, 12)}…
+                {" · 토스 API 수집 표식"}
+                {" · 전체 SHA-256 "}{plan.market_regime.cache_metadata.record_sha256.slice(0, 12)}…
                 {" · 원자료 인증 아님"}
               </div>
             )}
