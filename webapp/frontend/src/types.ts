@@ -1455,6 +1455,7 @@ export interface PortfolioPlanResponse {
   }
   adherence: PortfolioAdherence
   account_pilot: PortfolioAccountPilot
+  account_pilot_loss_guard: NonNullable<PortfolioAccountAnalysis["account_pilot_loss_guard"]>
   large_allocation_readiness: PortfolioLargeAllocationReadiness
   entry_plan_comparison: PortfolioEntryPlanComparison
   operating_policy: PortfolioOperatingPolicy

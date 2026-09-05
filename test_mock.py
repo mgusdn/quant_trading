@@ -907,6 +907,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["active_account_pilot_loss"]["active_breach_treatment"]
         == "block_contribution_rebalancing_entry_and_large_allocation"
     )
+    assert methodology["account"]["active_account_pilot_loss"]["account_connection_required"] is False
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -916,11 +917,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m36-")
+    assert methodology_fingerprint.startswith("m37-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c36-")
+    assert core_methodology_fingerprint.startswith("c37-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v36-")
+    assert policy_fingerprint.startswith("v37-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")

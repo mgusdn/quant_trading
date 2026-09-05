@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 36
+OPERATING_POLICY_VERSION = 37
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1359,6 +1359,7 @@ def operating_policy_methodology() -> dict[str, Any]:
             },
             "active_account_pilot_loss": {
                 "scope": "current_account_pilot_policy_only",
+                "account_connection_required": False,
                 "status_independent_breach_flag_required": True,
                 "prior_policy_breach_treatment": "warning_not_automatic_block",
                 "active_breach_treatment": (

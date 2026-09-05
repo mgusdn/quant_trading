@@ -2146,6 +2146,18 @@ export function PortfolioPage() {
                 토스 계좌를 연결하지 못했어요. 목표비중은 그대로 사용할 수 있어요.<br />{plan.account.error}
               </span></div>
             )}
+            {!plan.account?.connected && plan.account_pilot_loss_guard.blocks_amounts && (
+              <div className="surface-note warning-note" style={{ marginTop: 8 }}>
+                <span className="surface-note-dot" />
+                <span>
+                  <strong>파일럿 누적 손실 기준:</strong> {plan.account_pilot_loss_guard.message}
+                  <small style={{ display: "block", marginTop: 4 }}>
+                    계좌 조회를 생략하거나 연결하지 못해도 저장된 현재 정책 손실 기록은 월 적립금과
+                    신규 진입 참고금액을 계속 잠급니다.
+                  </small>
+                </span>
+              </div>
+            )}
             {plan.account?.connected && (
               <>
                 <div className="hint" style={{ marginBottom: 10 }}>

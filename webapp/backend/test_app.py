@@ -3096,7 +3096,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m36-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m37-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3947,6 +3947,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert active_loss_response.status_code == 200, active_loss_response.text
     active_loss_body = active_loss_response.json()
     pilot_loss_guard = active_loss_body["account"]["account_pilot_loss_guard"]
+    assert active_loss_body["account_pilot_loss_guard"] == pilot_loss_guard
     assert pilot_loss_guard["status"] == "over_limits"
     assert pilot_loss_guard["blocks_amounts"] is True
     assert pilot_loss_guard["loss_breach_drawdown_pct"] == 45
@@ -3958,6 +3959,51 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert active_loss_body["contribution_plan"]["status"] == "blocked"
     assert active_loss_body["large_allocation_readiness"]["status"] == "blocked"
     assert active_loss_body["entry_plan_comparison"]["status"] == "locked"
+    create_order.assert_not_called()
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=active_loss_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": True,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        skipped_account_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert skipped_account_response.status_code == 200, skipped_account_response.text
+    skipped_account_body = skipped_account_response.json()
+    assert skipped_account_body["account"] is None
+    assert skipped_account_body["account_pilot_loss_guard"]["status"] == "over_limits"
+    assert skipped_account_body["account_pilot_loss_guard"]["blocks_amounts"] is True
+    assert skipped_account_body["contribution_plan"]["status"] == "blocked"
+    assert sum(skipped_account_body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert "45.0%" in skipped_account_body["contribution_plan"]["reason"]
+    assert skipped_account_body["large_allocation_readiness"]["status"] == "blocked"
+    assert skipped_account_body["entry_plan_comparison"]["status"] == "locked"
+    create_order.assert_not_called()
+
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=active_loss_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
+         mock.patch.object(appmod, "get_client", side_effect=RuntimeError("account unavailable")), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": True,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        failed_account_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert failed_account_response.status_code == 200, failed_account_response.text
+    failed_account_body = failed_account_response.json()
+    assert failed_account_body["account"]["connected"] is False
+    assert failed_account_body["account_pilot_loss_guard"]["status"] == "over_limits"
+    assert failed_account_body["contribution_plan"]["status"] == "blocked"
+    assert sum(failed_account_body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert "45.0%" in failed_account_body["contribution_plan"]["reason"]
+    assert failed_account_body["large_allocation_readiness"]["status"] == "blocked"
+    assert failed_account_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=cash_limited_profile), \

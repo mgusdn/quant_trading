@@ -2092,6 +2092,11 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 account_pilot.get("prior_policy_loss_experience_note")
                 or "이전 정책의 실계좌 손실 기준 초과 기록을 다시 확인하세요."
             ))
+        account_pilot_loss_guard = portfolio.build_account_pilot_loss_guard(
+            account_pilot,
+        )
+        if account_pilot_loss_guard["blocks_amounts"]:
+            warnings.append(account_pilot_loss_guard["message"])
 
         account_analysis: dict[str, Any] | None = None
         account_safety_ready: bool | None = None
@@ -2151,9 +2156,6 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     saved.get("max_loss_budget_krw", 0),
                     stress_test,
                     historical_evidence,
-                )
-                account_pilot_loss_guard = portfolio.build_account_pilot_loss_guard(
-                    account_pilot,
                 )
                 cash_continuity_guard = portfolio.build_account_cash_continuity_guard(
                     account_pilot,
@@ -2313,8 +2315,13 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 and not account_analysis.get("unclassified")
                 and not account_analysis.get("excluded_symbols")):
             account_values = account_analysis.get("values_krw")
-        contribution_can_invest = capital_ready
-        contribution_blocked_reason = capital_pause_reason
+        contribution_can_invest = bool(
+            capital_ready and not account_pilot_loss_guard["blocks_amounts"]
+        )
+        contribution_blocked_reason = (
+            account_pilot_loss_guard["message"]
+            if account_pilot_loss_guard["blocks_amounts"] else capital_pause_reason
+        )
         if account_analysis and account_analysis.get("connected"):
             contribution_can_invest = bool(account_safety_ready)
             contribution_blocked_reason = account_safety_reason
@@ -2347,6 +2354,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
             "review": review,
             "adherence": adherence,
             "account_pilot": account_pilot,
+            "account_pilot_loss_guard": account_pilot_loss_guard,
             "large_allocation_readiness": large_allocation_readiness,
             "entry_plan_comparison": entry_plan_comparison,
             "operating_policy": portfolio.build_operating_policy(
