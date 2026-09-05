@@ -848,33 +848,37 @@ def _load_market_regime() -> dict[str, Any]:
 def _load_security_types(
     client: TossClient | None = None,
     symbols: list[str] | None = None,
-) -> dict[str, str]:
+    *,
+    include_metadata: bool = False,
+) -> dict[str, Any]:
     """계좌 보유종목은 현재 공식 응답으로 분류하고, 그 밖에는 캐시만 읽는다.
 
-    보유 심볼을 받았을 때는 고정 상품 레지스트리에 없는 종목을 오래된 전체종목
-    캐시 대신 ``GET /api/v1/stocks``로 확인한다. 조회 실패는 계좌 검증을 중단하고,
+    보유 심볼을 받았을 때는 모든 종목을 오래된 전체종목 캐시 대신
+    ``GET /api/v1/stocks``로 확인한다. 조회 실패는 계좌 검증을 중단하고,
     응답에서 빠진 종목은 이후 분석에서 미분류로 남겨 금액 제안을 차단한다.
     """
     if client is not None and symbols is not None:
         normalized = list(dict.fromkeys(
             str(symbol or "").strip().upper() for symbol in symbols
-            if (
-                str(symbol or "").strip()
-                and str(symbol or "").strip().upper()
-                not in portfolio.INSTRUMENT_ASSET_CLASS
-            )
+            if str(symbol or "").strip()
         ))
         rows: list[dict[str, Any]] = []
         for start in range(0, len(normalized), 200):
             rows.extend(market.get_stock_infos(client, normalized[start:start + 200]))
-        return portfolio.build_security_type_map(rows)
+        return (
+            portfolio.build_security_reference_map(rows)
+            if include_metadata else portfolio.build_security_type_map(rows)
+        )
     try:
         stocks = cache.load_all_stocks(
             None, max_age_hours=24 * 365 * 100, cache_dir=CACHE_DIR,
         )
     except (ValueError, RuntimeError, OSError):
         return {}
-    return portfolio.build_security_type_map(stocks)
+    return (
+        portfolio.build_security_reference_map(stocks)
+        if include_metadata else portfolio.build_security_type_map(stocks)
+    )
 
 
 def _portfolio_evidence_analysis(
@@ -1477,6 +1481,7 @@ def _read_complete_portfolio_account(
     security_types = _load_security_types(
         client,
         [str(item.get("symbol") or "") for item in holdings_items],
+        include_metadata=True,
     )
     account_analysis = portfolio.analyze_account(
         holdings_items, buying_krw, buying_usd, exchange_rate,
@@ -1487,6 +1492,7 @@ def _read_complete_portfolio_account(
         blocked_reason=blocked_reason,
         reported_market_values=_holdings_reported_market_values(holdings),
         require_reported_market_values=True,
+        require_security_metadata=True,
     )
     if (
         not account_analysis.get("account_complete")
@@ -2084,6 +2090,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 security_types = _load_security_types(
                     client,
                     [str(item.get("symbol") or "") for item in holdings_items],
+                    include_metadata=True,
                 )
                 preliminary_account = portfolio.analyze_account(
                     holdings_items, buying_krw, buying_usd, exchange_rate,
@@ -2094,6 +2101,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     blocked_reason="연결 계좌의 분석 범위와 손실예산을 확인하고 있어요.",
                     reported_market_values=_holdings_reported_market_values(holdings),
                     require_reported_market_values=True,
+                    require_security_metadata=True,
                 )
                 scope_guard = portfolio.build_account_scope_guard(
                     saved.get("investable_assets_krw", 0),
@@ -2117,6 +2125,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     capital_ready
                     and holdings_api_scope_confirmed
                     and scope_guard["can_use_account_amounts"]
+                    and preliminary_account["instrument_eligibility_guard"]["within_limit"]
                     and account_loss_guard["status"] == "within_limits"
                     and current_loss_guard["status"] == "within_limits"
                     and account_reference_loss_guard["status"] != "over_limits"
@@ -2127,6 +2136,10 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_safety_reason = capital_pause_reason
                 elif not scope_guard["can_use_account_amounts"]:
                     account_safety_reason = scope_guard["message"]
+                elif not preliminary_account["instrument_eligibility_guard"]["within_limit"]:
+                    account_safety_reason = preliminary_account[
+                        "instrument_eligibility_guard"
+                    ]["message"]
                 elif account_loss_guard["status"] != "within_limits":
                     account_safety_reason = (
                         "연결 계좌 실제 총액 기준으로 다시 계산한 결과, "
@@ -2151,6 +2164,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     blocked_reason=rebalance_blocked_reason,
                     reported_market_values=_holdings_reported_market_values(holdings),
                     require_reported_market_values=True,
+                    require_security_metadata=True,
                 )
                 account_analysis = {
                     "connected": True,

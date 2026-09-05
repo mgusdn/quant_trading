@@ -393,6 +393,29 @@ def _portfolio_profile(**overrides):
     return value
 
 
+def _security_reference(
+    security_type: str,
+    *,
+    status: str = "ACTIVE",
+    market_name: str = "NASDAQ",
+    currency: str = "KRW",
+    leverage_factor: str | None = None,
+) -> dict:
+    is_korean = market_name in {"KOSPI", "KOSDAQ", "KR_ETC"}
+    return {
+        "security_type": security_type,
+        "status": status,
+        "market": market_name,
+        "currency": currency,
+        "leverage_factor": leverage_factor,
+        "korean_market_detail_present": is_korean,
+        "liquidation_trading": False if is_korean else None,
+        "krx_trading_suspended": False if is_korean else None,
+        "nxt_supported": False if is_korean else None,
+        "nxt_trading_suspended": None,
+    }
+
+
 def test_portfolio_assessment_uses_more_conservative_axis_and_blocks_upward_override():
     novice = portfolio.assess_profile(_portfolio_profile())
     assert novice["capacity_level"] == "aggressive"
@@ -766,15 +789,23 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["account"]["pilot"]["holdings_api_scope_confirmation_required"] is True
     assert (
         methodology["account"]["pilot"]["security_type_source"]
-        == "fresh_get_api_v1_stocks_for_unregistered_current_holdings"
+        == "fresh_get_api_v1_stocks_for_all_current_holdings"
     )
     assert (
         methodology["account"]["classification"]["security_type_source"]
-        == "fresh_get_api_v1_stocks_for_unregistered_current_holdings"
+        == "fresh_get_api_v1_stocks_for_all_current_holdings"
     )
     assert (
         methodology["account"]["classification"]["missing_security_type_treatment"]
         == "unclassified_and_blocked"
+    )
+    assert (
+        methodology["account"]["classification"]["instrument_eligibility"]
+        == "active_non_suspended_non_liquidation_and_unleveraged_fund_required"
+    )
+    assert (
+        methodology["account"]["pilot"]["ineligible_instrument_observation_treatment"]
+        == "retain_loss_observations_but_block_amounts"
     )
     assert methodology["account"]["buying_power"]["response_currency_must_match_request"] is True
     assert methodology["account"]["exchange_rate"]["response_pair_must_match_request"] is True
@@ -816,12 +847,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m24-")
+    assert methodology_fingerprint.startswith("m25-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c24-")
-    assert pilot_methodology_fingerprint.startswith("pm23-")
-    assert policy_fingerprint.startswith("v24-")
-    assert pilot_fingerprint.startswith("p23-")
+    assert core_methodology_fingerprint.startswith("c25-")
+    assert pilot_methodology_fingerprint.startswith("pm24-")
+    assert policy_fingerprint.startswith("v25-")
+    assert pilot_fingerprint.startswith("p24-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2927,6 +2958,70 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert missing_summary["valuation_reconciliation"]["status"] == "missing"
     assert missing_summary["actionable"] is False
+
+    eligible_reference = portfolio.build_security_reference_map([{
+        "symbol": "005930", "securityType": "STOCK", "status": "ACTIVE",
+        "market": "KOSPI", "currency": "KRW", "leverageFactor": None,
+        "koreanMarketDetail": {
+            "liquidationTrading": False, "krxTradingSuspended": False,
+            "nxtSupported": False, "nxtTradingSuspended": None,
+        },
+    }])
+    eligible = portfolio.analyze_account(
+        [{"symbol": "005930", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types=eligible_reference,
+        require_security_metadata=True,
+    )
+    assert eligible["instrument_eligibility_guard"]["status"] == "within_limit"
+    assert eligible["actionable"] is True
+
+    leveraged_reference = {
+        "LEV2": _security_reference(
+            "ETF", market_name="KOSPI", leverage_factor="2",
+        ),
+    }
+    leveraged = portfolio.analyze_account(
+        [{"symbol": "LEV2", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types=leveraged_reference,
+        classification_overrides={"LEV2": "equity"},
+        require_security_metadata=True,
+    )
+    assert leveraged["account_complete"] is True
+    assert leveraged["values_krw"]["equity"] == 100
+    assert leveraged["instrument_eligibility_guard"]["status"] == "blocked"
+    assert leveraged["instrument_eligibility_guard"]["restricted_holdings"][0][
+        "leverage_factor"
+    ] == 2
+    assert leveraged["actionable"] is False and leveraged["suggestions"] == []
+    assert any("2배" in warning for warning in leveraged["warnings"])
+
+    delisted = portfolio.analyze_account(
+        [{"symbol": "005930", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
+        0, 0, None,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={
+            "005930": _security_reference(
+                "STOCK", status="DELISTED", market_name="KOSPI",
+            ),
+        },
+        require_security_metadata=True,
+    )
+    assert delisted["instrument_eligibility_guard"]["status"] == "blocked"
+    assert "DELISTED" in delisted["instrument_eligibility_guard"]["message"]
+
+    missing_current_metadata = portfolio.analyze_account(
+        [{"symbol": "VT", "quantity": "1", "lastPrice": "100", "currency": "USD"}],
+        0, 0, 1400,
+        {"equity": 100.0, "bond": 0.0, "gold": 0.0, "cash": 0.0},
+        security_types={}, require_security_metadata=True,
+    )
+    assert missing_current_metadata["account_complete"] is True
+    assert missing_current_metadata["instrument_eligibility_guard"]["status"] == "blocked"
+    assert missing_current_metadata["actionable"] is False
     for field, value in (
         ("buying_power_krw", float("nan")),
         ("buying_power_usd", -1),
@@ -2979,6 +3074,11 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
             {"symbol": "IAU", "quantity": "1", "lastPrice": "5", "currency": "KRW"},
         ],
         5, 0, None, target,
+        security_types={
+            symbol: _security_reference("ETF", leverage_factor="1")
+            for symbol in ("VT", "BND", "IAU")
+        },
+        require_security_metadata=True,
     )
     unconfirmed_scope = portfolio.add_account_checks_to_large_allocation_readiness(
         readiness, scope, loss, current_loss, clean,
@@ -3000,8 +3100,8 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert allowed["status"] == "evidence_needed"
     assert allowed["can_consider_large_allocation"] is False
-    assert allowed["checks_passed"] == 8
-    assert allowed["checks_total"] == 9
+    assert allowed["checks_passed"] == 9
+    assert allowed["checks_total"] == 10
     allowed_checks = {row["id"]: row for row in allowed["criteria"]}
     assert allowed_checks["account_connection"]["status"] == "passed"
     assert allowed_checks["account_product_scope"]["status"] == "passed"
@@ -3015,7 +3115,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pilot_pending["status"] == "evidence_needed"
     assert pilot_pending["can_consider_large_allocation"] is False
-    assert pilot_pending["checks_total"] == 9
+    assert pilot_pending["checks_total"] == 10
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
@@ -3074,7 +3174,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         },
     )
     assert pilot_allowed["status"] == "eligible_for_review"
-    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 9
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 10
 
     disconnected = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
         readiness, {
@@ -3148,7 +3248,10 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
             {"symbol": "AAPL", "quantity": "8", "lastPrice": "10", "currency": "KRW"},
             {"symbol": "BND", "quantity": "1", "lastPrice": "10", "currency": "KRW"},
         ],
-        10, 0, None, target, security_types={"AAPL": "STOCK"},
+        10, 0, None, target, security_types={
+            "AAPL": _security_reference("STOCK"),
+            "BND": _security_reference("ETF", leverage_factor="1"),
+        }, require_security_metadata=True,
     )
     blocked = add_account_checks(
         readiness, scope, loss, current_loss, concentrated,
@@ -3161,7 +3264,9 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
 
     unknown = portfolio.analyze_account(
         [{"symbol": "MYSTERY", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
-        0, 0, None, target, security_types={"MYSTERY": "ETF"},
+        0, 0, None, target, security_types={
+            "MYSTERY": _security_reference("ETF", leverage_factor="1"),
+        }, require_security_metadata=True,
     )
     unclassified = add_account_checks(
         readiness, scope, loss, current_loss, unknown,
@@ -3171,7 +3276,27 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert statuses["account_classification"] == "blocked"
     assert statuses["account_concentration"] == "blocked"
     assert "MYSTERY" in unclassified["next_action"]
-    print("✅ portfolio 큰 비중 계좌 게이트: API 미포함 상품·분류·집중도·실계좌 파일럿 강제 OK")
+
+    leveraged_account = portfolio.analyze_account(
+        [{"symbol": "LEV2", "quantity": "8", "lastPrice": "10", "currency": "KRW"}],
+        20, 0, None, target,
+        security_types={
+            "LEV2": _security_reference(
+                "ETF", market_name="KOSPI", leverage_factor="2",
+            ),
+        },
+        classification_overrides={"LEV2": "equity"},
+        require_security_metadata=True,
+    )
+    ineligible = add_account_checks(
+        readiness, scope, loss, current_loss, leveraged_account,
+    )
+    ineligible_checks = {row["id"]: row for row in ineligible["criteria"]}
+    assert ineligible["status"] == "blocked"
+    assert ineligible_checks["account_classification"]["status"] == "passed"
+    assert ineligible_checks["account_instrument_eligibility"]["status"] == "blocked"
+    assert "2배" in ineligible["next_action"]
+    print("✅ portfolio 큰 비중 계좌 게이트: 상품 적격성·분류·집중도·실계좌 파일럿 강제 OK")
 
 
 def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
@@ -6194,7 +6319,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p23-current-policy"
+    current_policy_id = "p24-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],

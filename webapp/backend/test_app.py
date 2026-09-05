@@ -1127,6 +1127,25 @@ def _portfolio_profile(**overrides):
     return result
 
 
+def _security_references(*symbols: str) -> dict[str, dict]:
+    references: dict[str, dict] = {}
+    for symbol in symbols:
+        security_type = "STOCK" if symbol == "AAPL" else "ETF"
+        references[symbol] = {
+            "security_type": security_type,
+            "status": "ACTIVE",
+            "market": "NASDAQ",
+            "currency": "KRW",
+            "leverage_factor": "1" if security_type == "ETF" else None,
+            "korean_market_detail_present": False,
+            "liquidation_trading": None,
+            "krx_trading_suspended": None,
+            "nxt_supported": None,
+            "nxt_trading_suspended": None,
+        }
+    return references
+
+
 def _portfolio_evidence_start(count: int) -> tuple[int, int]:
     latest_completed = date.today().replace(day=1) - timedelta(days=1)
     start_index = latest_completed.year * 12 + latest_completed.month - count
@@ -1304,7 +1323,7 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
          mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
          mock.patch.object(portfolio_observation_store, "append", side_effect=append_observation), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -1451,7 +1470,7 @@ def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders
          ), \
          mock.patch.object(portfolio_cash_flow_valuation_store, "load", return_value=[]), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -1568,7 +1587,7 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
              portfolio_cash_flow_valuation_store, "append", side_effect=append_valuation,
          ), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", side_effect=get_holdings), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -1724,7 +1743,7 @@ def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
              portfolio_cash_flow_valuation_store, "load", return_value=[],
          ), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()) as get_client, \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -2116,7 +2135,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm23-")
+    assert body["methodology_fingerprint"].startswith("pm24-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2986,7 +3005,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m24-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m25-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3102,19 +3121,24 @@ def test_portfolio_security_types_use_fresh_official_metadata_in_batches():
             {
                 "symbol": symbol,
                 "securityType": "ETF" if symbol == "SYM200" else "STOCK",
+                "status": "ACTIVE", "market": "NASDAQ", "currency": "KRW",
+                "leverageFactor": "1" if symbol == "SYM200" else None,
             }
             for symbol in requested
         ]
 
     with mock.patch.object(market, "get_stock_infos", side_effect=stock_infos) as lookup, \
          mock.patch.object(cache, "load_all_stocks") as stale_cache:
-        security_types = appmod._load_security_types(account_client, symbols)
+        security_types = appmod._load_security_types(
+            account_client, symbols, include_metadata=True,
+        )
 
     assert lookup.call_count == 2
     assert lookup.call_args_list[0].args == (account_client, symbols[:200])
     assert lookup.call_args_list[1].args == (account_client, ["SYM200"])
-    assert security_types["SYM000"] == "STOCK"
-    assert security_types["SYM200"] == "ETF"
+    assert security_types["SYM000"]["security_type"] == "STOCK"
+    assert security_types["SYM200"]["security_type"] == "ETF"
+    assert security_types["SYM200"]["leverage_factor"] == "1"
     stale_cache.assert_not_called()
     print("✅ 계좌 종목유형: 현재 보유 심볼만 공식 API에서 200개씩 조회 OK")
 
@@ -3147,7 +3171,8 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(
-             appmod, "_load_security_types", return_value={"AAPL": "STOCK"},
+             appmod, "_load_security_types",
+             return_value=_security_references("VT", "AAPL", "BND"),
          ) as load_security_types, \
          mock.patch.object(appmod, "get_client", return_value=account_client), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
@@ -3168,7 +3193,8 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert set(account_checks) == {
         "account_connection", "account_product_scope", "account_scope", "account_loss",
         "account_reference_loss",
-        "account_current_loss", "account_classification", "account_concentration",
+        "account_current_loss", "account_classification", "account_instrument_eligibility",
+        "account_concentration",
         "account_pilot",
     }
     assert all(
@@ -3187,7 +3213,9 @@ def test_portfolio_plan_connected_account_classifies_and_suggests():
     assert any(row["asset_class"] == "gold" for row in account_body["suggestions"])
     assert account_body["rebalance_sequence"]["status"] == "review"
     assert account_body["rebalance_sequence"]["full_target_rebalance_after_trigger"] is True
-    load_security_types.assert_called_once_with(account_client, ["VT", "AAPL", "BND"])
+    load_security_types.assert_called_once_with(
+        account_client, ["VT", "AAPL", "BND"], include_metadata=True,
+    )
     create_order.assert_not_called()
 
     unconfirmed_profile = {**profile, "toss_holdings_scope_confirmed": False}
@@ -3266,7 +3294,7 @@ def test_portfolio_plan_blocks_mismatched_toss_market_value_without_orders():
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=holdings), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -3398,6 +3426,7 @@ def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -3430,6 +3459,7 @@ def test_portfolio_plan_current_unrealized_loss_blocks_new_amounts():
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=None), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=mismatched_holdings), \
          mock.patch.object(order, "get_buying_power", side_effect=buying_power), \
@@ -3717,7 +3747,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
              "message": "토스 계좌의 첫 기준점을 기록하세요.",
          }), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
@@ -3742,7 +3772,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
@@ -3755,7 +3785,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert cash_limited_response.status_code == 200, cash_limited_response.text
     cash_limited_body = cash_limited_response.json()
     assert cash_limited_body["large_allocation_readiness"]["status"] == "eligible_for_review"
-    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 22
+    assert cash_limited_body["large_allocation_readiness"]["checks_total"] == 23
     assert any(
         row["id"] == "account_pilot" and row["status"] == "passed"
         for row in cash_limited_body["large_allocation_readiness"]["criteria"]
@@ -3775,7 +3805,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
@@ -3828,7 +3858,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU", "SGOV")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(
              account, "get_holdings",
@@ -3868,7 +3898,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
@@ -3955,7 +3985,7 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
-         mock.patch.object(appmod, "_load_security_types", return_value={"AAPL": "STOCK"}), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("AAPL", "BND")), \
          mock.patch.object(appmod, "get_client", return_value=object()), \
          mock.patch.object(account, "get_holdings", return_value=_official_holdings(concentrated_holdings)), \
          mock.patch.object(order, "get_buying_power", side_effect=concentrated_buying_power), \
@@ -3971,8 +4001,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     concentrated_checks = {row["id"]: row["status"] for row in concentrated_gate["criteria"]}
     assert concentrated_gate["status"] == "blocked"
     assert concentrated_gate["can_consider_large_allocation"] is False
-    assert concentrated_gate["checks_passed"] == 20
-    assert concentrated_gate["checks_total"] == 22
+    assert concentrated_gate["checks_passed"] == 21
+    assert concentrated_gate["checks_total"] == 23
     assert concentrated_checks["account_connection"] == "passed"
     assert concentrated_checks["account_scope"] == "passed"
     assert concentrated_checks["account_loss"] == "passed"

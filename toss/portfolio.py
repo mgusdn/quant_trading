@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 24
+OPERATING_POLICY_VERSION = 25
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 23
+ACCOUNT_PILOT_POLICY_VERSION = 24
 TOSS_HOLDINGS_API_SCOPE_NOTE = (
     "토스 보유자산 API는 국내·미국 주식을 반환하고 해외 옵션·직접 채권은 "
     "제외해요. 큰 비중 투자 검토와 실계좌 관찰 전에 연결 계좌에 이런 미포함 "
@@ -933,8 +933,12 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "holdings_api_scope": "kr_us_stocks_excludes_overseas_options_and_bonds",
         "holdings_api_scope_confirmation_required": True,
-        "security_type_source": "fresh_get_api_v1_stocks_for_unregistered_current_holdings",
+        "security_type_source": "fresh_get_api_v1_stocks_for_all_current_holdings",
         "missing_security_type_treatment": "unclassified_and_blocked",
+        "instrument_eligibility": (
+            "active_non_suspended_non_liquidation_and_unleveraged_fund_required"
+        ),
+        "ineligible_instrument_observation_treatment": "retain_loss_observations_but_block_amounts",
         "policy_fingerprint_scope": "risk_level_and_asset_classification",
         "registered_instrument_classification_precedence": True,
         "known_stock_classification": "equity_even_when_override_conflicts",
@@ -1087,8 +1091,14 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "unconfirmed_blocks_amounts_and_large_allocation": True,
             },
             "classification": {
-                "security_type_source": "fresh_get_api_v1_stocks_for_unregistered_current_holdings",
+                "security_type_source": "fresh_get_api_v1_stocks_for_all_current_holdings",
                 "missing_security_type_treatment": "unclassified_and_blocked",
+                "instrument_eligibility": (
+                    "active_non_suspended_non_liquidation_and_unleveraged_fund_required"
+                ),
+                "ineligible_instrument_observation_treatment": (
+                    "retain_loss_observations_but_block_amounts"
+                ),
                 "registered_instrument_precedence": True,
                 "known_stock_forced_to_equity": True,
                 "override_scope": "unregistered_non_stock_or_unknown_only",
@@ -3495,6 +3505,12 @@ def add_account_checks_to_large_allocation_readiness(
         concentration_guard.get("message")
         or "개별 종목이 전체 투자 가능 자산의 10%를 넘는지 확인해야 해요."
     )
+    instrument_guard = account_analysis.get("instrument_eligibility_guard") or {}
+    instrument_ready = instrument_guard.get("status") == "within_limit"
+    instrument_detail = str(
+        instrument_guard.get("message")
+        or "상장·거래 상태와 레버리지 배수를 현재 공식 종목정보로 확인해야 해요."
+    )
     pilot_ready, pilot_blocked, pilot_detail = _account_pilot_gate_state(account_pilot)
     holdings_scope_ready = holdings_api_scope_confirmed is True
     holdings_scope_detail = (
@@ -3555,6 +3571,12 @@ def add_account_checks_to_large_allocation_readiness(
             "detail": classification_detail,
         },
         {
+            "id": "account_instrument_eligibility",
+            "label": "보유상품 적격성",
+            "status": "passed" if instrument_ready else "blocked",
+            "detail": instrument_detail,
+        },
+        {
             "id": "account_concentration",
             "label": "개별 종목 집중도",
             "status": "passed" if concentration_ready else "blocked",
@@ -3576,7 +3598,8 @@ def add_account_checks_to_large_allocation_readiness(
     }
     if (
         not holdings_scope_ready or not scope_ready or not loss_ready or not current_loss_ready
-        or reference_loss_blocked or not classification_ready or not concentration_ready
+        or reference_loss_blocked or not classification_ready or not instrument_ready
+        or not concentration_ready
     ):
         result.update({
             "status": "blocked",
@@ -7000,9 +7023,35 @@ def compare_base_allocation_history(
 
 def build_security_type_map(stocks: list[dict[str, Any]]) -> dict[str, str]:
     return {
-        str(item.get("symbol")): str(item.get("securityType") or "").upper()
+        str(item.get("symbol")).upper(): str(item.get("securityType") or "").upper()
         for item in stocks if item.get("symbol")
     }
+
+
+def build_security_reference_map(
+    stocks: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """종목유형과 큰 비중 판단에 필요한 공식 상품 상태를 함께 보존한다."""
+    references: dict[str, dict[str, Any]] = {}
+    for item in stocks:
+        symbol = str(item.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        korean_detail = item.get("koreanMarketDetail")
+        detail = korean_detail if isinstance(korean_detail, dict) else {}
+        references[symbol] = {
+            "security_type": str(item.get("securityType") or "").strip().upper(),
+            "status": str(item.get("status") or "").strip().upper(),
+            "market": str(item.get("market") or "").strip().upper(),
+            "currency": str(item.get("currency") or "").strip().upper(),
+            "leverage_factor": item.get("leverageFactor"),
+            "korean_market_detail_present": isinstance(korean_detail, dict),
+            "liquidation_trading": detail.get("liquidationTrading"),
+            "krx_trading_suspended": detail.get("krxTradingSuspended"),
+            "nxt_supported": detail.get("nxtSupported"),
+            "nxt_trading_suspended": detail.get("nxtTradingSuspended"),
+        }
+    return references
 
 
 def build_account_scope_guard(
@@ -7368,13 +7417,14 @@ def analyze_account(
     exchange_rate: float | None,
     target_weights: dict[str, float],
     *,
-    security_types: dict[str, str] | None = None,
+    security_types: dict[str, Any] | None = None,
     classification_overrides: dict[str, str] | None = None,
     threshold_pct: float = PORTFOLIO_REBALANCE_THRESHOLD_PCT,
     can_rebalance: bool = True,
     blocked_reason: str | None = None,
     reported_market_values: dict[str, Any] | None = None,
     require_reported_market_values: bool = False,
+    require_security_metadata: bool = False,
 ) -> dict[str, Any]:
     """보유자산을 자산군으로 합치고 목표 대비 차이와 참고금액을 계산한다."""
     if set(target_weights) != set(ASSET_CLASSES):
@@ -7423,6 +7473,7 @@ def analyze_account(
     unsupported_currency_symbols: list[str] = []
     positions_by_symbol: dict[str, dict[str, Any]] = {}
     ignored_overrides_by_symbol: dict[str, dict[str, str]] = {}
+    restricted_by_symbol: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     total_known = 0.0
     item_market_value_totals = {"krw": 0.0, "usd": 0.0}
@@ -7498,7 +7549,87 @@ def analyze_account(
         total_known += value_krw
         registered_asset_class = INSTRUMENT_ASSET_CLASS.get(symbol)
         requested_override = overrides.get(symbol)
-        security_type = str(security_types.get(symbol, "") or "").upper()
+        raw_security_reference = security_types.get(symbol)
+        security_reference = (
+            raw_security_reference if isinstance(raw_security_reference, dict) else None
+        )
+        security_type = str(
+            (security_reference.get("security_type") or "")
+            if security_reference is not None else (raw_security_reference or "")
+        ).upper()
+        if require_security_metadata:
+            restriction_reason: str | None = None
+            status = ""
+            market_name = ""
+            leverage_factor: float | None = None
+            if security_reference is None:
+                restriction_reason = "현재 공식 종목정보를 확인하지 못했어요."
+            else:
+                status = str(security_reference.get("status") or "").upper()
+                market_name = str(security_reference.get("market") or "").upper()
+                reference_currency = str(
+                    security_reference.get("currency") or ""
+                ).upper()
+                if not security_type:
+                    restriction_reason = "공식 종목유형이 누락됐어요."
+                elif status != "ACTIVE":
+                    restriction_reason = (
+                        f"공식 상장 상태가 {status or '누락'}이라 정상 운용 대상으로 볼 수 없어요."
+                    )
+                elif reference_currency != currency:
+                    restriction_reason = (
+                        f"보유 통화({currency})와 공식 종목 통화({reference_currency or '누락'})가 달라요."
+                    )
+                elif security_type == "STOCK_WARRANTS":
+                    restriction_reason = "주식워런트는 장기 자산배분의 일반 주식으로 취급하지 않아요."
+                elif security_type in {"ETF", "FOREIGN_ETF", "ETN"}:
+                    raw_leverage = security_reference.get("leverage_factor")
+                    try:
+                        leverage_factor = float(raw_leverage)
+                    except (TypeError, ValueError):
+                        leverage_factor = None
+                    if (
+                        leverage_factor is None
+                        or not math.isfinite(leverage_factor)
+                    ):
+                        restriction_reason = "ETF·ETN의 공식 레버리지 배수를 확인하지 못했어요."
+                    elif abs(leverage_factor - 1.0) > 1e-9:
+                        restriction_reason = (
+                            f"공식 레버리지 배수가 {leverage_factor:g}배인 상품은 "
+                            "장기 기본비중에 포함하지 않아요."
+                        )
+                if restriction_reason is None and market_name in {
+                    "KOSPI", "KOSDAQ", "KR_ETC",
+                }:
+                    detail_present = (
+                        security_reference.get("korean_market_detail_present") is True
+                    )
+                    liquidation = security_reference.get("liquidation_trading")
+                    krx_suspended = security_reference.get("krx_trading_suspended")
+                    nxt_supported = security_reference.get("nxt_supported")
+                    nxt_suspended = security_reference.get("nxt_trading_suspended")
+                    if (
+                        not detail_present
+                        or type(liquidation) is not bool
+                        or type(krx_suspended) is not bool
+                        or type(nxt_supported) is not bool
+                        or (nxt_supported and type(nxt_suspended) is not bool)
+                    ):
+                        restriction_reason = "국내 종목의 공식 거래상태 정보가 불완전해요."
+                    elif liquidation:
+                        restriction_reason = "정리매매 중인 종목은 장기 기본비중에 포함하지 않아요."
+                    elif krx_suspended or nxt_suspended is True:
+                        restriction_reason = "거래정지 상태가 확인돼 신규 금액 판단을 중지해요."
+            if restriction_reason is not None:
+                restricted_by_symbol[symbol] = {
+                    "symbol": symbol,
+                    "name": item.get("name"),
+                    "security_type": security_type or None,
+                    "status": status or None,
+                    "market": market_name or None,
+                    "leverage_factor": leverage_factor,
+                    "reason": restriction_reason,
+                }
         if registered_asset_class is not None:
             asset_class = registered_asset_class
             if requested_override and requested_override != registered_asset_class:
@@ -7636,6 +7767,40 @@ def analyze_account(
         "message": reconciliation_message,
     }
 
+    restricted_holdings = sorted(
+        restricted_by_symbol.values(), key=lambda row: row["symbol"],
+    )
+    if not require_security_metadata:
+        instrument_eligibility_guard = {
+            "status": "not_required",
+            "within_limit": True,
+            "restricted_holdings": [],
+            "message": "호환 분석에서는 현재 공식 상품상태 검사를 요청하지 않았어요.",
+        }
+    elif restricted_holdings:
+        restricted_summary = ", ".join(
+            f"{row['symbol']}({row['reason']})" for row in restricted_holdings
+        )
+        instrument_eligibility_guard = {
+            "status": "blocked",
+            "within_limit": False,
+            "restricted_holdings": restricted_holdings,
+            "message": (
+                f"장기 자산배분에 바로 포함할 수 없는 보유상품이 있어요: {restricted_summary} "
+                "평가액과 손실 기록은 보존하지만 신규 투입·리밸런싱 금액은 만들지 않아요."
+            ),
+        }
+    else:
+        instrument_eligibility_guard = {
+            "status": "within_limit",
+            "within_limit": True,
+            "restricted_holdings": [],
+            "message": (
+                "현재 공식 종목정보에서 상장·거래 상태와 ETF·ETN 레버리지 배수를 확인했어요. "
+                "미국 종목의 장중 일시 거래중단은 이 정보만으로 확인할 수 없어요."
+            ),
+        }
+
     if buying_power_usd and exchange_rate is None:
         warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
         account_complete = False
@@ -7729,7 +7894,13 @@ def analyze_account(
         asset: (values[asset] / total_value * 100 if total_value > 0 else 0.0)
         for asset in ASSET_CLASSES
     }
-    actionable = bool(can_rebalance and account_complete and not unclassified and total_value > 0)
+    actionable = bool(
+        can_rebalance
+        and account_complete
+        and not unclassified
+        and instrument_eligibility_guard["within_limit"]
+        and total_value > 0
+    )
     if unclassified:
         warnings.append("미분류 보유자산의 자산군을 지정하기 전에는 리밸런싱 금액을 제안하지 않아요.")
     if valuation_incomplete_symbols:
@@ -7754,6 +7925,8 @@ def analyze_account(
             f"KRW·USD 외 통화는 지원하지 않아 "
             f"{', '.join(sorted(set(unsupported_currency_symbols)))} 평가금액을 제외했어요."
         )
+    if not instrument_eligibility_guard["within_limit"]:
+        warnings.append(instrument_eligibility_guard["message"])
 
     differences = {
         asset: current_weights[asset] - target_weights[asset]
@@ -7932,6 +8105,7 @@ def analyze_account(
         "currency_missing_symbols": sorted(set(currency_missing_symbols)),
         "unsupported_currency_symbols": sorted(set(unsupported_currency_symbols)),
         "concentration_guard": concentration_guard,
+        "instrument_eligibility_guard": instrument_eligibility_guard,
         "warnings": warnings,
         "note": (
             blocked_reason

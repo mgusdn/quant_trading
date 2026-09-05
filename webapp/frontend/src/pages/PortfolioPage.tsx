@@ -2212,6 +2212,13 @@ export function PortfolioPage() {
                     <span><strong>개별 종목 집중도:</strong> {plan.account.concentration_guard.message}</span>
                   </div>
                 )}
+                {plan.account.instrument_eligibility_guard && (
+                  <div className={`surface-note ${plan.account.instrument_eligibility_guard.within_limit ? "" : "warning-note"}`}
+                    style={{ marginBottom: 10 }}>
+                    <span className="surface-note-dot" />
+                    <span><strong>보유상품 적격성:</strong> {plan.account.instrument_eligibility_guard.message}</span>
+                  </div>
+                )}
                 <div id="account-pilot" className={`account-pilot ${plan.account_pilot.status}`}>
                   <div className="account-pilot-head">
                     <div>
@@ -2532,7 +2539,8 @@ export function PortfolioPage() {
                   </table>
                 </div>
                 {plan.account.warnings
-                  ?.filter((warning) => warning !== plan.account?.concentration_guard?.message)
+                  ?.filter((warning) => warning !== plan.account?.concentration_guard?.message
+                    && warning !== plan.account?.instrument_eligibility_guard?.message)
                   .map((warning) => (
                   <div className="surface-note" key={warning} style={{ marginTop: 8 }}>
                     <span className="surface-note-dot" /><span>{warning}</span>
@@ -2541,7 +2549,7 @@ export function PortfolioPage() {
                 {(plan.account.unclassified?.length ?? 0) > 0 && (
                   <div className="classification-box">
                     <strong>미분류 보유자산</strong>
-                    <p className="hint">자산군을 지정하면 잘못된 비중 계산 없이 리밸런싱 제안을 다시 만들어요.</p>
+                    <p className="hint">자산군 지정 뒤에도 상장·거래 상태와 레버리지 적격성을 통과해야 금액 제안을 만들어요.</p>
                     {plan.account.unclassified?.map((item) => (
                       <label className="classification-row" key={item.symbol}>
                         <span>{item.name ?? item.symbol} <small>{item.symbol}</small></span>

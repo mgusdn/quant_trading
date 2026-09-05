@@ -520,6 +520,20 @@ export interface PortfolioAccountAnalysis {
     positions: ConcentratedPosition[]
     message: string
   }
+  instrument_eligibility_guard?: {
+    status: "within_limit" | "blocked" | "not_required"
+    within_limit: boolean
+    restricted_holdings: Array<{
+      symbol: string
+      name?: string | null
+      security_type?: string | null
+      status?: string | null
+      market?: string | null
+      leverage_factor?: number | null
+      reason: string
+    }>
+    message: string
+  }
   current_loss_guard?: {
     status: "within_limits" | "over_limits" | "needs_inputs" | "incomplete"
     within_limit: boolean
