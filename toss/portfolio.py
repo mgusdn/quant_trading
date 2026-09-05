@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 37
+OPERATING_POLICY_VERSION = 38
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1362,6 +1362,10 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "account_connection_required": False,
                 "status_independent_breach_flag_required": True,
                 "prior_policy_breach_treatment": "warning_not_automatic_block",
+                "current_policy_superseded_breach_treatment": (
+                    "block_amounts_until_post_amendment_regular_observation"
+                ),
+                "loss_checkpoint_clears_amendment_recheck": False,
                 "active_breach_treatment": (
                     "block_contribution_rebalancing_entry_and_large_allocation"
                 ),
@@ -3137,10 +3141,11 @@ def summarize_account_loss_amendment_audit(
 ) -> dict[str, Any]:
     """정정 전 입력이 만들었던 손실 초과 계산을 별도 감사 알림으로 남긴다.
 
-    현재 정정값이 정책별 활성 판정의 유일한 입력이다. 다만 정정 전 값으로
-    손실 기준 초과가 계산됐다가 정정으로 해소된 경우에는 그 계산이 있었다는
-    사실과 정정 사유를 숨기지 않는다. 이 알림은 실제 손실 확정도, 현재 정책
-    성과도 아니며 큰 비중 준비도를 직접 차단하지 않는다.
+    현재 정정값이 정책별 활성 손실 판정의 입력이다. 다만 정정 전 값으로 손실
+    기준 초과가 계산됐다가 정정으로 해소된 경우에는 그 계산이 있었다는 사실과
+    정정 사유를 숨기지 않는다. 이전 정책의 정정은 감사 알림으로만 남기고, 현재
+    정책의 정정은 정정 뒤 서버가 다시 조회한 정규 관찰이 생길 때까지 별도 행동
+    가드가 금액 제안을 잠글 수 있도록 재확인 상태를 함께 반환한다.
     """
     current = str(current_policy_fingerprint or "").strip()
     if not current:
@@ -3156,6 +3161,7 @@ def summarize_account_loss_amendment_audit(
 
     amendment_records = 0
     invalid_amendment_records = 0
+    current_policy_invalid_amendment_records = 0
     superseded: list[dict[str, Any]] = []
     for fingerprint in sorted(groups):
         items = groups[fingerprint]
@@ -3179,24 +3185,34 @@ def summarize_account_loss_amendment_audit(
             history = item.get("amendment_history") or []
             if not isinstance(history, list):
                 invalid_amendment_records += 1
+                if fingerprint == current:
+                    current_policy_invalid_amendment_records += 1
                 continue
             for amendment in history:
                 amendment_records += 1
                 if not isinstance(amendment, dict):
                     invalid_amendment_records += 1
+                    if fingerprint == current:
+                        current_policy_invalid_amendment_records += 1
                     continue
                 previous_flows = amendment.get("previous_external_cash_flows")
                 replacement_flows = amendment.get("replacement_external_cash_flows")
                 amended_at = str(amendment.get("amended_at") or "").strip()
                 reason = str(amendment.get("reason") or "").strip()
+                try:
+                    amended_datetime = _account_pilot_datetime(amended_at)
+                except (TypeError, ValueError):
+                    amended_datetime = None
                 if (
                     not isinstance(previous_flows, list)
                     or not isinstance(replacement_flows, list)
                     or previous_flows == replacement_flows
-                    or not amended_at
+                    or amended_datetime is None
                     or not reason
                 ):
                     invalid_amendment_records += 1
+                    if fingerprint == current:
+                        current_policy_invalid_amendment_records += 1
                     continue
                 if active_policy_breach:
                     # 현재 값에도 초과가 남아 있으면 기존 활성 경고가 더 강한 신호다.
@@ -3241,6 +3257,67 @@ def summarize_account_loss_amendment_audit(
         )
         if superseded else None
     )
+    current_superseded = [
+        row for row in superseded if row["policy_fingerprint"] == current
+    ]
+    latest_current_amendment = (
+        max(
+            current_superseded,
+            key=lambda row: _account_pilot_datetime(row["amended_at"]),
+        )
+        if current_superseded else None
+    )
+    latest_current_amendment_at = (
+        str(latest_current_amendment["amended_at"])
+        if latest_current_amendment is not None else None
+    )
+    post_amendment_observations: list[tuple[datetime, str]] = []
+    if latest_current_amendment_at is not None:
+        amendment_at = _account_pilot_datetime(latest_current_amendment_at)
+        for item in groups.get(current, []):
+            role = str(item.get("observation_role") or "")
+            if role not in {"monthly_observation", "restart_baseline"}:
+                continue
+            try:
+                recorded_at = _account_pilot_datetime(item.get("recorded_at"))
+            except (TypeError, ValueError):
+                continue
+            if recorded_at > amendment_at:
+                post_amendment_observations.append(
+                    (recorded_at, str(item["recorded_at"])),
+                )
+    latest_post_amendment_observation_at = (
+        max(post_amendment_observations, key=lambda row: row[0])[1]
+        if post_amendment_observations else None
+    )
+    current_policy_recheck_required = bool(
+        current_superseded and latest_post_amendment_observation_at is None
+    )
+    current_policy_amendment_integrity_blocked = (
+        current_policy_invalid_amendment_records > 0
+    )
+    if current_policy_amendment_integrity_blocked:
+        current_policy_amendment_note = (
+            "현재 정책의 입·출금 정정 감사이력을 완전하게 검증할 수 없어 월 적립과 "
+            "신규 금액 판단을 잠가요. 원본 내보내기로 기록을 확인하세요."
+        )
+    elif current_policy_recheck_required:
+        current_policy_amendment_note = (
+            f"현재 정책에서 정정 전 손실 기준 초과 계산 {len(current_superseded)}건이 "
+            "입·출금 정정으로 해소됐어요. 정정만으로 금액 판단을 즉시 다시 열지 않고, "
+            "정정 뒤 서버 계좌값으로 표준 월 관찰 또는 재시작 기준점을 한 번 기록할 "
+            "때까지 월 적립·리밸런싱 참고금액·신규 진입 비교를 잠가요. 조기 손실 "
+            "체크포인트만으로는 이 재확인을 끝내지 않아요."
+        )
+    elif current_superseded:
+        current_policy_amendment_note = (
+            "현재 정책의 손실 계산 정정 뒤 서버 계좌값으로 정규 관찰을 다시 기록했어요. "
+            "정정 전 계산은 감사이력에 계속 남아요."
+        )
+    else:
+        current_policy_amendment_note = (
+            "현재 정책에서 손실 기준 초과 계산을 해소한 입·출금 정정은 없어요."
+        )
     note = (
         (
             f"정정 전 입력으로 손실 기준 초과가 계산된 감사이력 {len(superseded)}건이 있어요. "
@@ -3255,8 +3332,26 @@ def summarize_account_loss_amendment_audit(
     return {
         "loss_breach_amendment_records": amendment_records,
         "invalid_loss_breach_amendment_records": invalid_amendment_records,
+        "current_policy_invalid_loss_breach_amendment_records": (
+            current_policy_invalid_amendment_records
+        ),
         "superseded_loss_breach": worst is not None,
         "superseded_loss_breach_count": len(superseded),
+        "current_policy_superseded_loss_breach": bool(current_superseded),
+        "current_policy_superseded_loss_breach_count": len(current_superseded),
+        "current_policy_loss_amendment_recheck_required": (
+            current_policy_recheck_required
+        ),
+        "current_policy_loss_amendment_integrity_blocked": (
+            current_policy_amendment_integrity_blocked
+        ),
+        "current_policy_latest_superseded_breach_amended_at": (
+            latest_current_amendment_at
+        ),
+        "current_policy_post_amendment_observation_at": (
+            latest_post_amendment_observation_at
+        ),
+        "current_policy_loss_amendment_note": current_policy_amendment_note,
         "superseded_worst_breach_drawdown_pct": (
             round(float(worst["drawdown_pct"]), 6) if worst is not None else None
         ),
@@ -3786,30 +3881,18 @@ def _account_pilot_gate_state(
         str(account_pilot.get("status") or "baseline_needed")
         if account_pilot else "baseline_needed"
     )
-    pilot_loss_breach = bool(
-        account_pilot and account_pilot.get("current_policy_loss_breach")
-    )
+    pilot_loss_guard = build_account_pilot_loss_guard(account_pilot)
     pilot_ready = bool(
-        account_pilot and account_pilot.get("meets_large_allocation_standard")
-        and not pilot_loss_breach
+        account_pilot and pilot_status == "sufficient"
+        and account_pilot.get("meets_large_allocation_standard")
+        and not pilot_loss_guard["blocks_amounts"]
     )
-    pilot_blocked = pilot_loss_breach or pilot_status in {
+    pilot_blocked = bool(pilot_loss_guard["blocks_amounts"]) or pilot_status in {
         "invalid", "allocation_deviation", "large_cash_flow_unvalued",
         "loss_limit_exceeded",
     }
-    if pilot_loss_breach and account_pilot is not None:
-        breach_drawdown = account_pilot.get("loss_breach_drawdown_pct")
-        breach_ceiling = account_pilot.get("loss_breach_ceiling_pct")
-        breach_summary = (
-            f"실계좌 손실감시 낙폭 {float(breach_drawdown):.1f}%가 적용 기준 "
-            f"{float(breach_ceiling):.1f}%를 넘었어요. "
-            if breach_drawdown is not None and breach_ceiling is not None else
-            "실계좌 손실감시에서 적용 손실 기준을 이미 넘었어요. "
-        )
-        detail = breach_summary + str(
-            account_pilot.get("message")
-            or "비중 확대를 멈추고 프로필과 위험등급을 재평가하세요."
-        )
+    if pilot_loss_guard["blocks_amounts"]:
+        detail = str(pilot_loss_guard["message"])
     else:
         detail = str(
             account_pilot.get("message")
@@ -4167,6 +4250,12 @@ def build_account_pilot_loss_guard(
     active_breach = bool(pilot.get("current_policy_loss_breach")) or status == (
         "loss_limit_exceeded"
     )
+    amendment_recheck_required = bool(
+        pilot.get("current_policy_loss_amendment_recheck_required")
+    )
+    amendment_integrity_blocked = bool(
+        pilot.get("current_policy_loss_amendment_integrity_blocked")
+    )
     drawdown_raw = pilot.get("loss_breach_drawdown_pct")
     ceiling_raw = pilot.get("loss_breach_ceiling_pct")
     try:
@@ -4188,6 +4277,14 @@ def build_account_pilot_loss_guard(
         "loss_breach_drawdown_pct": round(drawdown, 6) if drawdown is not None else None,
         "loss_breach_ceiling_pct": round(ceiling, 6) if ceiling is not None else None,
         "prior_policy_loss_breach": bool(pilot.get("prior_policy_loss_breach")),
+        "current_policy_loss_amendment_recheck_required": amendment_recheck_required,
+        "current_policy_loss_amendment_integrity_blocked": amendment_integrity_blocked,
+        "current_policy_latest_superseded_breach_amended_at": pilot.get(
+            "current_policy_latest_superseded_breach_amended_at"
+        ),
+        "current_policy_post_amendment_observation_at": pilot.get(
+            "current_policy_post_amendment_observation_at"
+        ),
     }
     if active_breach:
         breach_detail = (
@@ -4204,6 +4301,17 @@ def build_account_pilot_loss_guard(
                 breach_detail
                 + "위험등급·손실예산·보호자금을 재평가하기 전에는 월 적립, 리밸런싱 "
                 "참고금액, 신규 진입 비교와 큰 비중 검토를 모두 잠가요."
+            ),
+        }
+    if amendment_recheck_required or amendment_integrity_blocked:
+        return {
+            **common,
+            "status": "amendment_recheck_required",
+            "within_limit": False,
+            "blocks_amounts": True,
+            "message": str(
+                pilot.get("current_policy_loss_amendment_note")
+                or "현재 정책의 손실 계산 정정 뒤 정규 계좌 관찰을 다시 확인해야 해요."
             ),
         }
     if not pilot or pilot.get("latest_total_value_krw") is None:

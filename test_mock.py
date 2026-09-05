@@ -908,6 +908,15 @@ def test_portfolio_contribution_policy_and_adherence_history():
         == "block_contribution_rebalancing_entry_and_large_allocation"
     )
     assert methodology["account"]["active_account_pilot_loss"]["account_connection_required"] is False
+    assert (
+        methodology["account"]["active_account_pilot_loss"][
+            "current_policy_superseded_breach_treatment"
+        ]
+        == "block_amounts_until_post_amendment_regular_observation"
+    )
+    assert methodology["account"]["active_account_pilot_loss"][
+        "loss_checkpoint_clears_amendment_recheck"
+    ] is False
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -917,11 +926,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m37-")
+    assert methodology_fingerprint.startswith("m38-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c37-")
+    assert core_methodology_fingerprint.startswith("c38-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v37-")
+    assert policy_fingerprint.startswith("v38-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -3727,6 +3736,131 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert ineligible_checks["account_instrument_eligibility"]["status"] == "blocked"
     assert "2배" in ineligible["next_action"]
     print("✅ portfolio 큰 비중 계좌 게이트: 상품 적격성·분류·집중도·실계좌 파일럿 강제 OK")
+
+
+def test_portfolio_loss_amendment_requires_post_correction_regular_observation():
+    policy_id = "p29-current-amendment-recheck"
+    target = {"equity": 80.0, "bond": 10.0, "gold": 5.0, "cash": 5.0}
+
+    def observation(
+        recorded_at, total_value, *, role, flows=None, amendments=None,
+    ):
+        return {
+            "schema_version": 4,
+            "recorded_at": recorded_at,
+            "policy_fingerprint": policy_id,
+            "total_value_krw": total_value,
+            "weights_pct": dict(target),
+            "target_weights_pct": dict(target),
+            "max_deviation_pct": 0,
+            "instrument_eligibility_within_limit": True,
+            "restricted_instruments": [],
+            "declared_loss_ceiling_pct": 10,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 10,
+            "cash_flows_confirmed": True,
+            "external_cash_flows": flows or [],
+            "data_source": "toss_account_query",
+            "observation_role": role,
+            **({"amendment_history": amendments} if amendments is not None else {}),
+        }
+
+    baseline = observation(
+        "2026-08-01T09:00:00+09:00", 10_000_000, role="initial_baseline",
+    )
+    corrected_flows = [{"occurred_on": "2026-09-01", "amount_krw": -2_000_000}]
+    corrected = observation(
+        "2026-09-01T09:00:00+09:00", 8_000_000,
+        role="monthly_observation", flows=corrected_flows,
+        amendments=[{
+            "amended_at": "2026-09-02T10:00:00+09:00",
+            "reason": "누락 출금 복원",
+            "previous_external_cash_flows": [],
+            "replacement_external_cash_flows": corrected_flows,
+        }],
+    )
+    pending = portfolio.summarize_account_loss_amendment_audit(
+        [baseline, corrected], policy_id,
+        declared_loss_ceiling_pct=10,
+        loss_budget_ceiling_pct=20,
+        as_of=date(2026, 9, 5),
+    )
+    assert pending["current_policy_superseded_loss_breach"] is True
+    assert pending["current_policy_superseded_loss_breach_count"] == 1
+    assert pending["current_policy_loss_amendment_recheck_required"] is True
+    assert pending["current_policy_latest_superseded_breach_amended_at"] == (
+        "2026-09-02T10:00:00+09:00"
+    )
+    assert pending["current_policy_post_amendment_observation_at"] is None
+    blocked_guard = portfolio.build_account_pilot_loss_guard({
+        "status": "sufficient",
+        "meets_large_allocation_standard": True,
+        "latest_total_value_krw": 8_000_000,
+        **pending,
+    })
+    assert blocked_guard["status"] == "amendment_recheck_required"
+    assert blocked_guard["blocks_amounts"] is True
+    assert "정정 뒤" in blocked_guard["message"]
+
+    malformed_audit = {
+        **corrected,
+        "amendment_history": [{
+            **corrected["amendment_history"][0],
+            "amended_at": "잘못된 시각",
+        }],
+    }
+    malformed = portfolio.summarize_account_loss_amendment_audit(
+        [baseline, malformed_audit], policy_id,
+        declared_loss_ceiling_pct=10,
+        loss_budget_ceiling_pct=20,
+        as_of=date(2026, 9, 5),
+    )
+    assert malformed["current_policy_invalid_loss_breach_amendment_records"] == 1
+    assert malformed["current_policy_loss_amendment_integrity_blocked"] is True
+    malformed_guard = portfolio.build_account_pilot_loss_guard({
+        "status": "observing",
+        "latest_total_value_krw": 8_000_000,
+        **malformed,
+    })
+    assert malformed_guard["status"] == "amendment_recheck_required"
+    assert malformed_guard["blocks_amounts"] is True
+    assert "완전하게 검증" in malformed_guard["message"]
+
+    loss_checkpoint = observation(
+        "2026-09-03T09:00:00+09:00", 8_000_000, role="loss_checkpoint",
+    )
+    checkpoint_only = portfolio.summarize_account_loss_amendment_audit(
+        [baseline, corrected, loss_checkpoint], policy_id,
+        declared_loss_ceiling_pct=10,
+        loss_budget_ceiling_pct=20,
+        as_of=date(2026, 9, 3),
+    )
+    assert checkpoint_only["current_policy_loss_amendment_recheck_required"] is True
+    assert checkpoint_only["current_policy_post_amendment_observation_at"] is None
+
+    regular_observation = observation(
+        "2026-09-25T09:00:00+09:00", 8_000_000, role="monthly_observation",
+    )
+    confirmed = portfolio.summarize_account_loss_amendment_audit(
+        [baseline, corrected, loss_checkpoint, regular_observation], policy_id,
+        declared_loss_ceiling_pct=10,
+        loss_budget_ceiling_pct=20,
+        as_of=date(2026, 9, 25),
+    )
+    assert confirmed["current_policy_superseded_loss_breach"] is True
+    assert confirmed["current_policy_loss_amendment_recheck_required"] is False
+    assert confirmed["current_policy_post_amendment_observation_at"] == (
+        "2026-09-25T09:00:00+09:00"
+    )
+    released_guard = portfolio.build_account_pilot_loss_guard({
+        "status": "sufficient",
+        "meets_large_allocation_standard": True,
+        "latest_total_value_krw": 8_000_000,
+        **confirmed,
+    })
+    assert released_guard["status"] == "within_limits"
+    assert released_guard["blocks_amounts"] is False
+    print("✅ portfolio 손실 정정: 후속 정규 계좌 관찰 전 금액 차단·체크포인트 우회 방지 OK")
 
 
 def test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis():
@@ -6988,6 +7122,7 @@ if __name__ == "__main__":
     test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking()
     test_portfolio_account_classification_threshold_and_safety_blocks()
     test_portfolio_connected_account_gate_requires_classification_and_diversification()
+    test_portfolio_loss_amendment_requires_post_correction_regular_observation()
     test_portfolio_current_unrealized_loss_guard_requires_complete_cost_basis()
     test_portfolio_account_scope_guard_requires_same_analysis_principal()
     test_portfolio_account_reference_loss_guard_rechecks_actual_principal()

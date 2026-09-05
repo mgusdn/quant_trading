@@ -2409,11 +2409,20 @@ export function PortfolioPage() {
                     </div>
                   )}
                   {plan.account_pilot.superseded_loss_breach && (
-                    <div className="surface-note" style={{ marginTop: 8 }}>
+                    <div className={`surface-note ${
+                      plan.account_pilot.current_policy_loss_amendment_recheck_required
+                        || plan.account_pilot.current_policy_loss_amendment_integrity_blocked
+                        ? "warning-note" : ""
+                    }`} style={{ marginTop: 8 }}>
                       <span className="surface-note-dot" />
                       <span>
                         <strong>정정 전 손실 계산 감사:</strong>{" "}
                         {plan.account_pilot.superseded_loss_breach_note}
+                        {plan.account_pilot.current_policy_superseded_loss_breach && (
+                          <small style={{ display: "block", marginTop: 4 }}>
+                            {plan.account_pilot.current_policy_loss_amendment_note}
+                          </small>
+                        )}
                       </span>
                     </div>
                   )}

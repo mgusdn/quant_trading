@@ -2088,6 +2088,8 @@ def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
     assert body["account_pilot"]["loss_breach_amendment_records"] == 1
     assert body["account_pilot"]["superseded_loss_breach"] is True
     assert body["account_pilot"]["superseded_loss_breach_count"] == 1
+    assert body["account_pilot"]["current_policy_superseded_loss_breach"] is False
+    assert body["account_pilot"]["current_policy_loss_amendment_recheck_required"] is False
     assert body["account_pilot"]["superseded_worst_breach_drawdown_pct"] == 20
     assert body["account_pilot"]["superseded_worst_breach_ceiling_pct"] == 10
     assert body["account_pilot"]["superseded_worst_breach_reason"] == "누락 출금 복원"
@@ -3096,7 +3098,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m37-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m38-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -4004,6 +4006,46 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert "45.0%" in failed_account_body["contribution_plan"]["reason"]
     assert failed_account_body["large_allocation_readiness"]["status"] == "blocked"
     assert failed_account_body["entry_plan_comparison"]["status"] == "locked"
+    create_order.assert_not_called()
+
+    corrected_loss_pilot = {
+        **sufficient_account_pilot,
+        "current_policy_loss_breach": False,
+        "current_policy_superseded_loss_breach": True,
+        "current_policy_superseded_loss_breach_count": 1,
+        "current_policy_loss_amendment_recheck_required": True,
+        "current_policy_loss_amendment_integrity_blocked": False,
+        "current_policy_latest_superseded_breach_amended_at": (
+            "2026-09-04T10:00:00+09:00"
+        ),
+        "current_policy_post_amendment_observation_at": None,
+        "current_policy_loss_amendment_note": (
+            "현재 정책의 손실 계산 정정 뒤 정규 계좌 관찰을 다시 기록하세요."
+        ),
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=corrected_loss_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": True,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        corrected_loss_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert corrected_loss_response.status_code == 200, corrected_loss_response.text
+    corrected_loss_body = corrected_loss_response.json()
+    correction_guard = corrected_loss_body["account_pilot_loss_guard"]
+    assert correction_guard["status"] == "amendment_recheck_required"
+    assert correction_guard["blocks_amounts"] is True
+    assert correction_guard["current_policy_loss_breach"] is False
+    assert correction_guard["current_policy_loss_amendment_recheck_required"] is True
+    assert corrected_loss_body["contribution_plan"]["status"] == "blocked"
+    assert sum(corrected_loss_body["contribution_plan"]["allocations_krw"].values()) == 0
+    assert "정규 계좌 관찰" in corrected_loss_body["contribution_plan"]["reason"]
+    assert corrected_loss_body["large_allocation_readiness"]["status"] == "blocked"
+    assert corrected_loss_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=cash_limited_profile), \

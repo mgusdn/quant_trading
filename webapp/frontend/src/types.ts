@@ -675,7 +675,7 @@ export interface PortfolioAccountAnalysis {
     message: string
   }
   account_pilot_loss_guard?: {
-    status: "pending" | "within_limits" | "over_limits"
+    status: "pending" | "within_limits" | "over_limits" | "amendment_recheck_required"
     within_limit: boolean
     blocks_amounts: boolean
     active_policy_status: PortfolioAccountPilot["status"] | null
@@ -683,6 +683,10 @@ export interface PortfolioAccountAnalysis {
     loss_breach_drawdown_pct: number | null
     loss_breach_ceiling_pct: number | null
     prior_policy_loss_breach: boolean
+    current_policy_loss_amendment_recheck_required: boolean
+    current_policy_loss_amendment_integrity_blocked: boolean
+    current_policy_latest_superseded_breach_amended_at: string | null
+    current_policy_post_amendment_observation_at: string | null
     message: string
   }
 }
@@ -834,8 +838,16 @@ export interface PortfolioAccountPilot {
   prior_policy_loss_experience_note: string
   loss_breach_amendment_records: number
   invalid_loss_breach_amendment_records: number
+  current_policy_invalid_loss_breach_amendment_records: number
   superseded_loss_breach: boolean
   superseded_loss_breach_count: number
+  current_policy_superseded_loss_breach: boolean
+  current_policy_superseded_loss_breach_count: number
+  current_policy_loss_amendment_recheck_required: boolean
+  current_policy_loss_amendment_integrity_blocked: boolean
+  current_policy_latest_superseded_breach_amended_at: string | null
+  current_policy_post_amendment_observation_at: string | null
+  current_policy_loss_amendment_note: string
   superseded_worst_breach_drawdown_pct: number | null
   superseded_worst_breach_ceiling_pct: number | null
   superseded_worst_breach_period_from: string | null
