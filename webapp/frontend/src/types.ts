@@ -811,6 +811,16 @@ export interface PortfolioAccountPilotInterval {
   applied_loss_ceiling_pct: number | null
 }
 
+export interface PortfolioObservationStoreIntegrity {
+  status: "missing" | "legacy_audit_only" | "sealed"
+  schema_version: number | null
+  record_integrity_version: number | null
+  data_source: "portfolio_observation_store" | null
+  record_count: number
+  observations_sha256: string | null
+  record_sha256: string | null
+}
+
 export interface PortfolioAccountPilot {
   status: "baseline_needed" | "observing" | "sufficient" | "stale" | "invalid" | "allocation_deviation" | "instrument_ineligible" | "large_cash_flow_unvalued" | "loss_limit_exceeded"
   policy_fingerprint: string
@@ -829,6 +839,7 @@ export interface PortfolioAccountPilot {
   record_integrity_verified_records: number
   record_integrity_error_records: number
   record_integrity_boundary: string
+  observation_store_integrity: PortfolioObservationStoreIntegrity
   stored_observations: number
   current_policy_observations: number
   excluded_policy_observations: number

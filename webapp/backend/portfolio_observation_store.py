@@ -10,24 +10,144 @@ from pathlib import Path
 from typing import Any
 
 from private_json_store import private_json_lock, read_private_json, write_private_json
+from toss import portfolio
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio_observations.json"
 
 
-def load(path: Path | str = DEFAULT_PATH) -> list[dict[str, Any]]:
+def _missing_metadata() -> dict[str, Any]:
+    return {
+        "status": "missing",
+        "schema_version": portfolio.ACCOUNT_OBSERVATION_FILE_SCHEMA_VERSION,
+        "record_integrity_version": (
+            portfolio.ACCOUNT_OBSERVATION_FILE_INTEGRITY_VERSION
+        ),
+        "data_source": portfolio.ACCOUNT_OBSERVATION_FILE_DATA_SOURCE,
+        "record_count": 0,
+        "observations_sha256": None,
+        "record_sha256": None,
+    }
+
+
+def _record_integrity_required(observation: dict[str, Any]) -> bool:
+    return bool(
+        str(observation.get("policy_fingerprint") or "").startswith(
+            f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
+        )
+        or observation.get("schema_version")
+        == portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION
+        or observation.get("record_integrity_version")
+        == portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
+    )
+
+
+def _verify_protected_records(items: list[dict[str, Any]]) -> None:
+    for index, item in enumerate(items):
+        verification = portfolio.verify_account_observation_record(
+            item, required=_record_integrity_required(item),
+        )
+        if not verification["valid"]:
+            raise ValueError(
+                f"실계좌 관찰 {index + 1}번 레코드 무결성을 확인할 수 없어요: "
+                + str(verification["error"])
+            )
+
+
+def _decode(value: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if isinstance(value, list):
+        if any(
+            isinstance(item, dict)
+            and str(item.get("policy_fingerprint") or "").startswith(
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
+            )
+            for item in value
+        ):
+            raise ValueError(
+                "현재 실계좌 파일럿 관찰이 전체 파일 봉인 없이 저장돼 있어요. "
+                "이 기록으로 금액 판단을 계속할 수 없어요."
+            )
+        if any(not isinstance(item, dict) for item in value):
+            raise ValueError("기존 포트폴리오 관찰 파일 형식이 올바르지 않아요.")
+        _verify_protected_records(value)
+        # p32 이전 목록은 현재 큰 비중 준비도에 포함되지 않는 감사 이력으로만 읽고,
+        # 다음 정상 쓰기 때 전체 파일 봉인 형식으로 옮긴다.
+        return value, {
+            "status": "legacy_audit_only",
+            "schema_version": None,
+            "record_integrity_version": None,
+            "data_source": None,
+            "record_count": len(value),
+            "observations_sha256": portfolio.account_observations_fingerprint(value),
+            "record_sha256": None,
+        }
+    verification = portfolio.verify_account_observation_file(value)
+    if not verification["valid"]:
+        raise ValueError(
+            "포트폴리오 관찰 파일 전체 무결성을 확인할 수 없어요: "
+            + str(verification["error"])
+        )
+    items = verification["items"]
+    _verify_protected_records(items)
+    return items, {
+        "status": "sealed",
+        "schema_version": value["schema_version"],
+        "record_integrity_version": value["record_integrity_version"],
+        "data_source": value["data_source"],
+        "record_count": value["record_count"],
+        "observations_sha256": value["observations_sha256"],
+        "record_sha256": value["record_sha256"],
+    }
+
+
+def load_with_metadata(
+    path: Path | str = DEFAULT_PATH,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """같은 원자 스냅샷에서 관찰 목록과 저장 파일 봉인 상태를 읽는다."""
     resolved_path = Path(path)
     if not resolved_path.exists():
-        return []
-    value = read_private_json(resolved_path)
-    if not isinstance(value, list):
-        raise ValueError("포트폴리오 관찰 파일 형식이 올바르지 않아요.")
-    return value
+        return [], _missing_metadata()
+    return _decode(read_private_json(resolved_path))
+
+
+def load(path: Path | str = DEFAULT_PATH) -> list[dict[str, Any]]:
+    items, _ = load_with_metadata(path)
+    return items
+
+
+def metadata(path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
+    """현재 저장 파일의 봉인 상태와 전체 목록 지문을 반환한다."""
+    _, store_metadata = load_with_metadata(path)
+    return store_metadata
+
+
+def sealed_metadata(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """한 관찰 목록을 저장했을 때의 결정적 봉인 메타데이터를 반환한다."""
+    sealed = portfolio.seal_account_observation_file(items)
+    return {
+        "status": "sealed",
+        "schema_version": sealed["schema_version"],
+        "record_integrity_version": sealed["record_integrity_version"],
+        "data_source": sealed["data_source"],
+        "record_count": sealed["record_count"],
+        "observations_sha256": sealed["observations_sha256"],
+        "record_sha256": sealed["record_sha256"],
+    }
+
+
+def _save_unlocked(items: list[dict[str, Any]], path: Path) -> None:
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError("포트폴리오 관찰 목록 형식이 올바르지 않아요.")
+    _verify_protected_records(items)
+    sealed = portfolio.seal_account_observation_file(items)
+    write_private_json(sealed, path)
 
 
 def save(
     items: list[dict[str, Any]], path: Path | str = DEFAULT_PATH,
 ) -> None:
-    write_private_json(items, Path(path))
+    resolved_path = Path(path)
+    with private_json_lock(resolved_path):
+        _save_unlocked(items, resolved_path)
 
 
 def append(
@@ -51,16 +171,7 @@ def append(
         "initial_baseline", "monthly_observation", "restart_baseline", "loss_checkpoint",
     }:
         raise ValueError("관찰 역할이 올바르지 않아요.")
-    from toss import portfolio  # 로컬 앱의 단일 무결성 구현을 저장 경계에서도 사용한다.
-    integrity_required = (
-        policy_fingerprint.startswith(
-            f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
-        )
-        or observation.get("schema_version")
-        == portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION
-        or observation.get("record_integrity_version")
-        == portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
-    )
+    integrity_required = _record_integrity_required(observation)
     integrity = portfolio.verify_account_observation_record(
         observation,
         required=integrity_required,
@@ -90,7 +201,7 @@ def append(
         ):
             raise ValueError("같은 운용정책의 표준 관찰은 한 달에 한 번만 기록할 수 있어요.")
         items.append(observation)
-        save(items, resolved_path)
+        _save_unlocked(items, resolved_path)
         return items
 
 
@@ -131,16 +242,7 @@ def amend_external_cash_flows(
             raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
         index = matching_indexes[0]
         original = items[index]
-        from toss import portfolio  # 정상 정정 전에 기존 체크섬부터 검증한다.
-        integrity_required = (
-            target_policy.startswith(
-                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
-            )
-            or original.get("schema_version")
-            == portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION
-            or original.get("record_integrity_version")
-            == portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
-        )
+        integrity_required = _record_integrity_required(original)
         original_integrity = portfolio.verify_account_observation_record(
             original,
             required=integrity_required,
@@ -179,5 +281,5 @@ def amend_external_cash_flows(
                 updated,
             )
         items[index] = updated
-        save(items, resolved_path)
+        _save_unlocked(items, resolved_path)
         return items, updated

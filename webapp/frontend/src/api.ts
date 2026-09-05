@@ -13,6 +13,7 @@ import type {
   PortfolioAccountCashFlow,
   PortfolioAccountObservation,
   PortfolioAccountPilot,
+  PortfolioObservationStoreIntegrity,
   PortfolioPlanResponse,
   PortfolioHistoricalEvidence,
   PortfolioMarketSignalRow,
@@ -140,6 +141,7 @@ export const api = {
   }) => postJson<{
     observation: PortfolioAccountObservation
     items: PortfolioAccountObservation[]
+    store_integrity: PortfolioObservationStoreIntegrity
     account_pilot: PortfolioAccountPilot
   }>("/api/portfolio-account-observation", value),
   correctPortfolioAccountObservation: (value: {
@@ -150,6 +152,7 @@ export const api = {
   }) => postJson<{
     observation: PortfolioAccountObservation
     items: PortfolioAccountObservation[]
+    store_integrity: PortfolioObservationStoreIntegrity
     account_pilot: PortfolioAccountPilot
   }>("/api/portfolio-account-observation-correction", value),
   exportPortfolioAccountObservations: () =>

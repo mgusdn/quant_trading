@@ -549,6 +549,14 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         items = portfolio_observation_store.append(first, path=path)
         assert items == [first]
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        stored_file = json.loads(path.read_text(encoding="utf-8"))
+        assert stored_file["schema_version"] == 1
+        assert stored_file["record_integrity_version"] == 1
+        assert stored_file["data_source"] == "portfolio_observation_store"
+        assert stored_file["record_count"] == 1
+        assert stored_file["items"] == [first]
+        assert portfolio.verify_account_observation_file(stored_file)["valid"] is True
+        assert portfolio_observation_store.metadata(path)["status"] == "sealed"
         try:
             portfolio_observation_store.append({
                 **first, "recorded_at": "2026-08-25T09:00:00+09:00",
@@ -641,6 +649,75 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
             signed_amended, required=True,
         )["valid"] is True
         assert signed_amended["record_sha256"] != signed["record_sha256"]
+        sealed_file = json.loads(integrity_path.read_text(encoding="utf-8"))
+        assert sealed_file["record_count"] == 1
+        assert sealed_file["observations_sha256"] == (
+            portfolio.account_observations_fingerprint([signed_amended])
+        )
+        damaged_file = {**sealed_file, "items": []}
+        integrity_path.write_text(json.dumps(damaged_file), encoding="utf-8")
+        try:
+            portfolio_observation_store.load(integrity_path)
+        except ValueError as exc:
+            assert "항목 개수" in str(exc) or "SHA-256" in str(exc)
+        else:
+            raise AssertionError("관찰 행 삭제를 전체 파일 봉인 없이 허용하면 안 됩니다.")
+        damaged_row = {**signed_amended, "total_value_krw": 1}
+        valid_envelope_with_damaged_row = portfolio.seal_account_observation_file(
+            [damaged_row],
+        )
+        integrity_path.write_text(
+            json.dumps(valid_envelope_with_damaged_row), encoding="utf-8",
+        )
+        try:
+            portfolio_observation_store.load(integrity_path)
+        except ValueError as exc:
+            assert "1번 레코드 무결성" in str(exc)
+        else:
+            raise AssertionError("파일 봉인만 맞는 손상 관찰 행을 신뢰하면 안 됩니다.")
+        portfolio_observation_store.save([signed_amended], integrity_path)
+
+        bare_current_path = Path(tmpdir) / "bare_current_observations.json"
+        bare_current_path.write_text(json.dumps([signed_amended]), encoding="utf-8")
+        try:
+            portfolio_observation_store.load(bare_current_path)
+        except ValueError as exc:
+            assert "전체 파일 봉인 없이" in str(exc)
+        else:
+            raise AssertionError("현재 p32 관찰을 미봉인 목록에서 신뢰하면 안 됩니다.")
+
+        legacy_path = Path(tmpdir) / "legacy_observations.json"
+        legacy = {
+            "recorded_at": "2025-12-01T09:00:00+09:00",
+            "policy_fingerprint": "p31-legacy-audit",
+            "observation_role": "initial_baseline",
+        }
+        legacy_path.write_text(json.dumps([legacy]), encoding="utf-8")
+        assert portfolio_observation_store.load(legacy_path) == [legacy]
+        assert portfolio_observation_store.metadata(legacy_path)["status"] == (
+            "legacy_audit_only"
+        )
+        current_after_legacy = _signed_pilot_observation({
+            "recorded_at": "2026-11-01T09:00:00+09:00",
+            "policy_fingerprint": (
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-migration-test"
+            ),
+            "total_value_krw": 10_000_000,
+            "external_cash_flows": [],
+        }, role="initial_baseline")
+        assert portfolio_observation_store.append(
+            current_after_legacy, path=legacy_path,
+        ) == [legacy, current_after_legacy]
+        assert portfolio_observation_store.metadata(legacy_path)["status"] == "sealed"
+        reordered_file = json.loads(legacy_path.read_text(encoding="utf-8"))
+        reordered_file["items"] = list(reversed(reordered_file["items"]))
+        legacy_path.write_text(json.dumps(reordered_file), encoding="utf-8")
+        try:
+            portfolio_observation_store.load(legacy_path)
+        except ValueError as exc:
+            assert "목록 SHA-256" in str(exc) or "전체 SHA-256" in str(exc)
+        else:
+            raise AssertionError("관찰 행 순서 변경을 전체 파일 봉인 없이 허용하면 안 됩니다.")
         capacity_path = Path(tmpdir) / "portfolio_observations_capacity.json"
         kept = [
             {
@@ -701,7 +778,7 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
         }
         lock_path = concurrent_path.parent / f".{concurrent_path.name}.lock"
         assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
-    print("✅ portfolio_observation_store: 0600·동시쓰기 직렬화·중복 방지·자동삭제 금지·정정 감사이력 OK")
+    print("✅ portfolio_observation_store: 0600·목록 전체 봉인·동시쓰기·중복/자동삭제 방지·정정 감사이력 OK")
 
 
 def test_portfolio_cash_flow_valuation_store_is_private_and_preserves_rechecks():
@@ -1332,6 +1409,20 @@ def _signed_pilot_observation(
     return signed
 
 
+def _observation_store_snapshot(items: list[dict]) -> tuple[list[dict], dict]:
+    copied = list(items)
+    sealed = portfolio.seal_account_observation_file(copied)
+    return copied, {
+        "status": "sealed",
+        "schema_version": sealed["schema_version"],
+        "record_integrity_version": sealed["record_integrity_version"],
+        "data_source": sealed["data_source"],
+        "record_count": sealed["record_count"],
+        "observations_sha256": sealed["observations_sha256"],
+        "record_sha256": sealed["record_sha256"],
+    }
+
+
 def _signed_cash_flow_valuation(valuation: dict) -> dict:
     signed = {
         **valuation,
@@ -1463,6 +1554,10 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(stored),
+         ), \
          mock.patch.object(portfolio_observation_store, "append", side_effect=append_observation), \
          mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
          mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
@@ -1534,8 +1629,15 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert body["account_pilot"]["record_integrity_checked_records"] == 1
     assert body["account_pilot"]["record_integrity_verified_records"] == 1
     assert body["account_pilot"]["record_integrity_error_records"] == 0
+    assert body["store_integrity"]["status"] == "sealed"
+    assert body["store_integrity"]["record_count"] == 1
+    assert len(body["store_integrity"]["record_sha256"]) == 64
+    assert body["account_pilot"]["observation_store_integrity"] == (
+        body["store_integrity"]
+    )
     assert body["account_pilot"]["cumulative_return_pct"] is None
     assert listed.status_code == 200 and len(listed.json()["items"]) == 1
+    assert listed.json()["store_integrity"]["status"] == "sealed"
     assert zero_flow.status_code == 400
     assert "0이 아닌" in zero_flow.json()["detail"]
     create_order.assert_not_called()
@@ -1590,6 +1692,10 @@ def test_portfolio_account_observation_retains_ineligible_product_losses_only():
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(
              portfolio_observation_store, "load", side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(observations),
          ), \
          mock.patch.object(
              portfolio_observation_store, "append", side_effect=append_observation,
@@ -1667,6 +1773,10 @@ def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(
              portfolio_observation_store, "load", side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(observations),
          ), \
          mock.patch.object(
              portfolio_observation_store, "append", side_effect=append_observation,
@@ -1784,6 +1894,10 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
          mock.patch.object(
              portfolio_observation_store, "load",
              side_effect=lambda: list(observations),
+         ), \
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(observations),
          ), \
          mock.patch.object(
              portfolio_observation_store, "append", side_effect=append_observation,
@@ -2015,6 +2129,10 @@ def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
              side_effect=lambda: list(observations),
          ), \
          mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(observations),
+         ), \
+         mock.patch.object(
              portfolio_observation_store, "append", side_effect=append_observation,
          ), \
          mock.patch.object(
@@ -2136,6 +2254,10 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(stored),
+         ), \
          mock.patch.object(
              portfolio_cash_flow_valuation_store, "load",
              return_value=[later_snapshot],
@@ -2285,6 +2407,10 @@ def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_observation_store, "load", side_effect=load_observations), \
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             side_effect=lambda *_: _observation_store_snapshot(stored),
+         ), \
          mock.patch.object(portfolio_cash_flow_valuation_store, "load", return_value=[]), \
          mock.patch.object(
              portfolio_observation_store, "amend_external_cash_flows",
@@ -2410,9 +2536,11 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         "data_source": "toss_account_query",
     })]
 
+    store_snapshot = _observation_store_snapshot(observations)
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(
-             portfolio_observation_store, "load", return_value=observations,
+             portfolio_observation_store, "load_with_metadata",
+             return_value=store_snapshot,
          ), \
          mock.patch.object(
              portfolio_cash_flow_valuation_store, "load",
@@ -2433,17 +2561,18 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
     assert exported.headers["cache-control"] == "no-store"
     assert exported.headers["x-content-type-options"] == "nosniff"
     body = exported.json()
-    assert body["schema_version"] == 2
+    assert body["schema_version"] == 3
     assert body["items"] == observations
     assert body["observations_sha256"] == portfolio.account_observations_fingerprint(
         observations,
     )
+    assert body["observation_store_integrity"] == store_snapshot[1]
     assert body["cash_flow_valuations"] == cash_flow_valuations
     assert body["cash_flow_valuations_sha256"] == (
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm31-")
+    assert body["methodology_fingerprint"].startswith("pm32-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2473,7 +2602,10 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
-         mock.patch.object(portfolio_observation_store, "load", return_value=[]):
+         mock.patch.object(
+             portfolio_observation_store, "load_with_metadata",
+             return_value=_observation_store_snapshot([]),
+         ):
         empty = TestClient(appmod.app).get(
             "/api/portfolio-account-observations/export",
         )
@@ -4132,6 +4264,15 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     }
     sufficient_account_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,
+        "stored_observations": 13,
+        "current_policy_observations": 13,
+        "observation_store_integrity": {
+            "status": "sealed",
+            "data_source": portfolio.ACCOUNT_OBSERVATION_FILE_DATA_SOURCE,
+            "record_count": 13,
+            "observations_sha256": "a" * 64,
+            "record_sha256": "b" * 64,
+        },
         "message": "실계좌 연속 12개월 관찰 완료",
         "latest_total_value_krw": 10_000_000,
         "latest_cash_value_krw": 500_000,

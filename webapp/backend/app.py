@@ -1636,10 +1636,13 @@ def _cash_flow_valuation_summary(
 def _account_pilot_analysis(
     profile: dict[str, Any], policy_fingerprint: str,
 ) -> dict[str, Any]:
-    observations = portfolio_observation_store.load()
+    observations, store_integrity = (
+        portfolio_observation_store.load_with_metadata()
+    )
     valuations = portfolio_cash_flow_valuation_store.load()
     return _account_pilot_analysis_from_records(
         profile, policy_fingerprint, observations, valuations,
+        store_integrity=store_integrity,
     )
 
 
@@ -1648,6 +1651,8 @@ def _account_pilot_analysis_from_records(
     policy_fingerprint: str,
     observations: list[dict[str, Any]],
     valuations: list[dict[str, Any]],
+    *,
+    store_integrity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """현재 정책 성과와 이전 정책 손실 경험을 섞지 않고 한 응답에 묶는다."""
     analysis = portfolio.analyze_account_pilot(
@@ -1655,7 +1660,7 @@ def _account_pilot_analysis_from_records(
         declared_loss_ceiling_pct=_account_pilot_loss_ceiling(profile),
         loss_budget_ceiling_pct=_account_pilot_budget_ceiling(profile),
     )
-    return {
+    result = {
         **analysis,
         **portfolio.summarize_prior_account_loss_experience(
             observations, policy_fingerprint,
@@ -1670,6 +1675,9 @@ def _account_pilot_analysis_from_records(
             policy_fingerprint, observations, valuations,
         ),
     }
+    if store_integrity is not None:
+        result["observation_store_integrity"] = store_integrity
+    return result
 
 
 def _holdings_reported_market_values(
@@ -1855,9 +1863,15 @@ def api_portfolio_account_observations() -> dict[str, Any]:
         policy_fingerprint = portfolio.account_pilot_policy_fingerprint(
             saved, assessment["confirmed_risk_level"],
         )
+        items, store_integrity = portfolio_observation_store.load_with_metadata()
+        cash_flow_valuations = portfolio_cash_flow_valuation_store.load()
         return {
-            "items": portfolio_observation_store.load(),
-            "account_pilot": _account_pilot_analysis(saved, policy_fingerprint),
+            "items": items,
+            "store_integrity": store_integrity,
+            "account_pilot": _account_pilot_analysis_from_records(
+                saved, policy_fingerprint, items, cash_flow_valuations,
+                store_integrity=store_integrity,
+            ),
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -1870,7 +1884,7 @@ def api_portfolio_account_observations_export() -> Response:
         saved = portfolio_store.load()
         if saved is None:
             raise ValueError("먼저 투자 프로필 설문을 저장하세요.")
-        items = portfolio_observation_store.load()
+        items, store_integrity = portfolio_observation_store.load_with_metadata()
         if not items:
             raise ValueError("내보낼 실계좌 관찰 기록이 없어요.")
         cash_flow_valuations = portfolio_cash_flow_valuation_store.load()
@@ -1880,14 +1894,16 @@ def api_portfolio_account_observations_export() -> Response:
         )
         account_pilot = _account_pilot_analysis_from_records(
             saved, policy_fingerprint, items, cash_flow_valuations,
+            store_integrity=store_integrity,
         )
         bundle = {
-            "schema_version": 2,
+            "schema_version": 3,
             "exported_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "current_policy_fingerprint": policy_fingerprint,
             "methodology_fingerprint": portfolio.account_pilot_methodology_fingerprint(),
             "methodology": portfolio.account_pilot_methodology(),
             "observations_sha256": portfolio.account_observations_fingerprint(items),
+            "observation_store_integrity": store_integrity,
             "cash_flow_valuations_sha256": (
                 portfolio.account_cash_flow_valuations_fingerprint(
                     cash_flow_valuations,
@@ -2143,10 +2159,19 @@ def api_portfolio_account_observation(
                 portfolio.account_observation_record_sha256(observation)
             )
         items = portfolio_observation_store.append(observation)
+        store_integrity = portfolio_observation_store.sealed_metadata(items)
+        account_pilot = _account_pilot_analysis_from_records(
+            saved,
+            policy_fingerprint,
+            items,
+            portfolio_cash_flow_valuation_store.load(),
+            store_integrity=store_integrity,
+        )
         return {
             "observation": observation,
             "items": items,
-            "account_pilot": _account_pilot_analysis(saved, policy_fingerprint),
+            "store_integrity": store_integrity,
+            "account_pilot": account_pilot,
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e
@@ -2284,10 +2309,19 @@ def api_portfolio_account_observation_correction(
             str(payload["reason"]).strip(),
             amended_at,
         )
+        store_integrity = portfolio_observation_store.sealed_metadata(items)
+        account_pilot = _account_pilot_analysis_from_records(
+            saved,
+            policy_fingerprint,
+            items,
+            portfolio_cash_flow_valuation_store.load(),
+            store_integrity=store_integrity,
+        )
         return {
             "observation": observation,
             "items": items,
-            "account_pilot": _account_pilot_analysis(saved, policy_fingerprint),
+            "store_integrity": store_integrity,
+            "account_pilot": account_pilot,
         }
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from e

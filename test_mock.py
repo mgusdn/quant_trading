@@ -44,6 +44,20 @@ def make_client():
     return TossClient(creds=Credentials("id", "secret", "12345"))
 
 
+def _pilot_store_gate_fields(record_count: int = 13) -> dict:
+    return {
+        "stored_observations": record_count,
+        "current_policy_observations": record_count,
+        "observation_store_integrity": {
+            "status": "sealed",
+            "data_source": portfolio.ACCOUNT_OBSERVATION_FILE_DATA_SOURCE,
+            "record_count": record_count,
+            "observations_sha256": "a" * 64,
+            "record_sha256": "b" * 64,
+        },
+    }
+
+
 def test_token_and_prices():
     c = make_client()
     calls = []
@@ -785,6 +799,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
         ),
         "checksum_is_signature": False,
     }
+    assert methodology["account"]["pilot"]["observation_file_integrity"] == {
+        "schema_version": 1,
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_observation_file_except_record_sha256",
+        "source": "portfolio_observation_store",
+        "record_count_and_order_bound": True,
+        "required_for_current_policy": True,
+        "legacy_treatment": "audit_only_and_migrate_on_next_write",
+        "mismatch_treatment": "block_all_amount_suggestions",
+        "checksum_is_signature": False,
+    }
     assert methodology["account"]["pilot"]["cash_flow_valuation_schema_version"] == 2
     assert methodology["account"]["pilot"]["cash_flow_valuation_integrity"] == {
         "version": 1,
@@ -1035,9 +1061,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m42-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c42-")
-    assert pilot_methodology_fingerprint.startswith("pm31-")
+    assert pilot_methodology_fingerprint.startswith("pm32-")
     assert policy_fingerprint.startswith("v42-")
-    assert pilot_fingerprint.startswith("p31-")
+    assert pilot_fingerprint.startswith("p32-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -3657,6 +3683,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
 
     small_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,
+        **_pilot_store_gate_fields(),
         "message": "12개월 관찰 완료",
         "latest_total_value_krw": 100,
         "latest_cash_value_krw": 5,
@@ -3669,8 +3696,19 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert pilot_allowed["status"] == "eligible_for_review"
     assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 13
 
+    unsealed_pilot = dict(small_pilot)
+    unsealed_pilot.pop("observation_store_integrity")
+    pilot_unsealed = add_account_checks(
+        readiness, scope, loss, current_loss, clean, unsealed_pilot,
+    )
+    assert pilot_unsealed["status"] == "blocked"
+    assert pilot_unsealed["can_consider_large_allocation"] is False
+    assert pilot_unsealed["criteria"][-1]["status"] == "blocked"
+    assert "목록 전체" in pilot_unsealed["next_action"]
+
     continuity_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,
+        **_pilot_store_gate_fields(),
         "latest_total_value_krw": 10_000_000,
         "latest_cash_value_krw": 500_000,
         "effective_loss_ceiling_pct": 10,
@@ -3784,6 +3822,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     invested_growth_gate = add_account_checks(
         readiness, scope, loss, current_loss, invested_growth, {
             "status": "sufficient", "meets_large_allocation_standard": True,
+            **_pilot_store_gate_fields(),
             "message": "12개월 관찰 완료",
             "latest_total_value_krw": 100,
             "latest_cash_value_krw": 5,
@@ -3799,6 +3838,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     disconnected = portfolio.add_unavailable_account_checks_to_large_allocation_readiness(
         readiness, {
             "status": "sufficient", "meets_large_allocation_standard": True,
+            **_pilot_store_gate_fields(),
             "message": "12개월 관찰 완료",
         }, reason="이번 조회에서는 현재 계좌를 확인하지 않았어요.",
     )

@@ -2386,6 +2386,7 @@ export function PortfolioPage() {
                   <div className={`surface-note ${
                     plan.account_pilot.record_integrity_error_records > 0
                     || plan.account_pilot.cash_flow_valuation_integrity_error_records > 0
+                    || plan.account_pilot.observation_store_integrity.status === "legacy_audit_only"
                       ? "warning-note" : ""
                   }`} style={{ marginTop: 8 }}>
                     <span className="surface-note-dot" />
@@ -2398,6 +2399,14 @@ export function PortfolioPage() {
                         : ""}
                       <small style={{ display: "block", marginTop: 4 }}>
                         {plan.account_pilot.record_integrity_boundary}
+                      </small>
+                      <small style={{ display: "block", marginTop: 4 }}
+                        title={plan.account_pilot.observation_store_integrity.record_sha256 ?? undefined}>
+                        목록 전체: {plan.account_pilot.observation_store_integrity.status === "sealed"
+                          ? `${plan.account_pilot.observation_store_integrity.record_count}건 봉인 · SHA-256 ${plan.account_pilot.observation_store_integrity.record_sha256?.slice(0, 12)}…`
+                          : plan.account_pilot.observation_store_integrity.status === "legacy_audit_only"
+                            ? "이전 정책 감사자료 · 다음 정상 기록 때 전체 봉인"
+                            : "저장된 관찰 없음"}
                       </small>
                       <small style={{ display: "block", marginTop: 4 }}>
                         입·출금 직전 평가: {plan.account_pilot.cash_flow_valuation_integrity_verified_records}/
