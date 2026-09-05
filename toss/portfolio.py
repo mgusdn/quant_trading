@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 35
+OPERATING_POLICY_VERSION = 36
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1355,6 +1355,14 @@ def operating_policy_methodology() -> dict[str, Any]:
                 ),
                 "over_limit_treatment": (
                     "block_amounts_and_large_allocation_and_prompt_loss_checkpoint"
+                ),
+            },
+            "active_account_pilot_loss": {
+                "scope": "current_account_pilot_policy_only",
+                "status_independent_breach_flag_required": True,
+                "prior_policy_breach_treatment": "warning_not_automatic_block",
+                "active_breach_treatment": (
+                    "block_contribution_rebalancing_entry_and_large_allocation"
                 ),
             },
             "pilot": account_pilot_methodology(),
@@ -4145,6 +4153,74 @@ def build_account_interim_loss_guard(
             f"감소해 {'과 '.join(exceeded_labels)}을 넘었어요. 손실인지 출금인지 자동 확정할 "
             "수 없으므로 외부 입·출금을 확인해 지금 손실 체크포인트를 기록하기 전에는 신규 "
             "투입·리밸런싱 금액과 큰 비중 검토를 잠가요."
+        ),
+    }
+
+
+def build_account_pilot_loss_guard(
+    account_pilot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """현재 실계좌 파일럿 정책에서 확인된 손실 위반을 모든 금액 판단에 적용한다."""
+    pilot = account_pilot if isinstance(account_pilot, dict) else {}
+    status = str(pilot.get("status") or "")
+    active_breach = bool(pilot.get("current_policy_loss_breach")) or status == (
+        "loss_limit_exceeded"
+    )
+    drawdown_raw = pilot.get("loss_breach_drawdown_pct")
+    ceiling_raw = pilot.get("loss_breach_ceiling_pct")
+    try:
+        drawdown = float(drawdown_raw) if drawdown_raw is not None else None
+        ceiling = float(ceiling_raw) if ceiling_raw is not None else None
+        if drawdown is not None and (not math.isfinite(drawdown) or drawdown < 0):
+            raise ValueError
+        if ceiling is not None and (
+            not math.isfinite(ceiling) or ceiling <= 0 or ceiling > 100
+        ):
+            raise ValueError
+    except (TypeError, ValueError):
+        drawdown = None
+        ceiling = None
+
+    common = {
+        "active_policy_status": status or None,
+        "current_policy_loss_breach": active_breach,
+        "loss_breach_drawdown_pct": round(drawdown, 6) if drawdown is not None else None,
+        "loss_breach_ceiling_pct": round(ceiling, 6) if ceiling is not None else None,
+        "prior_policy_loss_breach": bool(pilot.get("prior_policy_loss_breach")),
+    }
+    if active_breach:
+        breach_detail = (
+            f"관찰 낙폭 {drawdown:.1f}%가 적용 기준 {ceiling:.1f}%를 넘었어요. "
+            if drawdown is not None and ceiling is not None else
+            "현재 실계좌 파일럿에서 적용 손실 기준 초과가 확인됐어요. "
+        )
+        return {
+            **common,
+            "status": "over_limits",
+            "within_limit": False,
+            "blocks_amounts": True,
+            "message": (
+                breach_detail
+                + "위험등급·손실예산·보호자금을 재평가하기 전에는 월 적립, 리밸런싱 "
+                "참고금액, 신규 진입 비교와 큰 비중 검토를 모두 잠가요."
+            ),
+        }
+    if not pilot or pilot.get("latest_total_value_krw") is None:
+        return {
+            **common,
+            "status": "pending",
+            "within_limit": False,
+            "blocks_amounts": False,
+            "message": "실계좌 관찰을 시작하면 현재 정책의 손실 위반을 함께 검사해요.",
+        }
+    return {
+        **common,
+        "status": "within_limits",
+        "within_limit": True,
+        "blocks_amounts": False,
+        "message": (
+            "현재 실계좌 파일럿 정책에서 확인되어 계속 보존 중인 손실한도 위반은 없어요. "
+            "과거 정책 경고는 별도로 표시해요."
         ),
     }
 

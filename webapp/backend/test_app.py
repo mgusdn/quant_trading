@@ -3096,7 +3096,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m35-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m36-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3918,6 +3918,46 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     )
     assert no_pilot_body["entry_plan_comparison"]["status"] == "locked"
     assert "첫 기준점" in no_pilot_body["entry_plan_comparison"]["message"]
+    create_order.assert_not_called()
+
+    active_loss_pilot = {
+        **sufficient_account_pilot,
+        "status": "stale",
+        "meets_large_allocation_standard": False,
+        "current_policy_loss_breach": True,
+        "loss_breach_drawdown_pct": 45.0,
+        "loss_breach_ceiling_pct": 40.0,
+        "latest_cash_value_krw": 2_500_000,
+        "message": "관찰된 실계좌 손실 기준 초과 기록",
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=active_loss_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
+         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": True,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        active_loss_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert active_loss_response.status_code == 200, active_loss_response.text
+    active_loss_body = active_loss_response.json()
+    pilot_loss_guard = active_loss_body["account"]["account_pilot_loss_guard"]
+    assert pilot_loss_guard["status"] == "over_limits"
+    assert pilot_loss_guard["blocks_amounts"] is True
+    assert pilot_loss_guard["loss_breach_drawdown_pct"] == 45
+    assert pilot_loss_guard["loss_breach_ceiling_pct"] == 40
+    assert active_loss_body["account"]["current_loss_guard"]["status"] == "within_limits"
+    assert active_loss_body["account"]["actionable"] is False
+    assert active_loss_body["account"]["suggestions"] == []
+    assert "45.0%" in active_loss_body["account"]["note"]
+    assert active_loss_body["contribution_plan"]["status"] == "blocked"
+    assert active_loss_body["large_allocation_readiness"]["status"] == "blocked"
+    assert active_loss_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=cash_limited_profile), \

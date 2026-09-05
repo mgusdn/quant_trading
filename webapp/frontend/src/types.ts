@@ -674,6 +674,17 @@ export interface PortfolioAccountAnalysis {
     krw_budget_exceeded: boolean
     message: string
   }
+  account_pilot_loss_guard?: {
+    status: "pending" | "within_limits" | "over_limits"
+    within_limit: boolean
+    blocks_amounts: boolean
+    active_policy_status: PortfolioAccountPilot["status"] | null
+    current_policy_loss_breach: boolean
+    loss_breach_drawdown_pct: number | null
+    loss_breach_ceiling_pct: number | null
+    prior_policy_loss_breach: boolean
+    message: string
+  }
 }
 
 export interface PortfolioAccountCashFlow {

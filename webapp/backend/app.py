@@ -2152,6 +2152,9 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     stress_test,
                     historical_evidence,
                 )
+                account_pilot_loss_guard = portfolio.build_account_pilot_loss_guard(
+                    account_pilot,
+                )
                 cash_continuity_guard = portfolio.build_account_cash_continuity_guard(
                     account_pilot,
                     (preliminary_account.get("values_krw") or {}).get("cash"),
@@ -2166,6 +2169,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 )
                 account_safety_ready = bool(
                     capital_ready
+                    and not account_pilot_loss_guard["blocks_amounts"]
                     and holdings_api_scope_confirmed
                     and scope_guard["can_use_account_amounts"]
                     and not cash_continuity_guard["blocks_amounts"]
@@ -2180,6 +2184,8 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     account_safety_reason = portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE
                 elif not capital_ready:
                     account_safety_reason = capital_pause_reason
+                elif account_pilot_loss_guard["blocks_amounts"]:
+                    account_safety_reason = account_pilot_loss_guard["message"]
                 elif not scope_guard["can_use_account_amounts"]:
                     account_safety_reason = scope_guard["message"]
                 elif cash_continuity_guard["blocks_amounts"]:
@@ -2224,6 +2230,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                     "holdings_api_scope_confirmed": holdings_api_scope_confirmed,
                     "holdings_api_scope_note": portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE,
                     "scope_guard": scope_guard,
+                    "account_pilot_loss_guard": account_pilot_loss_guard,
                     "cash_continuity_guard": cash_continuity_guard,
                     "scale_continuity_guard": scale_continuity_guard,
                     "interim_loss_guard": interim_loss_guard,

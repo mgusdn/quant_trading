@@ -2226,6 +2226,22 @@ export function PortfolioPage() {
                     </span>
                   </div>
                 )}
+                {plan.account.account_pilot_loss_guard && (
+                  <div className={`surface-note ${plan.account.account_pilot_loss_guard.blocks_amounts ? "warning-note" : ""}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>파일럿 누적 손실 기준:</strong> {plan.account.account_pilot_loss_guard.message}
+                      {plan.account.account_pilot_loss_guard.loss_breach_drawdown_pct !== null
+                        && plan.account.account_pilot_loss_guard.loss_breach_ceiling_pct !== null && (
+                        <small style={{ display: "block", marginTop: 4 }}>
+                          확인 낙폭 {plan.account.account_pilot_loss_guard.loss_breach_drawdown_pct.toFixed(1)}%
+                          {" · 적용 기준 "}{plan.account.account_pilot_loss_guard.loss_breach_ceiling_pct.toFixed(1)}%
+                        </small>
+                      )}
+                    </span>
+                  </div>
+                )}
                 {plan.account.valuation_reconciliation && (
                   <div className={`surface-note ${plan.account.valuation_reconciliation.within_tolerance ? "" : "warning-note"}`}
                     style={{ marginBottom: 8 }}>

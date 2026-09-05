@@ -903,6 +903,10 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["account"]["unobserved_account_scale"]["maximum_increase_pct"] == 10
     assert methodology["account"]["unobserved_account_scale"]["boundary"] == "strictly_less_than"
     assert methodology["account"]["interim_account_loss"]["boundary"] == "strictly_greater_than"
+    assert (
+        methodology["account"]["active_account_pilot_loss"]["active_breach_treatment"]
+        == "block_contribution_rebalancing_entry_and_large_allocation"
+    )
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -912,11 +916,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m35-")
+    assert methodology_fingerprint.startswith("m36-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c35-")
+    assert core_methodology_fingerprint.startswith("c36-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v35-")
+    assert policy_fingerprint.startswith("v36-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -3561,6 +3565,27 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert missing_interim_limit["status"] == "incomplete"
     assert missing_interim_limit["blocks_amounts"] is True
+
+    active_pilot_loss = portfolio.build_account_pilot_loss_guard({
+        **continuity_pilot,
+        "status": "stale",
+        "current_policy_loss_breach": True,
+        "loss_breach_drawdown_pct": 12,
+        "loss_breach_ceiling_pct": 10,
+    })
+    assert active_pilot_loss["status"] == "over_limits"
+    assert active_pilot_loss["blocks_amounts"] is True
+    assert "12.0%" in active_pilot_loss["message"]
+    prior_only_pilot_loss = portfolio.build_account_pilot_loss_guard({
+        **continuity_pilot,
+        "prior_policy_loss_breach": True,
+        "current_policy_loss_breach": False,
+    })
+    assert prior_only_pilot_loss["status"] == "within_limits"
+    assert prior_only_pilot_loss["blocks_amounts"] is False
+    pending_pilot_loss = portfolio.build_account_pilot_loss_guard(None)
+    assert pending_pilot_loss["status"] == "pending"
+    assert pending_pilot_loss["blocks_amounts"] is False
 
     invested_growth = {**clean, "total_value_krw": 120, "values_krw": {
         "equity": 96, "bond": 12, "gold": 6, "cash": 6,
