@@ -880,6 +880,14 @@ def test_portfolio_contribution_policy_and_adherence_history():
         methodology["account"]["entry_comparison"]["spendable_cash_source"]
         == "buying_power_capped_by_cash_class_excess"
     )
+    assert (
+        methodology["account"]["entry_comparison"]["maximum_new_cash_step_pct"]
+        == 10
+    )
+    assert (
+        methodology["account"]["entry_comparison"]["maximum_new_cash_step_boundary"]
+        == "strictly_less_than"
+    )
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -889,11 +897,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m31-")
+    assert methodology_fingerprint.startswith("m32-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c31-")
+    assert core_methodology_fingerprint.startswith("c32-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v31-")
+    assert policy_fingerprint.startswith("v32-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -983,11 +991,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
         assert portfolio.operating_policy_methodology_fingerprint() != methodology_fingerprint
         assert (
             portfolio.operating_policy_core_methodology_fingerprint()
-            == core_methodology_fingerprint
+            != core_methodology_fingerprint
         )
         assert portfolio.operating_policy_fingerprint(
             profile, "moderate",
-        ) == policy_fingerprint
+        ) != policy_fingerprint
         assert portfolio.account_pilot_methodology_fingerprint() != pilot_methodology_fingerprint
         assert portfolio.account_pilot_policy_fingerprint(
             profile, "moderate",
@@ -2641,6 +2649,7 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     result = portfolio.build_entry_plan_comparison(
         readiness, stress, history, 10_000_001,
         account_cash_krw=12_000_000, required_cash_reserve_krw=1_999_999,
+        account_pilot_latest_value_krw=200_000_000,
         as_of=date(2026, 9, 4),
     )
     assert result["status"] == "review_options"
@@ -2678,6 +2687,7 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     unconnected = portfolio.build_entry_plan_comparison(
         readiness, stress, history, 10_000_000,
         planned_lump_sum_krw=2_000_000,
+        account_pilot_latest_value_krw=30_000_000,
     )
     assert unconnected["status"] == "locked" and unconnected["options"] == []
     assert unconnected["cash_check_status"] == "account_check_required"
@@ -2688,6 +2698,7 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
         planned_lump_sum_krw=2_000_000,
         account_cash_krw=3_000_000,
         required_cash_reserve_krw=500_000,
+        account_pilot_latest_value_krw=30_000_000,
         account_reference_loss_guard={
             "status": "within_limits",
             "reference_loss_amount_krw": 2_750_000,
@@ -2713,6 +2724,7 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
         planned_lump_sum_krw=2_500_001,
         account_cash_krw=3_000_000,
         required_cash_reserve_krw=500_000,
+        account_pilot_latest_value_krw=30_000_000,
     )
     assert over_cash["status"] == "locked" and over_cash["options"] == []
     assert over_cash["cash_check_status"] == "over_available_excess"
@@ -2724,12 +2736,45 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
         account_cash_krw=3_000_000,
         account_buying_power_krw=400_000,
         required_cash_reserve_krw=500_000,
+        account_pilot_latest_value_krw=30_000_000,
     )
     assert cash_equivalent_is_not_buying_power["status"] == "locked"
     assert cash_equivalent_is_not_buying_power["cash_class_excess_krw"] == 2_500_000
     assert cash_equivalent_is_not_buying_power["account_buying_power_krw"] == 400_000
     assert cash_equivalent_is_not_buying_power["available_excess_cash_krw"] == 400_000
     assert "현금성 ETF" in cash_equivalent_is_not_buying_power["message"]
+
+    exact_scale_boundary = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=1_000_000,
+        account_cash_krw=2_000_000,
+        required_cash_reserve_krw=500_000,
+        account_pilot_latest_value_krw=10_000_000,
+    )
+    assert exact_scale_boundary["status"] == "locked"
+    assert exact_scale_boundary["cash_check_status"] == "within_available_excess"
+    assert exact_scale_boundary["pilot_scale_check_status"] == "over_step"
+    assert exact_scale_boundary["maximum_continuity_preserving_inflow_krw"] == 999_999
+    assert "10% 미만 한도" in exact_scale_boundary["message"]
+
+    below_scale_boundary = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=999_999,
+        account_cash_krw=2_000_000,
+        required_cash_reserve_krw=500_000,
+        account_pilot_latest_value_krw=10_000_000,
+    )
+    assert below_scale_boundary["status"] == "review_options"
+    assert below_scale_boundary["pilot_scale_check_status"] == "within_step"
+
+    missing_scale_reference = portfolio.build_entry_plan_comparison(
+        readiness, stress, history, 10_000_000,
+        planned_lump_sum_krw=999_999,
+        account_cash_krw=2_000_000,
+        required_cash_reserve_krw=500_000,
+    )
+    assert missing_scale_reference["status"] == "locked"
+    assert missing_scale_reference["pilot_scale_check_status"] == "reference_required"
 
     no_new_cash = portfolio.build_entry_plan_comparison(
         readiness, stress, history, 10_000_000, planned_lump_sum_krw=0,
@@ -2744,7 +2789,7 @@ def test_portfolio_entry_plan_compares_immediate_and_three_month_without_ranking
     )
     assert locked["status"] == "locked" and locked["options"] == []
     assert locked["message"] == "분기 기록을 쌓으세요."
-    print("✅ portfolio.build_entry_plan_comparison: 계좌 현금 확인 후만 일시·3개월 비교 OK")
+    print("✅ portfolio.build_entry_plan_comparison: 계좌 현금·파일럿 규모 확인 후만 일시·3개월 비교 OK")
 
 
 def test_portfolio_account_classification_threshold_and_safety_blocks():
@@ -6022,6 +6067,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert result["current_interval_streak"] == result["required_intervals"] == 12
     assert result["allocation_adherent_intervals"] == 12
     assert result["measurement_qualified_intervals"] == 12
+    assert result["latest_total_value_krw"] == int(round(value))
     assert result["latest_allocation_within_policy"] is True
     assert result["latest_max_deviation_pct"] == 0
     assert result["excluded_policy_observations"] == 1

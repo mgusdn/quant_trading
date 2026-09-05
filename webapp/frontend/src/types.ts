@@ -747,6 +747,7 @@ export interface PortfolioAccountPilot {
   loss_surveillance_intervals: number
   current_interval_streak: number
   latest_recorded_at: string | null
+  latest_total_value_krw: number | null
   earliest_next_observation_date: string | null
   observation_due_date: string | null
   is_stale: boolean
@@ -899,6 +900,10 @@ export interface PortfolioEntryPlanComparison {
   cash_class_excess_krw: number | null
   available_excess_cash_krw: number | null
   cash_check_status: "not_checked" | "setup_needed" | "account_check_required" | "within_available_excess" | "over_available_excess"
+  pilot_scale_reference_value_krw: number | null
+  pilot_scale_step_pct: number
+  maximum_continuity_preserving_inflow_krw: number | null
+  pilot_scale_check_status: "not_checked" | "reference_required" | "within_step" | "over_step"
   reference_loss_pct: number | null
   reference_inputs: Array<{
     id: "fixed_shock" | "observed_drawdown" | "resampled_p90"

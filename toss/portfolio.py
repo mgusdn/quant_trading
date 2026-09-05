@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 31
+OPERATING_POLICY_VERSION = 32
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1314,6 +1314,12 @@ def operating_policy_methodology() -> dict[str, Any]:
                 "future_dates_are_authorizations": False,
                 "schedule": "rolling_example_not_persisted",
                 "loss_disclosure": "incremental_cash_and_full_connected_account",
+                "capital_scale_reference": "latest_current_policy_account_observation",
+                "maximum_new_cash_step_pct": ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
+                "maximum_new_cash_step_boundary": "strictly_less_than",
+                "oversized_step_treatment": (
+                    "lock_entry_options_and_observe_new_account_scale"
+                ),
             },
             "pilot": account_pilot_methodology(),
         },
@@ -2290,6 +2296,7 @@ def analyze_account_pilot(
             "loss_surveillance_intervals": 0,
             "current_interval_streak": 0,
             "latest_recorded_at": None,
+            "latest_total_value_krw": None,
             "earliest_next_observation_date": None,
             "observation_due_date": None,
             "is_stale": False,
@@ -2713,6 +2720,12 @@ def analyze_account_pilot(
     current_streak = len(trailing_valid)
     loss_exceeded = worst_loss_breach is not None
     enough = current_streak >= required_intervals and not stale and not future_dated
+    try:
+        latest_total_value = float(latest_item.get("total_value_krw"))
+        if not math.isfinite(latest_total_value) or latest_total_value <= 0:
+            latest_total_value = None
+    except (TypeError, ValueError):
+        latest_total_value = None
     latest_interval_status = (
         "baseline" if len(matching) == 1 else str(interval_rows[-1]["status"])
     )
@@ -2838,6 +2851,9 @@ def analyze_account_pilot(
         ),
         "current_interval_streak": current_streak,
         "latest_recorded_at": str(latest_item.get("recorded_at")),
+        "latest_total_value_krw": (
+            int(round(latest_total_value)) if latest_total_value is not None else None
+        ),
         "earliest_next_observation_date": (
             latest_on + timedelta(days=ACCOUNT_PILOT_MIN_INTERVAL_DAYS)
         ).isoformat(),
@@ -3993,6 +4009,8 @@ def build_entry_plan_comparison(
     account_buying_power_krw: float | None = None,
     required_cash_reserve_krw: float | None = None,
     account_reference_loss_guard: dict[str, Any] | None = None,
+    account_pilot_latest_value_krw: float | None = None,
+    maximum_new_cash_step_pct: float = ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT,
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """큰 비중 게이트 뒤 신규 현금의 일시·3개월 분할 절충만 비교한다.
@@ -4000,8 +4018,10 @@ def build_entry_plan_comparison(
     `investable_assets_krw`는 전체 투자 범위이고 `planned_lump_sum_krw`는 그중 아직
     투자하지 않은 신규 투입 검토액이다. 후자를 생략하면 전체 투자 범위를 검토액으로
     해석하지만, 구체적 금액 일정은 연결 계좌의 현금 자산군 초과분과 실제
-    매수가능금액을 모두 확인한 경우에만 제공한다. 제품 API는 두 금액을 항상
-    분리해 전달한다.
+    매수가능금액을 모두 확인한 경우에만 제공한다. 또한 소액 파일럿을 마친 뒤
+    큰 현금을 한 번에 넣어 같은 준비도를 재사용하지 않도록, 신규 검토액은 마지막
+    실계좌 관찰 평가액의 큰 현금흐름 경계보다 엄격히 작아야 한다. 제품 API는 이
+    값들을 항상 분리해 전달한다.
     """
     scope_value = float(investable_assets_krw)
     requested_value = (
@@ -4015,6 +4035,12 @@ def build_entry_plan_comparison(
     requested = int(round(requested_value))
     if requested > portfolio_scope:
         raise ValueError("신규 투입 검토액은 전체 투자 가능 자산보다 클 수 없어요.")
+    try:
+        scale_step_pct = float(maximum_new_cash_step_pct)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("신규 자금 단계 한도는 유한한 0 초과 비율이어야 해요.") from exc
+    if not math.isfinite(scale_step_pct) or scale_step_pct <= 0:
+        raise ValueError("신규 자금 단계 한도는 유한한 0 초과 비율이어야 해요.")
     if (account_cash_krw is None) != (required_cash_reserve_krw is None):
         raise ValueError("계좌 현금과 목표 현금 유지액은 함께 제공해야 해요.")
     if account_cash_krw is None and account_buying_power_krw is not None:
@@ -4045,6 +4071,19 @@ def build_entry_plan_comparison(
         available_excess_cash = min(cash_class_excess, account_buying_power)
 
     principal = requested
+
+    pilot_reference_value: int | None = None
+    maximum_scale_step: int | None = None
+    if account_pilot_latest_value_krw is not None:
+        try:
+            raw_pilot_reference = float(account_pilot_latest_value_krw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("마지막 실계좌 관찰 평가액은 유한한 0 초과 금액이어야 해요.") from exc
+        if not math.isfinite(raw_pilot_reference) or raw_pilot_reference <= 0:
+            raise ValueError("마지막 실계좌 관찰 평가액은 유한한 0 초과 금액이어야 해요.")
+        pilot_reference_value = int(round(raw_pilot_reference))
+        threshold_amount = raw_pilot_reference * scale_step_pct / 100
+        maximum_scale_step = max(int(math.ceil(threshold_amount) - 1), 0)
 
     valid_references = _portfolio_reference_loss_inputs(
         stress_test, historical_evidence,
@@ -4092,6 +4131,10 @@ def build_entry_plan_comparison(
         "required_cash_reserve_krw": cash_reserve,
         "cash_class_excess_krw": cash_class_excess,
         "available_excess_cash_krw": available_excess_cash,
+        "pilot_scale_reference_value_krw": pilot_reference_value,
+        "pilot_scale_step_pct": scale_step_pct,
+        "maximum_continuity_preserving_inflow_krw": maximum_scale_step,
+        "pilot_scale_check_status": "not_checked",
         "reference_loss_pct": reference_loss_pct,
         "reference_inputs": valid_references,
         "full_account_reference_loss_amount_krw": full_account_reference_loss_amount,
@@ -4161,6 +4204,33 @@ def build_entry_plan_comparison(
                 "현금처럼 다시 투입하는 것으로 계산하지 않도록 검토액을 낮추세요."
             ),
         }
+    if pilot_reference_value is None or maximum_scale_step is None:
+        return {
+            **common,
+            "status": "locked",
+            "cash_check_status": "within_available_excess",
+            "pilot_scale_check_status": "reference_required",
+            "options": [],
+            "message": (
+                "큰 비중 신규 자금의 단계 한도를 계산할 마지막 실계좌 관찰 평가액이 없어요. "
+                "현재 정책의 계좌 기준점을 다시 기록한 뒤 검토하세요."
+            ),
+        }
+    if principal > maximum_scale_step:
+        return {
+            **common,
+            "status": "locked",
+            "cash_check_status": "within_available_excess",
+            "pilot_scale_check_status": "over_step",
+            "options": [],
+            "message": (
+                f"신규 투입 검토액 {principal:,}원은 마지막 실계좌 관찰 평가액 "
+                f"{pilot_reference_value:,}원의 {scale_step_pct:g}% 미만 한도인 "
+                f"{maximum_scale_step:,}원을 넘어요. 소액 파일럿의 준비도를 큰 현금 투입 뒤에도 "
+                "그대로 재사용하지 않도록 이번 검토액을 낮추거나, 새 계좌 규모에서 월 관찰을 "
+                "다시 쌓으세요."
+            ),
+        }
 
     def add_months(day: date, months: int) -> date:
         month_index = day.year * 12 + day.month - 1 + months
@@ -4202,6 +4272,7 @@ def build_entry_plan_comparison(
         **common,
         "status": "review_options",
         "cash_check_status": "within_available_excess",
+        "pilot_scale_check_status": "within_step",
         "options": [
             {
                 "id": "immediate",

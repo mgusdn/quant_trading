@@ -1152,6 +1152,15 @@ export function PortfolioPage() {
                 {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
                   <span>매도 없이 사용 가능 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
                 )}
+                {plan.entry_plan_comparison.pilot_scale_reference_value_krw !== null && (
+                  <span>마지막 파일럿 평가액 {formatWon(plan.entry_plan_comparison.pilot_scale_reference_value_krw)}</span>
+                )}
+                {plan.entry_plan_comparison.maximum_continuity_preserving_inflow_krw !== null && (
+                  <span>
+                    준비도 유지 신규자금 한도 {formatWon(plan.entry_plan_comparison.maximum_continuity_preserving_inflow_krw)}
+                    {" · "}{plan.entry_plan_comparison.pilot_scale_step_pct.toFixed(0)}% 미만
+                  </span>
+                )}
               </div>
             </div>
           )}
@@ -1168,6 +1177,12 @@ export function PortfolioPage() {
                 <span>전체 투자 범위 {formatWon(plan.entry_plan_comparison.portfolio_scope_amount_krw)}</span>
                 {plan.entry_plan_comparison.available_excess_cash_krw !== null && (
                   <span>매도 없이 사용 가능 {formatWon(plan.entry_plan_comparison.available_excess_cash_krw)}</span>
+                )}
+                {plan.entry_plan_comparison.maximum_continuity_preserving_inflow_krw !== null && (
+                  <span>
+                    이번 단계 한도 {formatWon(plan.entry_plan_comparison.maximum_continuity_preserving_inflow_krw)}
+                    {" · 마지막 관찰액의 "}{plan.entry_plan_comparison.pilot_scale_step_pct.toFixed(0)}% 미만
+                  </span>
                 )}
                 {plan.entry_plan_comparison.reference_loss_pct !== null && (
                   <span>비교용 손실비율 {plan.entry_plan_comparison.reference_loss_pct.toFixed(1)}%</span>
@@ -2253,7 +2268,10 @@ export function PortfolioPage() {
                   <p>{plan.account_pilot.message}</p>
                   {plan.account_pilot.latest_recorded_at && (
                     <small className="hint">
-                      마지막 {plan.account_pilot.latest_recorded_at.slice(0, 10)} · 다음 기록 {plan.account_pilot.earliest_next_observation_date}–{plan.account_pilot.observation_due_date}
+                      마지막 {plan.account_pilot.latest_recorded_at.slice(0, 10)}
+                      {plan.account_pilot.latest_total_value_krw !== null
+                        ? ` · 평가액 ${formatWon(plan.account_pilot.latest_total_value_krw)}` : ""}
+                      {" · 다음 기록 "}{plan.account_pilot.earliest_next_observation_date}–{plan.account_pilot.observation_due_date}
                     </small>
                   )}
                   {plan.account_pilot.effective_loss_ceiling_pct !== null && (

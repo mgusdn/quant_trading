@@ -3096,7 +3096,7 @@ def test_portfolio_plan_without_account_returns_target_and_no_orders():
     assert "전체 금액 투입은 보류" in body["contribution_plan"]["reason"]
     assert body["adherence"]["completed_reviews"] == 0
     assert "보장하지 않" in body["operating_policy"]["guarantee_boundary"]
-    assert body["operating_policy"]["methodology_fingerprint"].startswith("m31-")
+    assert body["operating_policy"]["methodology_fingerprint"].startswith("m32-")
     assert body["goal_funding"]["status"] == "return_required"
     assert body["goal_funding"]["zero_return_amount_krw"] == 82000000
     assert body["goal_funding"]["required_monthly_at_zero_return_krw"] == 375000
@@ -3690,6 +3690,8 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     sufficient_account_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,
         "message": "실계좌 연속 12개월 관찰 완료",
+        "latest_total_value_krw": 10_000_000,
+        "large_cash_flow_pct": 10.0,
     }
     with mock.patch.object(portfolio_store, "load", return_value=profile), \
          mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
@@ -3962,24 +3964,49 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
         for row in cash_verified_body["large_allocation_readiness"]["criteria"]
     )
     verified_entry = cash_verified_body["entry_plan_comparison"]
-    assert verified_entry["status"] == "review_options"
+    assert verified_entry["status"] == "locked"
     assert verified_entry["cash_check_status"] == "within_available_excess"
+    assert verified_entry["pilot_scale_check_status"] == "over_step"
+    assert verified_entry["pilot_scale_reference_value_krw"] == 10_000_000
+    assert verified_entry["maximum_continuity_preserving_inflow_krw"] == 999_999
+    assert "새 계좌 규모에서 월 관찰" in verified_entry["message"]
     assert verified_entry["full_account_reference_loss_amount_krw"] == (
         cash_verified_body["account"]["reference_loss_guard"]["reference_loss_amount_krw"]
     )
     assert verified_entry["full_account_loss_budget_krw"] == 4_000_000
-    assert verified_entry["step_recheck_required"] is True
-    assert verified_entry["schedule_kind"] == "rolling_example"
+    create_order.assert_not_called()
+
+    scale_safe_profile = {**profile, "planned_lump_sum_krw": 999_999}
+    with mock.patch.object(portfolio_store, "load", return_value=scale_safe_profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(appmod, "_account_pilot_analysis", return_value=sufficient_account_pilot), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(appmod, "_load_security_types", return_value=_security_references("VT", "BND", "IAU")), \
+         mock.patch.object(appmod, "get_client", return_value=object()), \
+         mock.patch.object(account, "get_holdings", return_value=_official_holdings(diversified_holdings)), \
+         mock.patch.object(order, "get_buying_power", side_effect=diversified_buying_power), \
+         mock.patch.object(market, "get_exchange_rate", return_value=1400.0), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01", "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        scale_safe_response = TestClient(appmod.app).get("/api/portfolio-plan")
+    assert scale_safe_response.status_code == 200, scale_safe_response.text
+    scale_safe_entry = scale_safe_response.json()["entry_plan_comparison"]
+    assert scale_safe_entry["status"] == "review_options"
+    assert scale_safe_entry["pilot_scale_check_status"] == "within_step"
+    assert scale_safe_entry["step_recheck_required"] is True
+    assert scale_safe_entry["schedule_kind"] == "rolling_example"
     assert all(
         step["requires_live_recheck"] and step["automatic"] is False
-        for option in verified_entry["options"] for step in option["steps"]
+        for option in scale_safe_entry["options"] for step in option["steps"]
     )
-    assert [row["id"] for row in verified_entry["options"]] == [
+    assert [row["id"] for row in scale_safe_entry["options"]] == [
         "immediate", "three_month_cost_averaging",
     ]
     assert sum(
-        row["amount_krw"] for row in verified_entry["options"][1]["steps"]
-    ) == 2_000_000
+        row["amount_krw"] for row in scale_safe_entry["options"][1]["steps"]
+    ) == 999_999
     create_order.assert_not_called()
 
     cash_equivalent_only_holdings = {"items": [

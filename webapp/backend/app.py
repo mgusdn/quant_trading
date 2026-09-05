@@ -2273,6 +2273,9 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
                 account_analysis.get("reference_loss_guard")
                 if account_analysis and account_analysis.get("connected") else None
             ),
+            account_pilot_latest_value_krw=account_pilot.get(
+                "latest_total_value_krw"
+            ),
         )
         account_values = None
         if (account_analysis and account_analysis.get("connected")
