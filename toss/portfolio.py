@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 34
+OPERATING_POLICY_VERSION = 35
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -1343,6 +1343,20 @@ def operating_policy_methodology() -> dict[str, Any]:
                     "conservatively_require_new_observation_when_indistinguishable"
                 ),
             },
+            "interim_account_loss": {
+                "reference": "latest_current_policy_observation_total_value",
+                "current_source": "fresh_connected_account_total_value",
+                "threshold": (
+                    "strictest_of_latest_observation_current_profile_and_krw_budget"
+                ),
+                "boundary": "strictly_greater_than",
+                "cash_flow_ambiguity_treatment": (
+                    "block_amounts_until_cash_flows_are_recorded"
+                ),
+                "over_limit_treatment": (
+                    "block_amounts_and_large_allocation_and_prompt_loss_checkpoint"
+                ),
+            },
             "pilot": account_pilot_methodology(),
         },
         "protected_capital": {
@@ -2320,6 +2334,7 @@ def analyze_account_pilot(
             "latest_recorded_at": None,
             "latest_total_value_krw": None,
             "latest_cash_value_krw": None,
+            "latest_recorded_effective_loss_ceiling_pct": None,
             "earliest_next_observation_date": None,
             "observation_due_date": None,
             "is_stale": False,
@@ -2757,6 +2772,8 @@ def analyze_account_pilot(
         and isinstance(latest_weights, dict)
     ):
         latest_cash_value = latest_total_value * float(latest_weights["cash"]) / 100
+    latest_loss_ceiling_snapshot = loss_ceiling_snapshot_checks[id(latest_item)]
+    latest_recorded_effective_loss_ceiling = latest_loss_ceiling_snapshot["effective"]
     latest_interval_status = (
         "baseline" if len(matching) == 1 else str(interval_rows[-1]["status"])
     )
@@ -2887,6 +2904,10 @@ def analyze_account_pilot(
         ),
         "latest_cash_value_krw": (
             int(round(latest_cash_value)) if latest_cash_value is not None else None
+        ),
+        "latest_recorded_effective_loss_ceiling_pct": (
+            round(float(latest_recorded_effective_loss_ceiling), 6)
+            if latest_recorded_effective_loss_ceiling is not None else None
         ),
         "earliest_next_observation_date": (
             latest_on + timedelta(days=ACCOUNT_PILOT_MIN_INTERVAL_DAYS)
@@ -4002,6 +4023,132 @@ def build_account_scale_continuity_guard(
     }
 
 
+def build_account_interim_loss_guard(
+    account_pilot: dict[str, Any] | None,
+    current_total_value_krw: float | None,
+    max_loss_budget_krw: float,
+) -> dict[str, Any]:
+    """월 관찰 사이의 계좌 총액 급감을 손실 또는 미확인 출금으로 즉시 차단한다.
+
+    최신 관찰 이후의 외부 입·출금은 이 조회만으로 확정할 수 없다. 따라서 감소 원인을
+    수익률로 단정하지 않고, 감소액이 당시·현재 비율 한도나 현재 원화 손실예산을 넘으면
+    입·출금을 포함한 조기 손실 체크포인트를 기록하기 전까지 금액 판단만 잠근다.
+    """
+    common = {
+        "latest_total_value_krw": None,
+        "current_total_value_krw": None,
+        "interim_decrease_krw": None,
+        "interim_decrease_pct": None,
+        "current_effective_loss_ceiling_pct": None,
+        "latest_recorded_loss_ceiling_pct": None,
+        "applied_loss_ceiling_pct": None,
+        "loss_budget_krw": None,
+        "percentage_limit_exceeded": False,
+        "krw_budget_exceeded": False,
+    }
+    latest_raw = account_pilot.get("latest_total_value_krw") if account_pilot else None
+    if latest_raw is None:
+        return {
+            **common,
+            "status": "pending",
+            "within_limit": False,
+            "blocks_amounts": False,
+            "message": (
+                "첫 실계좌 기준점을 기록하면 월 관찰 사이의 계좌 총액 감소를 현재 "
+                "손실한도와 대조해요."
+            ),
+        }
+
+    try:
+        latest_total = float(latest_raw)
+        current_total = float(current_total_value_krw)
+        budget = float(max_loss_budget_krw)
+        current_ceiling = float(account_pilot.get("effective_loss_ceiling_pct"))
+        recorded_raw = account_pilot.get(
+            "latest_recorded_effective_loss_ceiling_pct"
+        )
+        recorded_ceiling = (
+            float(recorded_raw) if recorded_raw is not None else None
+        )
+        values = [latest_total, current_total, budget, current_ceiling]
+        if recorded_ceiling is not None:
+            values.append(recorded_ceiling)
+        if (
+            any(not math.isfinite(value) for value in values)
+            or latest_total <= 0 or current_total < 0 or budget <= 0
+            or current_ceiling <= 0 or current_ceiling > 100
+            or (
+                recorded_ceiling is not None
+                and (recorded_ceiling <= 0 or recorded_ceiling > 100)
+            )
+        ):
+            raise ValueError
+    except (TypeError, ValueError):
+        return {
+            **common,
+            "status": "incomplete",
+            "within_limit": False,
+            "blocks_amounts": True,
+            "message": (
+                "마지막 실계좌 총액과 당시·현재 손실한도 또는 원화 손실예산을 완전하게 "
+                "대조할 수 없어 신규 투입·리밸런싱 금액과 큰 비중 검토를 잠갔어요."
+            ),
+        }
+
+    applied_ceiling = min(
+        value for value in (current_ceiling, recorded_ceiling) if value is not None
+    )
+    decrease = max(latest_total - current_total, 0.0)
+    decrease_pct = decrease / latest_total * 100
+    percentage_exceeded = decrease_pct > applied_ceiling + 1e-9
+    budget_exceeded = decrease > budget + 1e-9
+    blocked = percentage_exceeded or budget_exceeded
+    normalized = {
+        **common,
+        "latest_total_value_krw": int(round(latest_total)),
+        "current_total_value_krw": int(round(current_total)),
+        "interim_decrease_krw": int(round(decrease)),
+        "interim_decrease_pct": round(decrease_pct, 6),
+        "current_effective_loss_ceiling_pct": round(current_ceiling, 6),
+        "latest_recorded_loss_ceiling_pct": (
+            round(recorded_ceiling, 6) if recorded_ceiling is not None else None
+        ),
+        "applied_loss_ceiling_pct": round(applied_ceiling, 6),
+        "loss_budget_krw": int(round(budget)),
+        "percentage_limit_exceeded": percentage_exceeded,
+        "krw_budget_exceeded": budget_exceeded,
+    }
+    if not blocked:
+        return {
+            **normalized,
+            "status": "within_limits",
+            "within_limit": True,
+            "blocks_amounts": False,
+            "message": (
+                f"마지막 관찰 대비 계좌 총액 감소 {decrease:,.0f}원({decrease_pct:.1f}%)이 "
+                f"적용 비율 {applied_ceiling:g}%와 원화 손실예산 {budget:,.0f}원 안에 있어요. "
+                "이 조회만으로 손실과 출금을 구분한 것은 아니에요."
+            ),
+        }
+    exceeded_labels = []
+    if percentage_exceeded:
+        exceeded_labels.append(f"적용 비율 {applied_ceiling:g}%")
+    if budget_exceeded:
+        exceeded_labels.append(f"원화 손실예산 {budget:,.0f}원")
+    return {
+        **normalized,
+        "status": "over_limits",
+        "within_limit": False,
+        "blocks_amounts": True,
+        "message": (
+            f"마지막 관찰 대비 현재 계좌 총액이 {decrease:,.0f}원({decrease_pct:.1f}%) "
+            f"감소해 {'과 '.join(exceeded_labels)}을 넘었어요. 손실인지 출금인지 자동 확정할 "
+            "수 없으므로 외부 입·출금을 확인해 지금 손실 체크포인트를 기록하기 전에는 신규 "
+            "투입·리밸런싱 금액과 큰 비중 검토를 잠가요."
+        ),
+    }
+
+
 def add_unavailable_account_checks_to_large_allocation_readiness(
     readiness: dict[str, Any],
     account_pilot: dict[str, Any] | None,
@@ -4131,6 +4278,19 @@ def add_account_checks_to_large_allocation_readiness(
         scale_continuity_guard.get("message")
         or "마지막 관찰 뒤 현재 계좌 총액 증가를 확인해야 해요."
     )
+    interim_loss_guard = account_analysis.get("interim_loss_guard")
+    if not isinstance(interim_loss_guard, dict):
+        interim_loss_guard = build_account_interim_loss_guard(
+            account_pilot,
+            account_analysis.get("total_value_krw"),
+            account_loss_guard.get("loss_budget_krw", 0),
+        )
+    interim_loss_ready = interim_loss_guard.get("status") == "within_limits"
+    interim_loss_blocked = interim_loss_guard.get("blocks_amounts") is True
+    interim_loss_detail = str(
+        interim_loss_guard.get("message")
+        or "마지막 관찰 뒤 현재 계좌 총액 감소를 확인해야 해요."
+    )
     cash_continuity_guard = account_analysis.get("cash_continuity_guard")
     if not isinstance(cash_continuity_guard, dict):
         account_values = account_analysis.get("values_krw")
@@ -4188,6 +4348,15 @@ def add_account_checks_to_large_allocation_readiness(
                 "blocked" if scale_continuity_blocked else "pending"
             ),
             "detail": scale_continuity_detail,
+        },
+        {
+            "id": "account_interim_loss",
+            "label": "월 관찰 사이 계좌 감소",
+            "status": (
+                "passed" if interim_loss_ready else
+                "blocked" if interim_loss_blocked else "pending"
+            ),
+            "detail": interim_loss_detail,
         },
         {
             "id": "account_loss",
@@ -4251,6 +4420,7 @@ def add_account_checks_to_large_allocation_readiness(
     if (
         not holdings_scope_ready or not scope_ready
         or cash_continuity_blocked or scale_continuity_blocked
+        or interim_loss_blocked
         or not loss_ready or not current_loss_ready
         or reference_loss_blocked or not classification_ready or not instrument_ready
         or not concentration_ready

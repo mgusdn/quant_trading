@@ -902,6 +902,7 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["account"]["unobserved_account_scale"]["maximum_increase_pct"] == 10
     assert methodology["account"]["unobserved_account_scale"]["boundary"] == "strictly_less_than"
+    assert methodology["account"]["interim_account_loss"]["boundary"] == "strictly_greater_than"
     assert methodology["account"]["current_connected_account_required_for_large_allocation"] is True
     assert methodology["account"]["classification"]["registered_instrument_precedence"] is True
     assert methodology["account"]["classification"]["known_stock_forced_to_equity"] is True
@@ -911,11 +912,11 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m34-")
+    assert methodology_fingerprint.startswith("m35-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c34-")
+    assert core_methodology_fingerprint.startswith("c35-")
     assert pilot_methodology_fingerprint.startswith("pm29-")
-    assert policy_fingerprint.startswith("v34-")
+    assert policy_fingerprint.startswith("v35-")
     assert pilot_fingerprint.startswith("p29-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
@@ -3358,7 +3359,10 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
         "next_action": "검토", "guarantee_boundary": "보장하지 않아요.",
     }
     scope = {"can_use_account_amounts": True, "message": "범위 일치"}
-    loss = {"status": "within_limits", "message": "손실예산 안"}
+    loss = {
+        "status": "within_limits", "message": "손실예산 안",
+        "loss_budget_krw": 40,
+    }
     current_loss = {"status": "within_limits", "message": "현재 미실현 손실예산 안"}
     target = {"equity": 80.0, "bond": 10.0, "gold": 5.0, "cash": 5.0}
     clean = portfolio.analyze_account(
@@ -3395,12 +3399,13 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert allowed["status"] == "evidence_needed"
     assert allowed["can_consider_large_allocation"] is False
     assert allowed["checks_passed"] == 9
-    assert allowed["checks_total"] == 12
+    assert allowed["checks_total"] == 13
     allowed_checks = {row["id"]: row for row in allowed["criteria"]}
     assert allowed_checks["account_connection"]["status"] == "passed"
     assert allowed_checks["account_product_scope"]["status"] == "passed"
     assert allowed_checks["account_cash_continuity"]["status"] == "pending"
     assert allowed_checks["account_scale_continuity"]["status"] == "pending"
+    assert allowed_checks["account_interim_loss"]["status"] == "pending"
     assert allowed_checks["account_pilot"]["status"] == "pending"
 
     pilot_pending = add_account_checks(
@@ -3411,7 +3416,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert pilot_pending["status"] == "evidence_needed"
     assert pilot_pending["can_consider_large_allocation"] is False
-    assert pilot_pending["checks_total"] == 12
+    assert pilot_pending["checks_total"] == 13
     assert pilot_pending["criteria"][-1]["id"] == "account_pilot"
     assert pilot_pending["criteria"][-1]["status"] == "pending"
 
@@ -3463,21 +3468,26 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     assert "낙폭 20.0%" in pilot_gap_with_loss_breach["next_action"]
     assert "적용 기준 10.0%" in pilot_gap_with_loss_breach["next_action"]
 
+    small_pilot = {
+        "status": "sufficient", "meets_large_allocation_standard": True,
+        "message": "12개월 관찰 완료",
+        "latest_total_value_krw": 100,
+        "latest_cash_value_krw": 5,
+        "effective_loss_ceiling_pct": 10,
+        "latest_recorded_effective_loss_ceiling_pct": 10,
+    }
     pilot_allowed = add_account_checks(
-        readiness, scope, loss, current_loss, clean, {
-            "status": "sufficient", "meets_large_allocation_standard": True,
-            "message": "12개월 관찰 완료",
-            "latest_total_value_krw": 100,
-            "latest_cash_value_krw": 5,
-        },
+        readiness, scope, loss, current_loss, clean, small_pilot,
     )
     assert pilot_allowed["status"] == "eligible_for_review"
-    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 12
+    assert pilot_allowed["checks_passed"] == pilot_allowed["checks_total"] == 13
 
     continuity_pilot = {
         "status": "sufficient", "meets_large_allocation_standard": True,
         "latest_total_value_krw": 10_000_000,
         "latest_cash_value_krw": 500_000,
+        "effective_loss_ceiling_pct": 10,
+        "latest_recorded_effective_loss_ceiling_pct": 10,
     }
     exact_continuity = portfolio.build_account_cash_continuity_guard(
         continuity_pilot, 1_500_000,
@@ -3520,6 +3530,37 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
     )
     assert missing_scale["status"] == "incomplete"
     assert missing_scale["blocks_amounts"] is True
+
+    exact_interim_loss = portfolio.build_account_interim_loss_guard(
+        continuity_pilot, 9_000_000, 1_000_000,
+    )
+    assert exact_interim_loss["status"] == "within_limits"
+    assert exact_interim_loss["interim_decrease_pct"] == 10
+    one_won_over_interim_loss = portfolio.build_account_interim_loss_guard(
+        continuity_pilot, 8_999_999, 1_000_000,
+    )
+    assert one_won_over_interim_loss["status"] == "over_limits"
+    assert one_won_over_interim_loss["percentage_limit_exceeded"] is True
+    assert one_won_over_interim_loss["krw_budget_exceeded"] is True
+    stricter_recorded_limit = portfolio.build_account_interim_loss_guard(
+        {
+            **continuity_pilot,
+            "effective_loss_ceiling_pct": 20,
+            "latest_recorded_effective_loss_ceiling_pct": 5,
+        },
+        9_400_000,
+        2_000_000,
+    )
+    assert stricter_recorded_limit["status"] == "over_limits"
+    assert stricter_recorded_limit["applied_loss_ceiling_pct"] == 5
+    assert stricter_recorded_limit["percentage_limit_exceeded"] is True
+    missing_interim_limit = portfolio.build_account_interim_loss_guard(
+        {**continuity_pilot, "effective_loss_ceiling_pct": None},
+        9_500_000,
+        1_000_000,
+    )
+    assert missing_interim_limit["status"] == "incomplete"
+    assert missing_interim_limit["blocks_amounts"] is True
 
     invested_growth = {**clean, "total_value_krw": 120, "values_krw": {
         "equity": 96, "bond": 12, "gold": 6, "cash": 6,
@@ -3580,7 +3621,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
 
     reference_over = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
-            **continuity_pilot, "message": "12개월 관찰 완료",
+            **small_pilot, "message": "12개월 관찰 완료",
         }, account_reference_loss_guard={
             "status": "over_limits", "within_limit": False,
             "message": "실제 계좌 환산손실 262만원이 예산 255만원을 초과",
@@ -3594,7 +3635,7 @@ def test_portfolio_connected_account_gate_requires_classification_and_diversific
 
     reference_pending = add_account_checks(
         readiness, scope, loss, current_loss, clean, {
-            **continuity_pilot, "message": "12개월 관찰 완료",
+            **small_pilot, "message": "12개월 관찰 완료",
         }, account_reference_loss_guard={
             "status": "needs_evidence", "within_limit": False,
             "message": "세 손실 기준이 필요",

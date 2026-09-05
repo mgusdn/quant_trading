@@ -658,6 +658,22 @@ export interface PortfolioAccountAnalysis {
     maximum_continuity_preserving_total_increase_krw: number | null
     message: string
   }
+  interim_loss_guard?: {
+    status: "pending" | "incomplete" | "within_limits" | "over_limits"
+    within_limit: boolean
+    blocks_amounts: boolean
+    latest_total_value_krw: number | null
+    current_total_value_krw: number | null
+    interim_decrease_krw: number | null
+    interim_decrease_pct: number | null
+    current_effective_loss_ceiling_pct: number | null
+    latest_recorded_loss_ceiling_pct: number | null
+    applied_loss_ceiling_pct: number | null
+    loss_budget_krw: number | null
+    percentage_limit_exceeded: boolean
+    krw_budget_exceeded: boolean
+    message: string
+  }
 }
 
 export interface PortfolioAccountCashFlow {
@@ -774,6 +790,7 @@ export interface PortfolioAccountPilot {
   latest_recorded_at: string | null
   latest_total_value_krw: number | null
   latest_cash_value_krw: number | null
+  latest_recorded_effective_loss_ceiling_pct: number | null
   earliest_next_observation_date: string | null
   observation_due_date: string | null
   is_stale: boolean
@@ -907,7 +924,7 @@ export interface PortfolioLargeAllocationReadiness {
   required_review_streak: number
   current_review_streak: number
   criteria: Array<{
-    id: "protected_capital" | "profile_freshness" | "instrument_registry" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_product_scope" | "account_scope" | "account_cash_continuity" | "account_scale_continuity" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_instrument_eligibility" | "account_concentration" | "account_pilot"
+    id: "protected_capital" | "profile_freshness" | "instrument_registry" | "fixed_shock" | "history_quality" | "current_market_data" | "evidence_integrity" | "history_stress_coverage" | "historical_loss" | "market_overlay_history" | "forward_observation" | "path_uncertainty" | "goal_paths" | "behavior_record" | "account_connection" | "account_product_scope" | "account_scope" | "account_cash_continuity" | "account_scale_continuity" | "account_interim_loss" | "account_loss" | "account_reference_loss" | "account_current_loss" | "account_classification" | "account_instrument_eligibility" | "account_concentration" | "account_pilot"
     label: string
     status: "passed" | "pending" | "blocked"
     detail: string

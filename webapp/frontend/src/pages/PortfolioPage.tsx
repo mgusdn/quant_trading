@@ -2209,6 +2209,23 @@ export function PortfolioPage() {
                     </span>
                   </div>
                 )}
+                {plan.account.interim_loss_guard && (
+                  <div className={`surface-note ${plan.account.interim_loss_guard.blocks_amounts ? "warning-note" : ""}`}
+                    style={{ marginBottom: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>월 관찰 사이 계좌 감소:</strong> {plan.account.interim_loss_guard.message}
+                      {plan.account.interim_loss_guard.applied_loss_ceiling_pct !== null && (
+                        <small style={{ display: "block", marginTop: 4 }}>
+                          감소 {formatWon(plan.account.interim_loss_guard.interim_decrease_krw ?? 0)}
+                          {" · 적용 비율 "}{plan.account.interim_loss_guard.applied_loss_ceiling_pct.toFixed(1)}%
+                          {plan.account.interim_loss_guard.loss_budget_krw !== null
+                            ? ` · 원화 예산 ${formatWon(plan.account.interim_loss_guard.loss_budget_krw)}` : ""}
+                        </small>
+                      )}
+                    </span>
+                  </div>
+                )}
                 {plan.account.valuation_reconciliation && (
                   <div className={`surface-note ${plan.account.valuation_reconciliation.within_tolerance ? "" : "warning-note"}`}
                     style={{ marginBottom: 8 }}>
