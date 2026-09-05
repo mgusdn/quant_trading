@@ -265,14 +265,32 @@ def assess_profile(profile: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("age 는 18~100 사이여야 해요.")
     if not 0 <= horizon <= 80:
         raise ValueError("horizon_years 는 0~80 사이여야 해요.")
-    if emergency < 0:
-        raise ValueError("emergency_fund_months 는 0 이상이어야 해요.")
-    investable_assets = float(profile.get("investable_assets_krw") or 0)
-    planned_lump_sum = float(profile.get("planned_lump_sum_krw") or 0)
-    if not math.isfinite(investable_assets) or investable_assets < 0:
-        raise ValueError("investable_assets_krw 는 유한한 0 이상의 값이어야 해요.")
-    if not math.isfinite(planned_lump_sum) or planned_lump_sum < 0:
-        raise ValueError("planned_lump_sum_krw 는 유한한 0 이상의 값이어야 해요.")
+    if not math.isfinite(emergency) or emergency < 0:
+        raise ValueError("emergency_fund_months 는 유한한 0 이상의 값이어야 해요.")
+    finite_nonnegative_fields = (
+        "investable_assets_krw",
+        "planned_lump_sum_krw",
+        "monthly_contribution_krw",
+        "max_loss_budget_krw",
+        "total_financial_assets_krw",
+        "monthly_essential_expenses_krw",
+        "monthly_net_income_krw",
+        "monthly_debt_payments_krw",
+        "emergency_reserve_krw",
+        "near_term_spending_krw",
+        "near_term_protected_funds_krw",
+    )
+    normalized_amounts: dict[str, float] = {}
+    for field in finite_nonnegative_fields:
+        try:
+            value = float(profile.get(field) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} 는 유한한 0 이상의 값이어야 해요.") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{field} 는 유한한 0 이상의 값이어야 해요.")
+        normalized_amounts[field] = value
+    investable_assets = normalized_amounts["investable_assets_krw"]
+    planned_lump_sum = normalized_amounts["planned_lump_sum_krw"]
     if planned_lump_sum > investable_assets:
         raise ValueError(
             "신규 투입 검토액은 비상금·3년 내 사용 자금을 뺀 투자 가능 자산보다 "

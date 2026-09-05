@@ -2939,6 +2939,19 @@ def test_portfolio_profile_endpoints_save_assessment_and_reject_upward_level():
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_loss_budget)
     assert rejected.status_code == 422
+    with mock.patch.object(
+        portfolio_store, "replace_preserving_operational_state",
+    ) as replace_invalid_number:
+        for field in (
+            "emergency_fund_months", "monthly_contribution_krw", "max_loss_budget_krw",
+        ):
+            for invalid_value in ("Infinity", "NaN"):
+                non_finite = _portfolio_profile(**{field: invalid_value})
+                rejected = TestClient(appmod.app).put(
+                    "/api/portfolio-profile", json=non_finite,
+                )
+                assert rejected.status_code == 422
+    replace_invalid_number.assert_not_called()
     invalid_target = _portfolio_profile(target_amount_krw=-1)
     with mock.patch.object(portfolio_store, "load", return_value=None):
         rejected = TestClient(appmod.app).put("/api/portfolio-profile", json=invalid_target)

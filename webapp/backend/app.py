@@ -710,18 +710,18 @@ class PortfolioProfileRequest(BaseModel):
     horizon_years: int
     near_term_funds_separated: bool
     toss_holdings_scope_confirmed: StrictBool = False
-    emergency_fund_months: float
+    emergency_fund_months: float = Field(ge=0, allow_inf_nan=False)
     income_stability: Literal["unstable", "variable", "stable"]
     debt_status: Literal["none", "manageable", "high_interest"]
     max_loss_tolerance: Literal["up_to_10", "up_to_25", "over_25"]
     loss_reaction: Literal["sell_all", "sell_some", "hold", "buy_more"]
     experience_level: Literal["none", "under_3y", "over_3y"]
-    target_amount_krw: float = Field(default=0, ge=0)
+    target_amount_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     target_amount_basis: Literal["today", "future_nominal"] = "future_nominal"
-    inflation_assumption_pct: float = Field(default=0, ge=0, le=20)
-    monthly_contribution_krw: float = Field(default=0, ge=0)
+    inflation_assumption_pct: float = Field(default=0, ge=0, le=20, allow_inf_nan=False)
+    monthly_contribution_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     monthly_contribution_day: int = Field(default=25, ge=1, le=28)
-    investable_assets_krw: float = Field(default=0, ge=0)
+    investable_assets_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     total_financial_assets_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     monthly_essential_expenses_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     monthly_net_income_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
@@ -729,10 +729,14 @@ class PortfolioProfileRequest(BaseModel):
     emergency_reserve_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     near_term_spending_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
     near_term_protected_funds_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
-    planned_lump_sum_krw: float = Field(default=0, ge=0)
-    max_loss_budget_krw: float = Field(default=0, ge=0)
-    additional_annual_cost_pct: float = Field(default=1, ge=0, le=20)
-    rebalance_cost_bps: float = Field(default=25, ge=0, le=500)
+    planned_lump_sum_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    max_loss_budget_krw: float = Field(default=0, ge=0, allow_inf_nan=False)
+    additional_annual_cost_pct: float = Field(
+        default=1, ge=0, le=20, allow_inf_nan=False,
+    )
+    rebalance_cost_bps: float = Field(
+        default=25, ge=0, le=500, allow_inf_nan=False,
+    )
     confirmed_risk_level: RiskLevel | None = None
     classification_overrides: dict[str, AssetClass] = Field(default_factory=dict)
 

@@ -477,6 +477,16 @@ def test_portfolio_assessment_preparation_blockers_disable_ready_status():
         raise AssertionError("신규 투입 검토액이 투자 가능 자산을 넘으면 거부해야 해요")
     except ValueError as error:
         assert "투자 가능 자산보다" in str(error)
+
+    for field in (
+        "emergency_fund_months", "monthly_contribution_krw", "max_loss_budget_krw",
+    ):
+        for invalid_value in (float("inf"), float("nan")):
+            try:
+                portfolio.assess_profile(_portfolio_profile(**{field: invalid_value}))
+                raise AssertionError(f"{field}의 유한하지 않은 값은 거부해야 해요")
+            except ValueError as error:
+                assert "유한한 0 이상" in str(error)
     print("✅ portfolio.assess_profile: 단기자금/기간/비상금/고금리부채 준비 단계 OK")
 
 
