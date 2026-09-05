@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -51,7 +52,9 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 29
+ACCOUNT_PILOT_POLICY_VERSION = 30
+ACCOUNT_OBSERVATION_SCHEMA_VERSION = 5
+ACCOUNT_OBSERVATION_INTEGRITY_VERSION = 1
 NON_REGISTRY_SATELLITE_TOTAL_LIMIT_PCT = 10.0
 INSTRUMENT_REGISTRY_REVIEW_MONTHS = 3
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
@@ -1036,6 +1039,18 @@ def account_pilot_methodology() -> dict[str, Any]:
     """실계좌 관찰만 재시작시키는 독립 측정 방법을 정규화한다."""
     return {
         "pilot_policy_version": ACCOUNT_PILOT_POLICY_VERSION,
+        "observation_schema_version": ACCOUNT_OBSERVATION_SCHEMA_VERSION,
+        "observation_integrity": {
+            "version": ACCOUNT_OBSERVATION_INTEGRITY_VERSION,
+            "algorithm": "sha256_canonical_json",
+            "scope": "entire_observation_except_record_sha256",
+            "required_for_current_policy": True,
+            "mismatch_treatment": "invalid_and_block_all_amount_suggestions",
+            "amount_treatment": (
+                "block_contribution_rebalancing_entry_and_large_allocation"
+            ),
+            "checksum_is_signature": False,
+        },
         "return_method": "modified_dietz_or_cash_flow_time_twr",
         "required_intervals": ACCOUNT_PILOT_REQUIRED_INTERVALS,
         "minimum_interval_days": ACCOUNT_PILOT_MIN_INTERVAL_DAYS,
@@ -1555,6 +1570,68 @@ def account_observations_fingerprint(observations: list[dict[str, Any]]) -> str:
         observations, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def account_observation_record_sha256(observation: dict[str, Any]) -> str:
+    """관찰 한 건의 재현 가능한 체크섬을 만든다.
+
+    체크섬 필드 자신만 제외하고 정정 감사이력과 사용자 확인 입·출금까지 포함한다.
+    우발적 손상과 정상 API 밖 수정을 탐지하기 위한 지문이지 비밀키로 서명한 증명은 아니다.
+    """
+    if not isinstance(observation, dict):
+        raise ValueError("실계좌 관찰은 객체 형식이어야 해요.")
+    canonical = {
+        key: value for key, value in observation.items()
+        if key != "record_sha256"
+    }
+    try:
+        encoded = json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("실계좌 관찰을 무결성 지문으로 직렬화할 수 없어요.") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_account_observation_record(
+    observation: dict[str, Any], *, required: bool,
+) -> dict[str, Any]:
+    """p30 관찰의 스키마·출처·전체 레코드 체크섬을 검증한다."""
+    if not required:
+        return {"valid": True, "required": False, "error": None}
+    try:
+        schema_version = observation.get("schema_version")
+        integrity_version = observation.get("record_integrity_version")
+        source = str(observation.get("data_source") or "")
+        role = str(observation.get("observation_role") or "")
+        stored_sha256 = str(observation.get("record_sha256") or "").strip().lower()
+        if schema_version != ACCOUNT_OBSERVATION_SCHEMA_VERSION:
+            raise ValueError(
+                f"관찰 스키마가 v{ACCOUNT_OBSERVATION_SCHEMA_VERSION}가 아니에요."
+            )
+        if integrity_version != ACCOUNT_OBSERVATION_INTEGRITY_VERSION:
+            raise ValueError("관찰 무결성 버전이 현재 방식과 다릅니다.")
+        if source != "toss_account_query":
+            raise ValueError("관찰 평가액의 서버 조회 출처를 확인할 수 없어요.")
+        if role not in {
+            "initial_baseline", "monthly_observation", "restart_baseline",
+            "loss_checkpoint",
+        }:
+            raise ValueError("관찰 역할을 확인할 수 없어요.")
+        if len(stored_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_sha256
+        ):
+            raise ValueError("관찰 레코드 SHA-256이 누락되거나 올바르지 않아요.")
+        expected_sha256 = account_observation_record_sha256(observation)
+        if not hmac.compare_digest(stored_sha256, expected_sha256):
+            raise ValueError("관찰 레코드 SHA-256이 현재 내용과 일치하지 않아요.")
+    except (TypeError, ValueError) as exc:
+        return {"valid": False, "required": True, "error": str(exc)}
+    return {"valid": True, "required": True, "error": None}
 
 
 def account_cash_flow_valuations_fingerprint(
@@ -2251,6 +2328,38 @@ def analyze_account_pilot(
     instrument_eligibility_snapshot_required = str(
         current_policy_fingerprint
     ).startswith(f"p{ACCOUNT_PILOT_POLICY_VERSION}-")
+    record_integrity_required = instrument_eligibility_snapshot_required
+    integrity_candidate_items = [
+        item for item in stored
+        if isinstance(item, dict)
+        and (
+            item.get("schema_version") == ACCOUNT_OBSERVATION_SCHEMA_VERSION
+            or item.get("record_integrity_version")
+            == ACCOUNT_OBSERVATION_INTEGRITY_VERSION
+            or str(item.get("policy_fingerprint") or "").startswith(
+                f"p{ACCOUNT_PILOT_POLICY_VERSION}-"
+            )
+        )
+    ]
+    all_record_integrity_checks = {
+        id(item): verify_account_observation_record(item, required=True)
+        for item in integrity_candidate_items
+    }
+    record_integrity_checks = {
+        id(item): (
+            all_record_integrity_checks[id(item)]
+            if id(item) in all_record_integrity_checks else
+            verify_account_observation_record(
+                item, required=record_integrity_required,
+            )
+        )
+        for _recorded_at, _local_date, item in matching
+    }
+    record_integrity_errors = [
+        str(check["error"])
+        for check in all_record_integrity_checks.values()
+        if check["error"]
+    ]
     allocation_checks = {
         id(item): _account_pilot_allocation_check(item, maximum_target_deviation_pct)
         for _recorded_at, _local_date, item in matching
@@ -2276,7 +2385,9 @@ def analyze_account_pilot(
         if check["error"]
     ]
     invalid_records += (
-        len(loss_ceiling_snapshot_errors) + len(instrument_eligibility_snapshot_errors)
+        len(loss_ceiling_snapshot_errors)
+        + len(instrument_eligibility_snapshot_errors)
+        + len(record_integrity_errors)
     )
     today = as_of or date.today()
     common = {
@@ -2289,6 +2400,18 @@ def analyze_account_pilot(
         "large_cash_flow_pct": large_cash_flow_pct,
         "instrument_eligibility_snapshot_required": (
             instrument_eligibility_snapshot_required
+        ),
+        "record_integrity_required": record_integrity_required,
+        "record_integrity_version": ACCOUNT_OBSERVATION_INTEGRITY_VERSION,
+        "observation_schema_version": ACCOUNT_OBSERVATION_SCHEMA_VERSION,
+        "record_integrity_checked_records": len(all_record_integrity_checks),
+        "record_integrity_verified_records": sum(
+            1 for check in all_record_integrity_checks.values() if check["valid"]
+        ),
+        "record_integrity_error_records": len(record_integrity_errors),
+        "record_integrity_boundary": (
+            "SHA-256 체크섬은 저장 뒤 우발적 손상과 정상 API 밖 변경을 탐지하지만, "
+            "비밀키 전자서명이나 토스가 발급한 거래 증명은 아니에요."
         ),
         "stored_observations": len(stored),
         "excluded_policy_observations": sum(
@@ -2336,7 +2459,7 @@ def analyze_account_pilot(
     if not matching:
         return {
             **common,
-            "status": "baseline_needed",
+            "status": "invalid" if record_integrity_errors else "baseline_needed",
             "meets_large_allocation_standard": False,
             "current_policy_observations": 0,
             "valid_intervals": 0,
@@ -2377,8 +2500,12 @@ def analyze_account_pilot(
             "latest_cash_flow_time_valued": False,
             "latest_cash_flow_valuation_count": 0,
             "intervals": [],
-            "latest_interval_status": "baseline_needed",
+            "latest_interval_status": (
+                "invalid" if record_integrity_errors else "baseline_needed"
+            ),
             "message": (
+                record_integrity_errors[0]
+                if record_integrity_errors else
                 "토스 계좌의 첫 기준점을 기록하세요. 첫 기록은 수익률이 아니며, 이후 월별 "
                 "평가액과 그 사이의 외부 입·출금을 대조하는 시작점이에요."
             ),
@@ -2387,6 +2514,9 @@ def analyze_account_pilot(
     interval_rows: list[dict[str, Any]] = []
     baseline_errors: list[str] = []
     first_item = matching[0][2]
+    first_integrity = record_integrity_checks[id(first_item)]
+    if first_integrity["error"]:
+        baseline_errors.append(str(first_integrity["error"]))
     if first_item.get("cash_flows_confirmed") is not True:
         baseline_errors.append("첫 기준점의 외부 현금흐름 확인이 필요해요.")
     if first_item.get("external_cash_flows") not in (None, []):
@@ -2417,6 +2547,11 @@ def analyze_account_pilot(
         end_instrument_eligibility = instrument_eligibility_checks[id(end)]
         start_ceiling_snapshot = loss_ceiling_snapshot_checks[id(start)]
         end_ceiling_snapshot = loss_ceiling_snapshot_checks[id(end)]
+        start_integrity = record_integrity_checks[id(start)]
+        end_integrity = record_integrity_checks[id(end)]
+        for integrity in (start_integrity, end_integrity):
+            if integrity["error"]:
+                errors.append(str(integrity["error"]))
         for allocation in (start_allocation, end_allocation):
             if allocation["error"]:
                 errors.append(str(allocation["error"]))
@@ -2798,6 +2933,8 @@ def analyze_account_pilot(
             message = loss_ceiling_snapshot_errors[0]
         elif instrument_eligibility_snapshot_errors:
             message = instrument_eligibility_snapshot_errors[0]
+        elif record_integrity_errors:
+            message = record_integrity_errors[0]
         elif invalid_records:
             message = "저장된 관찰에 시각 형식 오류가 있어요."
         elif future_dated:
@@ -4256,6 +4393,13 @@ def build_account_pilot_loss_guard(
     amendment_integrity_blocked = bool(
         pilot.get("current_policy_loss_amendment_integrity_blocked")
     )
+    record_integrity_error_records = int(
+        pilot.get("record_integrity_error_records") or 0
+    )
+    record_integrity_blocked = bool(
+        pilot.get("record_integrity_required")
+        and record_integrity_error_records > 0
+    )
     drawdown_raw = pilot.get("loss_breach_drawdown_pct")
     ceiling_raw = pilot.get("loss_breach_ceiling_pct")
     try:
@@ -4285,6 +4429,8 @@ def build_account_pilot_loss_guard(
         "current_policy_post_amendment_observation_at": pilot.get(
             "current_policy_post_amendment_observation_at"
         ),
+        "record_integrity_blocked": record_integrity_blocked,
+        "record_integrity_error_records": record_integrity_error_records,
     }
     if active_breach:
         breach_detail = (
@@ -4312,6 +4458,19 @@ def build_account_pilot_loss_guard(
             "message": str(
                 pilot.get("current_policy_loss_amendment_note")
                 or "현재 정책의 손실 계산 정정 뒤 정규 계좌 관찰을 다시 확인해야 해요."
+            ),
+        }
+    if record_integrity_blocked:
+        return {
+            **common,
+            "status": "record_integrity_failed",
+            "within_limit": False,
+            "blocks_amounts": True,
+            "message": (
+                f"저장된 실계좌 관찰 {record_integrity_error_records}건의 서버 기록 "
+                "체크섬이 맞지 않아요. 손상된 기록을 금액 판단에 사용하지 않고, 원본을 "
+                "내보내 확인한 뒤 새 p30 기준점부터 다시 관찰하기 전에는 월 적립·"
+                "리밸런싱 참고금액·신규 진입 비교와 큰 비중 검토를 잠가요."
             ),
         }
     if not pilot or pilot.get("latest_total_value_krw") is None:

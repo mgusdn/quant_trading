@@ -675,7 +675,7 @@ export interface PortfolioAccountAnalysis {
     message: string
   }
   account_pilot_loss_guard?: {
-    status: "pending" | "within_limits" | "over_limits" | "amendment_recheck_required"
+    status: "pending" | "within_limits" | "over_limits" | "amendment_recheck_required" | "record_integrity_failed"
     within_limit: boolean
     blocks_amounts: boolean
     active_policy_status: PortfolioAccountPilot["status"] | null
@@ -687,6 +687,8 @@ export interface PortfolioAccountAnalysis {
     current_policy_loss_amendment_integrity_blocked: boolean
     current_policy_latest_superseded_breach_amended_at: string | null
     current_policy_post_amendment_observation_at: string | null
+    record_integrity_blocked: boolean
+    record_integrity_error_records: number
     message: string
   }
 }
@@ -719,6 +721,8 @@ export interface PortfolioAccountObservationAmendment {
 
 export interface PortfolioAccountObservation {
   schema_version: number
+  record_integrity_version?: number
+  record_sha256?: string
   recorded_at: string
   policy_fingerprint: string
   total_value_krw: number
@@ -793,6 +797,13 @@ export interface PortfolioAccountPilot {
   maximum_target_deviation_pct: number
   large_cash_flow_pct: number
   instrument_eligibility_snapshot_required: boolean
+  record_integrity_required: boolean
+  record_integrity_version: number
+  observation_schema_version: number
+  record_integrity_checked_records: number
+  record_integrity_verified_records: number
+  record_integrity_error_records: number
+  record_integrity_boundary: string
   stored_observations: number
   current_policy_observations: number
   excluded_policy_observations: number

@@ -718,6 +718,18 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology["rebalancing"]["rebalance_scope_after_trigger"] == "all_nonzero_target_gaps"
     assert methodology["rebalancing"]["noncash_reduction_only_after_excess_cash"] is True
     assert methodology["account"]["pilot"]["large_cash_flow_pct"] == 10.0
+    assert methodology["account"]["pilot"]["observation_schema_version"] == 5
+    assert methodology["account"]["pilot"]["observation_integrity"] == {
+        "version": 1,
+        "algorithm": "sha256_canonical_json",
+        "scope": "entire_observation_except_record_sha256",
+        "required_for_current_policy": True,
+        "mismatch_treatment": "invalid_and_block_all_amount_suggestions",
+        "amount_treatment": (
+            "block_contribution_rebalancing_entry_and_large_allocation"
+        ),
+        "checksum_is_signature": False,
+    }
     assert methodology["account"]["pilot"]["subperiod_valuation_supported"] is True
     assert methodology["account"]["pilot"]["large_cash_flow_readiness_treatment"] == (
         "reset_streak_even_when_cash_flow_time_valued"
@@ -929,9 +941,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m38-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c38-")
-    assert pilot_methodology_fingerprint.startswith("pm29-")
+    assert pilot_methodology_fingerprint.startswith("pm30-")
     assert policy_fingerprint.startswith("v38-")
-    assert pilot_fingerprint.startswith("p29-")
+    assert pilot_fingerprint.startswith("p30-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -7025,7 +7037,9 @@ def test_portfolio_account_pilot_excludes_ineligible_instrument_intervals():
     policy_id = f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-eligibility-test"
     target = {"equity": 60, "bond": 25, "gold": 10, "cash": 5}
     common = {
-        "schema_version": 4,
+        "schema_version": portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION,
+        "data_source": "toss_account_query",
         "weights_pct": dict(target), "target_weights_pct": dict(target),
         "max_deviation_pct": 0,
         "declared_loss_ceiling_pct": 20,
@@ -7043,6 +7057,7 @@ def test_portfolio_account_pilot_excludes_ineligible_instrument_intervals():
             "restricted_instruments": [{
                 "symbol": "LEV2", "reason": "공식 레버리지 배수가 2배예요.",
             }],
+            "observation_role": "initial_baseline",
         },
         {
             **common,
@@ -7051,8 +7066,13 @@ def test_portfolio_account_pilot_excludes_ineligible_instrument_intervals():
             "total_value_krw": 9_000_000,
             "instrument_eligibility_within_limit": True,
             "restricted_instruments": [],
+            "observation_role": "monthly_observation",
         },
     ]
+    for observation in observations:
+        observation["record_sha256"] = portfolio.account_observation_record_sha256(
+            observation,
+        )
     result = portfolio.analyze_account_pilot(
         observations, policy_id, required_intervals=1, as_of=date(2026, 2, 1),
     )
@@ -7066,17 +7086,53 @@ def test_portfolio_account_pilot_excludes_ineligible_instrument_intervals():
     assert result["intervals"][0]["start_instrument_eligibility_within_policy"] is False
     assert "구간 시작 계좌에 부적격" in result["message"]
     assert result["latest_instrument_eligibility_within_policy"] is True
+    assert result["record_integrity_checked_records"] == 2
+    assert result["record_integrity_verified_records"] == 2
 
-    missing_snapshot = [{
+    missing_snapshot_item = {
         key: value for key, value in observations[0].items()
-        if key not in {"instrument_eligibility_within_limit", "restricted_instruments"}
-    }]
+        if key not in {
+            "instrument_eligibility_within_limit", "restricted_instruments",
+            "record_sha256",
+        }
+    }
+    missing_snapshot_item["record_sha256"] = (
+        portfolio.account_observation_record_sha256(missing_snapshot_item)
+    )
+    missing_snapshot = [missing_snapshot_item]
     invalid = portfolio.analyze_account_pilot(
         missing_snapshot, policy_id, as_of=date(2026, 1, 1),
     )
     assert invalid["status"] == "invalid"
     assert "상품 적격성 스냅샷" in invalid["message"]
-    print("✅ portfolio 실계좌 파일럿: 부적격 상품 구간은 준수 제외·손실 감시 보존 OK")
+
+    tampered = [dict(observations[0])]
+    tampered[0]["total_value_krw"] = 1
+    integrity_failure = portfolio.analyze_account_pilot(
+        tampered, policy_id, as_of=date(2026, 1, 1),
+    )
+    assert integrity_failure["status"] == "invalid"
+    assert integrity_failure["record_integrity_error_records"] == 1
+    assert "SHA-256" in integrity_failure["message"]
+    integrity_guard = portfolio.build_account_pilot_loss_guard(integrity_failure)
+    assert integrity_guard["status"] == "record_integrity_failed"
+    assert integrity_guard["blocks_amounts"] is True
+
+    fingerprint_tampered = [dict(observations[0])]
+    fingerprint_tampered[0]["policy_fingerprint"] = "p29-disguised-record"
+    fingerprint_failure = portfolio.analyze_account_pilot(
+        fingerprint_tampered, policy_id, as_of=date(2026, 1, 1),
+    )
+    assert fingerprint_failure["status"] == "invalid"
+    assert fingerprint_failure["current_policy_observations"] == 0
+    assert fingerprint_failure["record_integrity_checked_records"] == 1
+    assert fingerprint_failure["record_integrity_error_records"] == 1
+    fingerprint_guard = portfolio.build_account_pilot_loss_guard(
+        fingerprint_failure,
+    )
+    assert fingerprint_guard["status"] == "record_integrity_failed"
+    assert fingerprint_guard["blocks_amounts"] is True
+    print("✅ portfolio 실계좌 파일럿: 부적격 상품 구간 제외·체크섬 손상 금액 차단 OK")
 
 
 

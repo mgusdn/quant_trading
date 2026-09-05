@@ -51,6 +51,22 @@ def append(
         "initial_baseline", "monthly_observation", "restart_baseline", "loss_checkpoint",
     }:
         raise ValueError("관찰 역할이 올바르지 않아요.")
+    from toss import portfolio  # 로컬 앱의 단일 무결성 구현을 저장 경계에서도 사용한다.
+    integrity_required = (
+        policy_fingerprint.startswith(
+            f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
+        )
+        or observation.get("schema_version")
+        == portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION
+        or observation.get("record_integrity_version")
+        == portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
+    )
+    integrity = portfolio.verify_account_observation_record(
+        observation,
+        required=integrity_required,
+    )
+    if not integrity["valid"]:
+        raise ValueError(f"관찰 레코드 무결성을 확인할 수 없어요: {integrity['error']}")
     resolved_path = Path(path)
     with private_json_lock(resolved_path):
         items = load(resolved_path)
@@ -115,6 +131,25 @@ def amend_external_cash_flows(
             raise ValueError("현재 관찰 정책에서 정정할 기록을 하나로 찾을 수 없어요.")
         index = matching_indexes[0]
         original = items[index]
+        from toss import portfolio  # 정상 정정 전에 기존 체크섬부터 검증한다.
+        integrity_required = (
+            target_policy.startswith(
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
+            )
+            or original.get("schema_version")
+            == portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION
+            or original.get("record_integrity_version")
+            == portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
+        )
+        original_integrity = portfolio.verify_account_observation_record(
+            original,
+            required=integrity_required,
+        )
+        if not original_integrity["valid"]:
+            raise ValueError(
+                "손상된 관찰은 입·출금 정정으로 체크섬을 덮어쓸 수 없어요: "
+                + str(original_integrity["error"])
+            )
         previous_flows = original.get("external_cash_flows") or []
         if not isinstance(previous_flows, list):
             raise ValueError("기존 외부 입·출금 목록 형식이 올바르지 않아요.")
@@ -139,6 +174,10 @@ def amend_external_cash_flows(
                 },
             ],
         }
+        if original_integrity["required"]:
+            updated["record_sha256"] = portfolio.account_observation_record_sha256(
+                updated,
+            )
         items[index] = updated
         save(items, resolved_path)
         return items, updated

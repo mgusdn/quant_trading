@@ -600,6 +600,45 @@ def test_portfolio_observation_store_is_private_and_never_overwrites_same_month(
             assert "다른 입·출금" in str(exc)
         else:
             raise AssertionError("같은 값으로 감사이력을 부풀리면 안 됩니다.")
+        integrity_path = Path(tmpdir) / "portfolio_observations_integrity.json"
+        signed = _signed_pilot_observation({
+            "recorded_at": "2026-09-01T09:00:00+09:00",
+            "policy_fingerprint": "p30-integrity-store-test",
+            "total_value_krw": 10_000_000,
+            "external_cash_flows": [],
+        }, role="monthly_observation")
+        portfolio_observation_store.append(signed, path=integrity_path)
+        tampered = {
+            **signed,
+            "recorded_at": "2026-10-01T09:00:00+09:00",
+            "total_value_krw": 9_000_000,
+        }
+        try:
+            portfolio_observation_store.append(tampered, path=integrity_path)
+        except ValueError as exc:
+            assert "SHA-256" in str(exc)
+        else:
+            raise AssertionError("손상된 p30 관찰을 저장하면 안 됩니다.")
+        disguised = {
+            **signed,
+            "recorded_at": "2026-10-01T09:00:00+09:00",
+            "policy_fingerprint": "p29-disguised-store-record",
+        }
+        try:
+            portfolio_observation_store.append(disguised, path=integrity_path)
+        except ValueError as exc:
+            assert "SHA-256" in str(exc)
+        else:
+            raise AssertionError("p30 스키마의 정책 지문 손상을 저장하면 안 됩니다.")
+        _, signed_amended = portfolio_observation_store.amend_external_cash_flows(
+            signed["recorded_at"], signed["policy_fingerprint"],
+            [{"occurred_on": "2026-09-01", "amount_krw": 100_000}],
+            "누락 입금 추가", "2026-09-02T10:00:00+09:00", path=integrity_path,
+        )
+        assert portfolio.verify_account_observation_record(
+            signed_amended, required=True,
+        )["valid"] is True
+        assert signed_amended["record_sha256"] != signed["record_sha256"]
         capacity_path = Path(tmpdir) / "portfolio_observations_capacity.json"
         kept = [
             {
@@ -1243,6 +1282,20 @@ def _portfolio_market_signal_source(rows):
     }
 
 
+def _signed_pilot_observation(
+    observation: dict, *, role: str,
+) -> dict:
+    signed = {
+        **observation,
+        "schema_version": portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION,
+        "record_integrity_version": portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION,
+        "data_source": "toss_account_query",
+        "observation_role": role,
+    }
+    signed["record_sha256"] = portfolio.account_observation_record_sha256(signed)
+    return signed
+
+
 def _official_holdings(payload):
     """테스트 보유자산을 토스 공식 평가액·손익 합계 형식으로 보강한다."""
     totals = {"krw": 0.0, "usd": 0.0}
@@ -1364,7 +1417,11 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert "첫 기록은 손실 체크포인트가 아니라" in checkpoint_without_baseline.json()["detail"]
     assert spoofed_ceiling.status_code == 422
     body = baseline.json()
-    assert body["observation"]["schema_version"] == 4
+    assert body["observation"]["schema_version"] == 5
+    assert body["observation"]["record_integrity_version"] == 1
+    assert portfolio.verify_account_observation_record(
+        body["observation"], required=True,
+    )["valid"] is True
     assert body["observation"]["total_value_krw"] == 10_000_000
     assert body["observation"]["values_krw"] == {
         "equity": 8_000_000, "bond": 1_000_000, "gold": 500_000, "cash": 500_000,
@@ -1385,6 +1442,9 @@ def test_portfolio_account_observation_records_server_valued_baseline_without_or
     assert body["account_pilot"]["latest_allocation_within_policy"] is True
     assert body["account_pilot"]["latest_instrument_eligibility_within_policy"] is True
     assert body["account_pilot"]["current_policy_observations"] == 1
+    assert body["account_pilot"]["record_integrity_checked_records"] == 1
+    assert body["account_pilot"]["record_integrity_verified_records"] == 1
+    assert body["account_pilot"]["record_integrity_error_records"] == 0
     assert body["account_pilot"]["cumulative_return_pct"] is None
     assert listed.status_code == 200 and len(listed.json()["items"]) == 1
     assert zero_flow.status_code == 400
@@ -1473,7 +1533,7 @@ def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
     target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
     baseline_on = date.today() - timedelta(days=10)
-    observations = [{
+    observations = [_signed_pilot_observation({
         "schema_version": 3,
         "recorded_at": f"{baseline_on.isoformat()}T09:00:00+09:00",
         "policy_fingerprint": pilot_fingerprint,
@@ -1493,8 +1553,7 @@ def test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders
         "cash_flows_confirmed": True,
         "external_cash_flows": [],
         "data_source": "toss_account_query",
-        "observation_role": "initial_baseline",
-    }]
+    }, role="initial_baseline")]
 
     def append_observation(value):
         observations.append(value)
@@ -1562,7 +1621,7 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
     target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
     baseline_on = date.today() - timedelta(days=30)
-    observations = [{
+    observations = [_signed_pilot_observation({
         "schema_version": 1,
         "recorded_at": f"{baseline_on.isoformat()}T09:00:00+09:00",
         "policy_fingerprint": pilot_fingerprint,
@@ -1580,7 +1639,7 @@ def test_portfolio_cash_flow_valuation_links_large_flow_without_orders():
         "effective_loss_ceiling_pct": 20,
         "cash_flows_confirmed": True,
         "external_cash_flows": [], "data_source": "toss_account_query",
-    }]
+    }, role="initial_baseline")]
     valuations: list[dict] = []
 
     def append_observation(value):
@@ -1760,7 +1819,7 @@ def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
     pilot_fingerprint = portfolio.account_pilot_policy_fingerprint(profile, level)
     target = {"equity": 80, "bond": 10, "gold": 5, "cash": 5}
     old_on = date.today() - timedelta(days=60)
-    observations = [{
+    observations = [_signed_pilot_observation({
         "schema_version": 2,
         "recorded_at": f"{old_on.isoformat()}T09:00:00+09:00",
         "policy_fingerprint": pilot_fingerprint,
@@ -1773,10 +1832,12 @@ def test_portfolio_account_observation_recovers_stale_gap_as_new_baseline():
         "max_deviation_pct": 0,
         "instrument_eligibility_within_limit": True,
         "restricted_instruments": [],
+        "declared_loss_ceiling_pct": None,
+        "loss_budget_ceiling_pct": 20,
+        "effective_loss_ceiling_pct": 20,
         "cash_flows_confirmed": True,
         "external_cash_flows": [], "data_source": "toss_account_query",
-        "observation_role": "initial_baseline",
-    }]
+    }, role="initial_baseline")]
 
     def append_observation(value):
         observations.append(value)
@@ -1854,7 +1915,7 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
     start_on = end_on - timedelta(days=30)
     flow_on = start_on + timedelta(days=15)
     stored = [
-        {
+        _signed_pilot_observation({
             "schema_version": 1,
             "recorded_at": f"{start_on.isoformat()}T09:00:00+09:00",
             "policy_fingerprint": pilot_fingerprint,
@@ -1863,10 +1924,13 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
             "max_deviation_pct": 0,
             "instrument_eligibility_within_limit": True,
             "restricted_instruments": [],
+            "declared_loss_ceiling_pct": None,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 20,
             "cash_flows_confirmed": True,
             "external_cash_flows": [], "note": "기준점", "data_source": "toss_account_query",
-        },
-        {
+        }, role="initial_baseline"),
+        _signed_pilot_observation({
             "schema_version": 1,
             "recorded_at": f"{end_on.isoformat()}T09:00:00+09:00",
             "policy_fingerprint": pilot_fingerprint,
@@ -1875,12 +1939,15 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
             "max_deviation_pct": 0,
             "instrument_eligibility_within_limit": True,
             "restricted_instruments": [],
+            "declared_loss_ceiling_pct": None,
+            "loss_budget_ceiling_pct": 20,
+            "effective_loss_ceiling_pct": 20,
             "cash_flows_confirmed": True,
             "external_cash_flows": [{
                 "occurred_on": flow_on.isoformat(), "amount_krw": 100_000,
             }],
             "note": "월 관찰", "data_source": "toss_account_query",
-        },
+        }, role="monthly_observation"),
     ]
 
     def load_observations():
@@ -1901,6 +1968,9 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
                 "replacement_external_cash_flows": flows,
             }],
         }
+        updated["record_sha256"] = portfolio.account_observation_record_sha256(
+            updated,
+        )
         stored[index] = updated
         return list(stored), updated
 
@@ -1949,6 +2019,18 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
                 "reason": "범위 밖 날짜",
             },
         )
+        stored[1]["total_value_krw"] = 1
+        damaged = client.post(
+            "/api/portfolio-account-observation-correction",
+            json={
+                "recorded_at": stored[1]["recorded_at"],
+                "cash_flows_confirmed": True,
+                "external_cash_flows": [{
+                    "occurred_on": flow_on.isoformat(), "amount_krw": 300_000,
+                }],
+                "reason": "손상 기록 덮어쓰기 시도",
+            },
+        )
 
     assert corrected.status_code == 200, corrected.text
     body = corrected.json()
@@ -1959,6 +2041,8 @@ def test_portfolio_account_observation_correction_only_amends_confirmed_cash_flo
     assert body["account_pilot"]["latest_amendment_count"] == 1
     assert invalid.status_code == 400
     assert "이전 관찰일 다음" in invalid.json()["detail"]
+    assert damaged.status_code == 400
+    assert "새 체크섬을 덮어쓸 수 없어요" in damaged.json()["detail"]
     assert amend.call_count == 1
     get_client.assert_not_called()
     create_order.assert_not_called()
@@ -2003,7 +2087,7 @@ def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
             "data_source": "toss_account_query",
             "observation_role": "loss_checkpoint",
         },
-        {
+        _signed_pilot_observation({
             "schema_version": 3,
             "recorded_at": f"{date.today().isoformat()}T09:00:00+09:00",
             "policy_fingerprint": current_fingerprint,
@@ -2016,7 +2100,7 @@ def test_prior_policy_loss_warning_can_be_cash_flow_corrected_with_audit():
             "cash_flows_confirmed": True,
             "external_cash_flows": [],
             "data_source": "toss_account_query",
-        },
+        }, role="initial_baseline"),
     ]
     before = portfolio.summarize_prior_account_loss_experience(
         stored, current_fingerprint,
@@ -2112,7 +2196,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         asset: float(weight)
         for asset, weight in portfolio.BASE_ALLOCATIONS[level].items()
     }
-    current_observation = {
+    current_observation = _signed_pilot_observation({
         "schema_version": 4,
         "recorded_at": f"{date.today().isoformat()}T09:00:00+09:00",
         "policy_fingerprint": pilot_fingerprint,
@@ -2129,13 +2213,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         "external_cash_flows": [],
         "note": "감사 기준점",
         "data_source": "toss_account_query",
-        "amendment_history": [{
-            "amended_at": f"{date.today().isoformat()}T10:00:00+09:00",
-            "reason": "입출금 없음 재확인",
-            "previous_external_cash_flows": [],
-            "replacement_external_cash_flows": [],
-        }],
-    }
+    }, role="initial_baseline")
     prior_fingerprint = "p15-export-prior-loss"
     prior_target = dict(target)
     observations = [
@@ -2215,7 +2293,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm29-")
+    assert body["methodology_fingerprint"].startswith("pm30-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"
@@ -2227,7 +2305,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         body["account_pilot"]["prior_policy_loss_experience_effect"]
         == "warning_only_not_current_policy_performance"
     )
-    assert body["account_pilot"]["latest_amendment_count"] == 1
+    assert body["account_pilot"]["latest_amendment_count"] == 0
     assert len(body["account_pilot"]["pending_cash_flow_valuations"]) == 1
     assert body["import_supported"] is False
     assert "다시 가져오거나" in body["boundary"]
@@ -4046,6 +4124,41 @@ def test_portfolio_plan_large_allocation_gate_opens_only_after_four_compliant_re
     assert "정규 계좌 관찰" in corrected_loss_body["contribution_plan"]["reason"]
     assert corrected_loss_body["large_allocation_readiness"]["status"] == "blocked"
     assert corrected_loss_body["entry_plan_comparison"]["status"] == "locked"
+    create_order.assert_not_called()
+
+    damaged_record_pilot = {
+        **sufficient_account_pilot,
+        "current_policy_loss_breach": False,
+        "record_integrity_required": True,
+        "record_integrity_error_records": 1,
+    }
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_evidence_store, "load", return_value=evidence), \
+         mock.patch.object(
+             appmod, "_account_pilot_analysis", return_value=damaged_record_pilot,
+         ), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(portfolio, "next_quarterly_review", return_value={
+             "last_reviewed_at": "2026-07-01", "next_review_date": "2026-10-01",
+             "is_due": False,
+         }), \
+         mock.patch.object(order, "create_market_order") as create_order:
+        damaged_record_response = TestClient(appmod.app).get(
+            "/api/portfolio-plan", params={"include_account": False},
+        )
+    assert damaged_record_response.status_code == 200, damaged_record_response.text
+    damaged_record_body = damaged_record_response.json()
+    assert damaged_record_body["account"] is None
+    assert (
+        damaged_record_body["account_pilot_loss_guard"]["status"]
+        == "record_integrity_failed"
+    )
+    assert damaged_record_body["contribution_plan"]["status"] == "blocked"
+    assert sum(
+        damaged_record_body["contribution_plan"]["allocations_krw"].values()
+    ) == 0
+    assert damaged_record_body["large_allocation_readiness"]["status"] == "blocked"
+    assert damaged_record_body["entry_plan_comparison"]["status"] == "locked"
     create_order.assert_not_called()
 
     with mock.patch.object(portfolio_store, "load", return_value=cash_limited_profile), \

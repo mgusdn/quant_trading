@@ -2341,6 +2341,23 @@ export function PortfolioPage() {
                     <span style={{ width: `${Math.min(plan.account_pilot.current_interval_streak / plan.account_pilot.required_intervals * 100, 100)}%` }} />
                   </div>
                   <p>{plan.account_pilot.message}</p>
+                  <div className={`surface-note ${
+                    plan.account_pilot.record_integrity_error_records > 0
+                      ? "warning-note" : ""
+                  }`} style={{ marginTop: 8 }}>
+                    <span className="surface-note-dot" />
+                    <span>
+                      <strong>서버 관찰 체크섬:</strong>{" "}
+                      {plan.account_pilot.record_integrity_verified_records}/
+                      {plan.account_pilot.record_integrity_checked_records}건 확인
+                      {plan.account_pilot.record_integrity_error_records > 0
+                        ? ` · 불일치 ${plan.account_pilot.record_integrity_error_records}건`
+                        : ""}
+                      <small style={{ display: "block", marginTop: 4 }}>
+                        {plan.account_pilot.record_integrity_boundary}
+                      </small>
+                    </span>
+                  </div>
                   {plan.account_pilot.latest_recorded_at && (
                     <small className="hint">
                       마지막 {plan.account_pilot.latest_recorded_at.slice(0, 10)}

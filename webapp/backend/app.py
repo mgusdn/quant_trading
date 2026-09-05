@@ -1853,7 +1853,10 @@ def api_portfolio_account_observation(
         instrument_guard = account_analysis.get("instrument_eligibility_guard") or {}
         restricted_instruments = instrument_guard.get("restricted_holdings") or []
         observation = {
-            "schema_version": 4,
+            "schema_version": portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION,
+            "record_integrity_version": (
+                portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
+            ),
             "recorded_at": datetime.now(timezone.utc).astimezone().isoformat(),
             "policy_fingerprint": policy_fingerprint,
             "total_value_krw": int(round(total_value)),
@@ -1884,6 +1887,9 @@ def api_portfolio_account_observation(
                 "monthly_observation"
             ),
         }
+        observation["record_sha256"] = portfolio.account_observation_record_sha256(
+            observation,
+        )
         candidate_analysis = portfolio.analyze_account_pilot(
             [*stored, observation], policy_fingerprint,
             declared_loss_ceiling_pct=_account_pilot_loss_ceiling(saved),
@@ -1898,6 +1904,9 @@ def api_portfolio_account_observation(
             raise ValueError(candidate_analysis["message"])
         if candidate_analysis["latest_interval_status"] == "gap_restart":
             observation["observation_role"] = "restart_baseline"
+            observation["record_sha256"] = (
+                portfolio.account_observation_record_sha256(observation)
+            )
         items = portfolio_observation_store.append(observation)
         return {
             "observation": observation,
@@ -1960,13 +1969,47 @@ def api_portfolio_account_observation_correction(
         if ordered and ordered[0] is targets[0] and external_cash_flows:
             raise ValueError("첫 기준점에는 이전 성과 구간이 없어 외부 입·출금을 넣을 수 없어요.")
 
+        target_integrity_required = (
+            target_policy_fingerprint.startswith(
+                f"p{portfolio.ACCOUNT_PILOT_POLICY_VERSION}-"
+            )
+            or targets[0].get("schema_version")
+            == portfolio.ACCOUNT_OBSERVATION_SCHEMA_VERSION
+            or targets[0].get("record_integrity_version")
+            == portfolio.ACCOUNT_OBSERVATION_INTEGRITY_VERSION
+        )
+        target_integrity = portfolio.verify_account_observation_record(
+            targets[0], required=target_integrity_required,
+        )
+        if not target_integrity["valid"]:
+            raise ValueError(
+                "손상된 관찰은 입·출금 정정으로 새 체크섬을 덮어쓸 수 없어요: "
+                + str(target_integrity["error"])
+            )
+        amended_at = datetime.now(timezone.utc).astimezone().isoformat()
+        amendment_entry = {
+            "amended_at": amended_at,
+            "reason": str(payload["reason"]).strip(),
+            "previous_external_cash_flows": targets[0].get(
+                "external_cash_flows"
+            ) or [],
+            "replacement_external_cash_flows": external_cash_flows,
+        }
+        candidate_target = {
+            **targets[0],
+            "cash_flows_confirmed": True,
+            "external_cash_flows": external_cash_flows,
+            "amendment_history": [
+                *(targets[0].get("amendment_history") or []),
+                amendment_entry,
+            ],
+        }
+        if target_integrity["required"]:
+            candidate_target["record_sha256"] = (
+                portfolio.account_observation_record_sha256(candidate_target)
+            )
         candidate_items = [
-            {
-                **item,
-                "cash_flows_confirmed": True,
-                "external_cash_flows": external_cash_flows,
-            }
-            if item is targets[0] else item
+            candidate_target if item is targets[0] else item
             for item in stored
         ]
         candidate_analysis = portfolio.analyze_account_pilot(
@@ -1999,7 +2042,6 @@ def api_portfolio_account_observation_correction(
                     str((target_interval or {}).get("error") or "정정한 입·출금 구간이 올바르지 않아요.")
                 )
 
-        amended_at = datetime.now(timezone.utc).astimezone().isoformat()
         items, observation = portfolio_observation_store.amend_external_cash_flows(
             target_recorded_at,
             target_policy_fingerprint,
