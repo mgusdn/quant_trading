@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 RISK_LEVELS = ("defensive", "moderate", "aggressive")
 ASSET_CLASSES = ("equity", "bond", "gold", "cash")
-OPERATING_POLICY_VERSION = 27
+OPERATING_POLICY_VERSION = 28
 GOAL_COST_STRESS_PCT = 1.0
 GOAL_COST_HEADROOM_CAP_PCT = 20.0
 DEFAULT_ADDITIONAL_ANNUAL_COST_PCT = 1.0
@@ -51,7 +51,8 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 26
+ACCOUNT_PILOT_POLICY_VERSION = 27
+UNREGISTERED_FUND_LIMIT_PCT = 10.0
 NON_BLOCKING_TRANSIENT_WARNING_TYPES = frozenset({
     "VI_STATIC", "VI_DYNAMIC", "VI_STATIC_AND_DYNAMIC",
 })
@@ -949,8 +950,10 @@ def account_pilot_methodology() -> dict[str, Any]:
         ),
         "missing_security_type_treatment": "unclassified_and_blocked",
         "instrument_eligibility": (
-            "active_non_suspended_non_liquidation_unleveraged_and_no_blocking_warning_required"
+            "active_non_suspended_non_liquidation_unleveraged_no_blocking_warning_and_"
+            "registered_or_satellite_unregistered_fund_required"
         ),
+        "unregistered_fund_limit_pct": UNREGISTERED_FUND_LIMIT_PCT,
         "blocking_active_warning_policy": "all_except_transient_vi",
         "ineligible_instrument_observation_treatment": "retain_loss_observations_but_block_amounts",
         "instrument_eligibility_snapshot_required_per_observation": True,
@@ -1113,8 +1116,10 @@ def operating_policy_methodology() -> dict[str, Any]:
                 ),
                 "missing_security_type_treatment": "unclassified_and_blocked",
                 "instrument_eligibility": (
-                    "active_non_suspended_non_liquidation_unleveraged_and_no_blocking_warning_required"
+                    "active_non_suspended_non_liquidation_unleveraged_no_blocking_warning_and_"
+                    "registered_or_satellite_unregistered_fund_required"
                 ),
+                "unregistered_fund_limit_pct": UNREGISTERED_FUND_LIMIT_PCT,
                 "blocking_active_warning_policy": "all_except_transient_vi",
                 "ineligible_instrument_observation_treatment": (
                     "retain_loss_observations_but_block_amounts"
@@ -7964,6 +7969,58 @@ def analyze_account(
         "message": reconciliation_message,
     }
 
+    if buying_power_usd and exchange_rate is None:
+        warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
+        account_complete = False
+    else:
+        account_complete = (
+            not excluded_symbols
+            and not valuation_incomplete_symbols
+            and reconciliation_within_tolerance
+        )
+    cash_value = buying_power_krw + buying_power_usd * float(exchange_rate or 0.0)
+    cash_equivalent_holdings = values["cash"]
+    buying_power_cash = cash_value
+    values["cash"] += cash_value
+    total_value = total_known + cash_value
+
+    if require_security_metadata and total_value > 0:
+        for position in positions_by_symbol.values():
+            security_type = str(position["security_type"] or "").upper()
+            if (
+                security_type not in {"ETF", "FOREIGN_ETF", "ETN"}
+                or position["symbol"] in INSTRUMENT_ASSET_CLASS
+            ):
+                continue
+            portfolio_pct = position["value_krw"] / total_value * 100
+            if portfolio_pct <= UNREGISTERED_FUND_LIMIT_PCT + 1e-9:
+                continue
+            symbol = str(position["symbol"])
+            if symbol in restricted_by_symbol:
+                continue
+            reference = security_types.get(symbol)
+            reference = reference if isinstance(reference, dict) else {}
+            restricted_by_symbol[symbol] = {
+                "symbol": symbol,
+                "name": position.get("name"),
+                "security_type": security_type,
+                "status": str(reference.get("status") or "").upper() or None,
+                "market": str(reference.get("market") or "").upper() or None,
+                "leverage_factor": (
+                    float(reference["leverage_factor"])
+                    if reference.get("leverage_factor") is not None else None
+                ),
+                "active_warning_types": list(
+                    reference.get("active_warning_types") or []
+                ),
+                "portfolio_pct": round(portfolio_pct, 6),
+                "reason": (
+                    f"검증 레지스트리에 없는 ETF·ETN 비중이 {portfolio_pct:.1f}%로 "
+                    f"위성 한도 {UNREGISTERED_FUND_LIMIT_PCT:g}%를 넘지만 상품 내부 분산 "
+                    "품질을 확인할 근거가 없어요."
+                ),
+            }
+
     restricted_holdings = sorted(
         restricted_by_symbol.values(), key=lambda row: row["symbol"],
     )
@@ -7993,26 +8050,12 @@ def analyze_account(
             "within_limit": True,
             "restricted_holdings": [],
             "message": (
-                "현재 공식 종목정보에서 상장·거래 상태, 국내 활성 매수 유의사항과 "
-                "ETF·ETN 레버리지 배수를 확인했어요. "
-                "미국 종목의 장중 일시 거래중단은 이 정보만으로 확인할 수 없어요."
+                "현재 공식 종목정보에서 상장·거래 상태, 국내 활성 매수 유의사항, "
+                "ETF·ETN 레버리지 배수와 미등록 펀드 위성 한도를 확인했어요. "
+                "미국 종목의 장중 일시 거래중단과 ETF 내부 분산 변화는 이 정보만으로 "
+                "확인할 수 없어요."
             ),
         }
-
-    if buying_power_usd and exchange_rate is None:
-        warnings.append("달러 매수가능금액은 환율을 알 수 없어 계좌 분석에서 제외했어요.")
-        account_complete = False
-    else:
-        account_complete = (
-            not excluded_symbols
-            and not valuation_incomplete_symbols
-            and reconciliation_within_tolerance
-        )
-    cash_value = buying_power_krw + buying_power_usd * float(exchange_rate or 0.0)
-    cash_equivalent_holdings = values["cash"]
-    buying_power_cash = cash_value
-    values["cash"] += cash_value
-    total_value = total_known + cash_value
 
     concentrated_positions: list[dict[str, Any]] = []
     for position in positions_by_symbol.values():

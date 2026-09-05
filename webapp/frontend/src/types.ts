@@ -531,6 +531,7 @@ export interface PortfolioAccountAnalysis {
       market?: string | null
       leverage_factor?: number | null
       active_warning_types?: string[]
+      portfolio_pct?: number
       reason: string
     }>
     message: string

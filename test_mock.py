@@ -808,8 +808,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert (
         methodology["account"]["classification"]["instrument_eligibility"]
-        == "active_non_suspended_non_liquidation_unleveraged_and_no_blocking_warning_required"
+        == (
+            "active_non_suspended_non_liquidation_unleveraged_no_blocking_warning_and_"
+            "registered_or_satellite_unregistered_fund_required"
+        )
     )
+    assert methodology["account"]["classification"]["unregistered_fund_limit_pct"] == 10
     assert (
         methodology["account"]["pilot"]["ineligible_instrument_observation_treatment"]
         == "retain_loss_observations_but_block_amounts"
@@ -860,12 +864,12 @@ def test_portfolio_contribution_policy_and_adherence_history():
     )
     assert methodology["historical_evidence"]["profile_binding_schema_version"] == 1
     assert methodology["historical_evidence"]["profile_evidence_revision_match_required"] is True
-    assert methodology_fingerprint.startswith("m27-")
+    assert methodology_fingerprint.startswith("m28-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
-    assert core_methodology_fingerprint.startswith("c27-")
-    assert pilot_methodology_fingerprint.startswith("pm26-")
-    assert policy_fingerprint.startswith("v27-")
-    assert pilot_fingerprint.startswith("p26-")
+    assert core_methodology_fingerprint.startswith("c28-")
+    assert pilot_methodology_fingerprint.startswith("pm27-")
+    assert policy_fingerprint.startswith("v28-")
+    assert pilot_fingerprint.startswith("p27-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -2991,6 +2995,39 @@ def test_portfolio_account_classification_threshold_and_safety_blocks():
     )
     assert eligible["instrument_eligibility_guard"]["status"] == "within_limit"
     assert eligible["actionable"] is True
+
+    unregistered_fund_reference = {
+        "THEME": _security_reference(
+            "ETF", market_name="KOSPI", leverage_factor="1",
+        ),
+    }
+    over_satellite_limit = portfolio.analyze_account(
+        [{"symbol": "THEME", "quantity": "9", "lastPrice": "10", "currency": "KRW"}],
+        10, 0, None,
+        {"equity": 90.0, "bond": 0.0, "gold": 0.0, "cash": 10.0},
+        security_types=unregistered_fund_reference,
+        classification_overrides={"THEME": "equity"},
+        require_security_metadata=True,
+    )
+    assert over_satellite_limit["instrument_eligibility_guard"]["status"] == "blocked"
+    restricted_fund = over_satellite_limit["instrument_eligibility_guard"][
+        "restricted_holdings"
+    ][0]
+    assert restricted_fund["symbol"] == "THEME"
+    assert restricted_fund["portfolio_pct"] == 90
+    assert over_satellite_limit["actionable"] is False
+    assert over_satellite_limit["suggestions"] == []
+
+    satellite_boundary = portfolio.analyze_account(
+        [{"symbol": "THEME", "quantity": "1", "lastPrice": "10", "currency": "KRW"}],
+        90, 0, None,
+        {"equity": 10.0, "bond": 0.0, "gold": 0.0, "cash": 90.0},
+        security_types=unregistered_fund_reference,
+        classification_overrides={"THEME": "equity"},
+        require_security_metadata=True,
+    )
+    assert satellite_boundary["instrument_eligibility_guard"]["status"] == "within_limit"
+    assert satellite_boundary["actionable"] is True
 
     investment_warning = portfolio.analyze_account(
         [{"symbol": "WARN", "quantity": "1", "lastPrice": "100", "currency": "KRW"}],
@@ -6428,7 +6465,7 @@ def test_portfolio_account_pilot_separates_cash_flows_and_policy_periods():
     assert "공백이나 비중 이탈은 이 위반을 지우지 않" in persistent_loss["message"]
 
     prior_policy_id = "p15-prior-loss-policy"
-    current_policy_id = "p26-current-policy"
+    current_policy_id = "p27-current-policy"
     prior_loss_history = [
         {
             **historical_ceiling_observations[0],
