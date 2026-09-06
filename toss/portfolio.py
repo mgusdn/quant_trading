@@ -52,7 +52,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 34
+ACCOUNT_PILOT_POLICY_VERSION = 35
 ACCOUNT_OBSERVATION_SCHEMA_VERSION = 5
 ACCOUNT_OBSERVATION_INTEGRITY_VERSION = 1
 ACCOUNT_OBSERVATION_FILE_SCHEMA_VERSION = 1
@@ -1652,6 +1652,8 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
         "methodology_fingerprint": account_pilot_methodology_fingerprint(),
         "risk_level": risk_level,
         "evidence_revision": evidence_revision,
+        "base_allocation": BASE_ALLOCATIONS[risk_level],
+        "market_tilts": REGIME_TILTS,
         "registered_instruments": {
             str(item["symbol"]).upper(): str(item["asset_class"])
             for item in sorted(INSTRUMENTS, key=lambda row: str(row["symbol"]).upper())

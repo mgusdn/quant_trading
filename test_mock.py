@@ -1073,9 +1073,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m42-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c42-")
-    assert pilot_methodology_fingerprint.startswith("pm34-")
+    assert pilot_methodology_fingerprint.startswith("pm35-")
     assert policy_fingerprint.startswith("v42-")
-    assert pilot_fingerprint.startswith("p34-")
+    assert pilot_fingerprint.startswith("p35-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -1124,6 +1124,30 @@ def test_portfolio_contribution_policy_and_adherence_history():
             raise AssertionError("잘못된 증거 개정 번호는 거부해야 해요")
         except ValueError as error:
             assert "증거 개정 번호" in str(error)
+    with mock.patch.object(
+        portfolio, "BASE_ALLOCATIONS",
+        {**portfolio.BASE_ALLOCATIONS, "moderate": {
+            **portfolio.BASE_ALLOCATIONS["moderate"], "equity": (
+                portfolio.BASE_ALLOCATIONS["moderate"]["equity"] + 1
+            ),
+            "bond": portfolio.BASE_ALLOCATIONS["moderate"]["bond"] - 1,
+        }},
+    ):
+        assert portfolio.account_pilot_policy_fingerprint(
+            profile, "moderate",
+        ) != pilot_fingerprint
+    with mock.patch.object(
+        portfolio, "REGIME_TILTS",
+        {**portfolio.REGIME_TILTS, "neutral": {
+            **portfolio.REGIME_TILTS["neutral"], "equity": (
+                portfolio.REGIME_TILTS["neutral"]["equity"] + 1
+            ),
+            "bond": portfolio.REGIME_TILTS["neutral"]["bond"] - 1,
+        }},
+    ):
+        assert portfolio.account_pilot_policy_fingerprint(
+            profile, "moderate",
+        ) != pilot_fingerprint
     assert portfolio.operating_policy_fingerprint(
         {**profile, "max_loss_budget_krw": 2_500_000}, "moderate",
     ) != policy_fingerprint
