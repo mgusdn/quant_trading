@@ -2741,7 +2741,7 @@ def test_portfolio_account_observations_export_is_read_only_and_reproducible():
         portfolio.account_cash_flow_valuations_fingerprint(cash_flow_valuations)
     )
     assert body["current_policy_fingerprint"] == pilot_fingerprint
-    assert body["methodology_fingerprint"].startswith("pm33-")
+    assert body["methodology_fingerprint"].startswith("pm34-")
     assert body["methodology"] == portfolio.account_pilot_methodology()
     assert body["account_pilot"]["current_policy_observations"] == 1
     assert body["account_pilot"]["status"] == "observing"

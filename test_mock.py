@@ -1073,9 +1073,9 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert methodology_fingerprint.startswith("m42-")
     assert len(methodology_fingerprint.split("-", 1)[1]) == 64
     assert core_methodology_fingerprint.startswith("c42-")
-    assert pilot_methodology_fingerprint.startswith("pm33-")
+    assert pilot_methodology_fingerprint.startswith("pm34-")
     assert policy_fingerprint.startswith("v42-")
-    assert pilot_fingerprint.startswith("p33-")
+    assert pilot_fingerprint.startswith("p34-")
     assert len(pilot_fingerprint.split("-", 1)[1]) == 64
     policy = portfolio.build_operating_policy(profile, "moderate")
     assert policy["policy_version"] == portfolio.OPERATING_POLICY_VERSION
@@ -1113,6 +1113,17 @@ def test_portfolio_contribution_policy_and_adherence_history():
     assert portfolio.account_pilot_policy_fingerprint(
         {**profile, "classification_overrides": {"CUSTOM": "equity"}}, "moderate",
     ) != pilot_fingerprint
+    assert portfolio.account_pilot_policy_fingerprint(
+        {**profile, "evidence_revision": 1}, "moderate",
+    ) != pilot_fingerprint
+    for invalid_revision in (-1, True, "1"):
+        try:
+            portfolio.account_pilot_policy_fingerprint(
+                {**profile, "evidence_revision": invalid_revision}, "moderate",
+            )
+            raise AssertionError("잘못된 증거 개정 번호는 거부해야 해요")
+        except ValueError as error:
+            assert "증거 개정 번호" in str(error)
     assert portfolio.operating_policy_fingerprint(
         {**profile, "max_loss_budget_krw": 2_500_000}, "moderate",
     ) != policy_fingerprint

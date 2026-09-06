@@ -52,7 +52,7 @@ ACCOUNT_PILOT_MIN_INTERVAL_DAYS = 20
 ACCOUNT_PILOT_MAX_INTERVAL_DAYS = 45
 ACCOUNT_PILOT_LARGE_CASH_FLOW_PCT = 10.0
 ACCOUNT_VALUE_RECONCILIATION_TOLERANCE_PCT = 0.01
-ACCOUNT_PILOT_POLICY_VERSION = 33
+ACCOUNT_PILOT_POLICY_VERSION = 34
 ACCOUNT_OBSERVATION_SCHEMA_VERSION = 5
 ACCOUNT_OBSERVATION_INTEGRITY_VERSION = 1
 ACCOUNT_OBSERVATION_FILE_SCHEMA_VERSION = 1
@@ -1644,10 +1644,14 @@ def account_pilot_policy_fingerprint(profile: dict[str, Any], risk_level: str) -
     overrides = profile.get("classification_overrides") or {}
     if not isinstance(overrides, dict):
         raise ValueError("자산군 분류 수정값이 올바르지 않아요.")
+    evidence_revision = profile.get("evidence_revision", 0)
+    if type(evidence_revision) is not int or evidence_revision < 0:
+        raise ValueError("총수익 증거 개정 번호가 올바르지 않아요.")
     canonical = {
         "pilot_policy_version": ACCOUNT_PILOT_POLICY_VERSION,
         "methodology_fingerprint": account_pilot_methodology_fingerprint(),
         "risk_level": risk_level,
+        "evidence_revision": evidence_revision,
         "registered_instruments": {
             str(item["symbol"]).upper(): str(item["asset_class"])
             for item in sorted(INSTRUMENTS, key=lambda row: str(row["symbol"]).upper())
