@@ -1723,6 +1723,9 @@ def _read_complete_portfolio_account(
     """주문 없이 토스 보유자산·현금·환율을 같은 시점의 원화 평가액으로 집계한다."""
     if not _holdings_api_scope_confirmed(saved):
         raise ValueError(portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE)
+    instrument_registry_guard = portfolio.assess_instrument_registry()
+    if not instrument_registry_guard["is_current"]:
+        raise ValueError(instrument_registry_guard["message"])
     client = get_client()
     holdings = account.get_holdings(client)
     buying_krw = order.get_buying_power(client, "KRW")

@@ -1828,6 +1828,32 @@ def test_portfolio_account_observation_requires_recent_holdings_api_scope_confir
     print("✅ 실계좌 관찰: 보유자산 API 미포함 상품 확인이 재무상태 재확인 주기를 넘기면 함께 만료 OK")
 
 
+def test_portfolio_account_observation_requires_current_instrument_registry():
+    profile = _portfolio_profile(experience_level="over_3y")
+    regime = {
+        "regime": "neutral", "data_as_of": "2026-08-31", "is_stale": False,
+        "reason": "테스트 중립", "policy_note": "테스트 정책", "evidence": [],
+    }
+    stale_registry = portfolio.assess_instrument_registry(as_of=date(2026, 12, 4))
+    with mock.patch.object(portfolio_store, "load", return_value=profile), \
+         mock.patch.object(portfolio_observation_store, "load", return_value=[]), \
+         mock.patch.object(appmod, "_load_market_regime", return_value=regime), \
+         mock.patch.object(
+             portfolio, "assess_instrument_registry", return_value=stale_registry,
+         ), \
+         mock.patch.object(appmod, "get_client") as get_client, \
+         mock.patch.object(order, "create_market_order") as create_order:
+        response = TestClient(appmod.app).post(
+            "/api/portfolio-account-observation",
+            json={"cash_flows_confirmed": True, "external_cash_flows": []},
+        )
+    assert response.status_code == 400
+    assert response.json()["detail"] == stale_registry["message"]
+    get_client.assert_not_called()
+    create_order.assert_not_called()
+    print("✅ 실계좌 관찰: 고정 상품 레지스트리 재확인 주기가 지나면 기준점 기록도 차단 OK")
+
+
 def test_portfolio_account_observation_retains_ineligible_product_losses_only():
     profile = _portfolio_profile(experience_level="over_3y")
     holdings = {"items": [{
@@ -5712,6 +5738,7 @@ if __name__ == "__main__":
     test_portfolio_account_observation_records_server_valued_baseline_without_orders()
     test_portfolio_account_observation_requires_holdings_api_scope_confirmation()
     test_portfolio_account_observation_requires_recent_holdings_api_scope_confirmation()
+    test_portfolio_account_observation_requires_current_instrument_registry()
     test_portfolio_account_observation_retains_ineligible_product_losses_only()
     test_portfolio_account_loss_checkpoint_records_early_drawdown_without_orders()
     test_portfolio_cash_flow_valuation_links_large_flow_without_orders()
