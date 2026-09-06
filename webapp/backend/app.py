@@ -1709,11 +1709,19 @@ def _holdings_reported_profit_loss_values(
     return amount_after_cost if isinstance(amount_after_cost, dict) else None
 
 
+def _holdings_api_scope_confirmed(saved: dict[str, Any]) -> bool:
+    """API 미포함 상품 미보유 확인은 재무상태 재확인 주기가 지나면 함께 만료된다."""
+    if saved.get("toss_holdings_scope_confirmed") is not True:
+        return False
+    freshness = portfolio.assess_profile_freshness(saved.get("updated_at"))
+    return bool(freshness["is_current"])
+
+
 def _read_complete_portfolio_account(
     saved: dict[str, Any], target_weights: dict[str, float], *, blocked_reason: str,
 ) -> dict[str, Any]:
     """주문 없이 토스 보유자산·현금·환율을 같은 시점의 원화 평가액으로 집계한다."""
-    if saved.get("toss_holdings_scope_confirmed") is not True:
+    if not _holdings_api_scope_confirmed(saved):
         raise ValueError(portfolio.TOSS_HOLDINGS_API_SCOPE_NOTE)
     client = get_client()
     holdings = account.get_holdings(client)
@@ -2441,9 +2449,7 @@ def api_portfolio_plan(include_account: bool = True) -> dict[str, Any]:
         account_analysis: dict[str, Any] | None = None
         account_safety_ready: bool | None = None
         account_safety_reason: str | None = None
-        holdings_api_scope_confirmed = (
-            saved.get("toss_holdings_scope_confirmed") is True
-        )
+        holdings_api_scope_confirmed = _holdings_api_scope_confirmed(saved)
         if include_account:
             try:
                 client = get_client()
