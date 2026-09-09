@@ -24,6 +24,7 @@ venv/
 # 캔들 캐시 (재생성 가능, git 제외)
 data/cache/*
 !data/cache/.gitkeep
+reports/
 
 # 관심종목 — 개인 데이터, git 제외
 data/watchlist.json

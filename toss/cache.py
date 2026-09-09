@@ -22,7 +22,7 @@ from typing import Any
 from . import market
 from .client import TossApiError, TossClient
 
-DEFAULT_CACHE_DIR = Path("data/cache")
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "cache"
 CANDLE_CACHE_SCHEMA_VERSION = 2
 CANDLE_CACHE_INTEGRITY_VERSION = 1
 CANDLE_CACHE_DEFAULT_DATA_SOURCE = "application_candle_cache"

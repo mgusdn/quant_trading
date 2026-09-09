@@ -11,6 +11,9 @@
 
 ## 실행 (터미널 2개)
 
+각 터미널은 `toss_bot/` 폴더에서 시작합니다. 이 README가 있는 `webapp/` 폴더를
+열었다면 먼저 `cd ..`로 이동하세요.
+
 ```bash
 # 1) 백엔드 — toss_bot 의 .env 를 그대로 읽어요
 cd webapp/backend
@@ -764,7 +767,7 @@ p17 이후의 12개 구간에는 합치지 않습니다. 보유수량·현재가
 ## 테스트
 
 `backend/test_app.py`와 루트 `test_mock.py`가 모든 포트폴리오 경계값과 엔드포인트를 실제 토스
-API 없이(합성 데이터 + 모킹) 검증해요.
+API 없이(합성 데이터 + 모킹) 검증해요. 아래 명령은 `toss_bot/` 폴더에서 시작합니다.
 
 ```bash
 cd webapp/backend

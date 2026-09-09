@@ -56,7 +56,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# cache.DEFAULT_CACHE_DIR 은 상대경로라 실행 위치에 따라 깨진다 — 항상 절대경로로 넘긴다.
+# CLI와 웹 서버가 실행 위치와 무관하게 같은 프로젝트 캐시를 사용한다.
 CACHE_DIR = PROJECT_ROOT / "data" / "cache"
 
 _client: TossClient | None = None
